@@ -176,7 +176,7 @@
         "BackgroundDimStrength": 20,
         "DimAllExceptSelection": false,
         "ToolbarItems": [],
-        "CompactToolbar": false,
+        "CompactToolbar": true,
         "RegionCaptureActionRightClick": "RemoveShapeCancelCapture",
         "RegionCaptureActionMiddleClick": "SwapToolType",
         "RegionCaptureActionX1Click": "CaptureFullscreen",
