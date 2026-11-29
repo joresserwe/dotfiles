@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() { printf 'tg-notify: %s\n' "$1" >&2; exit 1; }
+
+config="${TELEGRAM_BOT_CONFIG:-}"
+if [ -z "$config" ]; then
+  mirror="$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/mirror-path" 2>/dev/null)" || die "dotfiles mirror not resolved"
+  config="$(dirname "$mirror")/AppData/Local/telegram-bot/config.json"
+fi
+[ -r "$config" ] || die "no bot config at $config (run telegram-bot/setup.sh)"
+
+if [ $# -gt 0 ]; then text="$*"; else text="$(cat)"; fi
+[ -n "$text" ] || die "usage: tg-notify <message>  (or pipe it in)"
+
+token="$(jq -r .token "$config")"
+user_id="$(jq -r .user_id "$config")"
+curl -fsS --max-time 15 -o /dev/null \
+  --data-urlencode "chat_id=$user_id" --data-urlencode "text=$text" \
+  -K - <<<"url = \"https://api.telegram.org/bot$token/sendMessage\""

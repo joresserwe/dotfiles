@@ -107,6 +107,10 @@
           {
             "type": "command",
             "command": "sh \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/tmux-status.sh\" working"
+          },
+          {
+            "type": "command",
+            "command": "bash \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/telegram-long-task.sh\" start"
           }
         ]
       }
@@ -117,6 +121,10 @@
           {
             "type": "command",
             "command": "sh \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/tmux-status.sh\" done"
+          },
+          {
+            "type": "command",
+            "command": "bash \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/telegram-long-task.sh\" stop"
           }
         ]
       }
