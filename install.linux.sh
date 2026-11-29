@@ -1089,6 +1089,34 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
       log_manual "Scheduled Task 'wsl-keepalive' NOT registered: $REGISTER_TASK_ERROR"
     fi
 
+    telegram_launch_win="${dotfiles_win}\\telegram-bot\\launch.ps1"
+    if register_task 'telegram-bot' "
+      \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"$run_hidden_win\" \"$telegram_launch_win\"'
+      \$trg = New-ScheduledTaskTrigger -AtLogOn -User \$env:USERNAME
+      \$trg.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Days 3650)).Repetition
+      \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
+      \$prn = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Highest
+      Register-ScheduledTask -TaskName 'telegram-bot' -Action \$act -Trigger \$trg -Settings \$set -Principal \$prn -Force | Out-Null
+    "; then
+      log_done "Scheduled Task 'telegram-bot' registered (logon + every 10 min -> $telegram_launch_win; configure with telegram-bot/setup.sh)"
+    else
+      log_manual "Scheduled Task 'telegram-bot' NOT registered: $REGISTER_TASK_ERROR"
+    fi
+
+    telegram_notify_win="${dotfiles_win}\\telegram-bot\\boot-notify.ps1"
+    if register_task 'telegram-boot-notify' "
+      \$cfg = Join-Path \$env:LOCALAPPDATA 'telegram-bot\\config.json'
+      \$act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"$telegram_notify_win\" -Config \"{0}\"' -f \$cfg)
+      \$trg = New-ScheduledTaskTrigger -AtStartup
+      \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+      \$prn = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+      Register-ScheduledTask -TaskName 'telegram-boot-notify' -Action \$act -Trigger \$trg -Settings \$set -Principal \$prn -Force | Out-Null
+    "; then
+      log_done "Scheduled Task 'telegram-boot-notify' registered (at startup, before logon -> $telegram_notify_win)"
+    else
+      log_manual "Scheduled Task 'telegram-boot-notify' NOT registered: $REGISTER_TASK_ERROR"
+    fi
+
     watchdog_local_win="${dotfiles_win}\\winget\\wslhost-watchdog.ps1"
     if register_task 'wslhost-watchdog' "
       \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"$run_hidden_win\" \"$watchdog_local_win\"'

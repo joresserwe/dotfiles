@@ -58,3 +58,4 @@ zebar/.marketplace/
 build/
 
 !/bin/
+!/telegram-bot/bin/

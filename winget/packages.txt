@@ -24,3 +24,5 @@ schollz.croc
 
 # Windows-side Node.js runtime — required by wsl/playwright-win.sh
 OpenJS.NodeJS.LTS
+
+astral-sh.uv

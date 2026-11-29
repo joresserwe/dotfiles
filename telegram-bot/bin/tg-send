@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() { printf 'tg-send: %s\n' "$1" >&2; exit 1; }
+[ -n "${TG_OUTBOX:-}" ] && [ -n "${TG_ENV:-}" ] || die "only usable from the Telegram bot"
+[ $# -gt 0 ] || die "usage: tg-send <file>..."
+
+mapfile -t blocked_paths < <(jq -r '.blocked.paths[] | ascii_downcase' <<<"$TG_ENV")
+mapfile -t blocked_names < <(jq -r '.blocked.names[] | ascii_downcase' <<<"$TG_ENV")
+
+blocked() {
+  local path="${1,,}" root part name
+  for root in "${blocked_paths[@]}"; do
+    [[ "$path" == "$root" || "$path" == "$root"/* ]] && return 0
+  done
+  IFS=/ read -ra parts <<<"$path"
+  for part in "${parts[@]}"; do
+    for name in "${blocked_names[@]}"; do
+      # shellcheck disable=SC2053
+      [[ "$part" == $name ]] && return 0
+    done
+  done
+  return 1
+}
+
+for f in "$@"; do
+  p="$(realpath -e -- "$f" 2>/dev/null)" || die "not found: $f"
+  [ -f "$p" ] || die "not a file: $f"
+  ! blocked "$p" || die "blocked (protected path): $f"
+  [ "$(stat -c %s -- "$p")" -le 52428800 ] || die "over 50MB: $f"
+  printf '%s\n' "$p" >>"$TG_OUTBOX"
+  printf 'queued: %s\n' "$p"
+done

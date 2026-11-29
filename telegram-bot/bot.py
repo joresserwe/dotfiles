@@ -1,0 +1,698 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#   "python-telegram-bot>=22,<23",
+#   "psutil>=6",
+#   "mss>=10",
+#   "pillow>=11",
+# ]
+# ///
+import asyncio
+import base64
+import datetime as dt
+import fnmatch
+import html
+import io
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from functools import wraps
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+import psutil
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Update,
+)
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+APP_DIR = Path(os.environ["LOCALAPPDATA"]) / "telegram-bot"
+CONFIG_FILE = APP_DIR / "config.json"
+STATE_FILE = APP_DIR / "state.json"
+MIRROR = Path(__file__).resolve().parent.parent
+AHK = Path(r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe")
+TYPE_SECRET = MIRROR / "winget" / "type-secret.ahk"
+NO_WINDOW = subprocess.CREATE_NO_WINDOW
+HOLD_SECONDS = 300
+CLAUDE_TIMEOUT = 900
+DOWNLOAD_LIMIT = 20 * 1024 * 1024
+UPLOAD_LIMIT = 50 * 1024 * 1024
+MESSAGE_LIMIT = 4000
+EXIT_NO_CONFIG = 3
+WSL_TTL = 600
+
+log = logging.getLogger("telegram-bot")
+claude_lock = asyncio.Lock()
+held_slots: list[subprocess.Popen] = []
+WSL: dict = {}
+
+
+def load_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+CFG = load_json(CONFIG_FILE)
+
+
+def wsl_to_windows(path: str) -> Path:
+    m = re.match(r"^/mnt/([a-zA-Z])(?:/(.*))?$", path)
+    if m:
+        return Path(f"{m[1].upper()}:\\") / (m[2] or "")
+    return Path(rf"\\wsl.localhost\{CFG['wsl_distro']}\\") / path.lstrip("/")
+
+
+async def wsl_env() -> dict:
+    if WSL and time.monotonic() - WSL["loaded"] < WSL_TTL:
+        return WSL
+    try:
+        rc, out, err = await run(
+            "wsl.exe", "-d", CFG["wsl_distro"], "-e", "zsh", "-lc", 'exec "$0"',
+            f"{CFG['wsl_dotfiles']}/telegram-bot/env.sh",
+            timeout=90,
+        )
+        if rc != 0:
+            raise RuntimeError((err or out).decode("utf-8", "replace").strip() or f"exit {rc}")
+        env = json.loads(out.decode("utf-8"))
+    except (OSError, TimeoutError, RuntimeError, ValueError) as e:
+        if WSL:
+            log.warning("env.sh failed, keeping previous WSL env: %s", e)
+            return WSL
+        raise RuntimeError(f"WSL 환경을 못 읽었어요: {e}") from e
+    env["blocked_roots"] = tuple(
+        os.path.normcase(str(wsl_to_windows(p))).rstrip("\\") for p in env["blocked"]["paths"]
+    )
+    env["blocked_names"] = tuple(n.lower() for n in env["blocked"]["names"])
+    env["loaded"] = time.monotonic()
+    WSL.clear()
+    WSL.update(env)
+    return WSL
+
+
+def resolve_user_path(raw: str) -> Path:
+    raw = raw.strip().strip("'\"")
+    if re.match(r"^[A-Za-z]:[\\/]", raw) or raw.startswith("\\\\"):
+        return Path(raw)
+    if raw == "~" or raw.startswith("~/"):
+        raw = WSL["home"] + raw[1:]
+    elif not raw.startswith("/"):
+        raw = f"{WSL['home']}/{raw}"
+    return wsl_to_windows(raw)
+
+
+def is_blocked(path: Path) -> bool:
+    if not WSL:
+        return True
+    roots, names = WSL["blocked_roots"], WSL["blocked_names"]
+    forms = {os.path.normcase(str(path))}
+    try:
+        forms.add(os.path.normcase(str(path.resolve())))
+    except OSError:
+        pass
+    for form in forms:
+        if any(form == r or form.startswith(r + "\\") for r in roots):
+            return True
+    parts = [p.lower() for p in path.parts]
+    return any(fnmatch.fnmatch(p, n) for p in parts for n in names)
+
+
+def windows_to_display(path: Path) -> str:
+    unc = rf"\\wsl.localhost\{CFG['wsl_distro']}"
+    s = str(path)
+    if s.lower().startswith(unc.lower()):
+        s = s[len(unc):].replace("\\", "/") or "/"
+        home = WSL.get("home")
+        if home and (s == home or s.startswith(home + "/")):
+            s = "~" + s[len(home):]
+    return s
+
+
+async def run(*args: str, stdin: bytes | None = None, timeout: float = 60) -> tuple[int, bytes, bytes]:
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=NO_WINDOW,
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(stdin), timeout)
+    except TimeoutError:
+        proc.kill()
+        raise
+    return proc.returncode, out, err
+
+
+async def powershell(script: str, timeout: float = 60) -> tuple[int, str]:
+    rc, out, err = await run(
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command",
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script,
+        timeout=timeout,
+    )
+    text = out.decode("utf-8", "replace").strip()
+    if rc != 0:
+        text = text or err.decode("utf-8", "replace").strip()
+    return rc, text
+
+
+def owner_only(handler):
+    @wraps(handler)
+    async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        user = update.effective_user
+        if not user or user.id != CFG["user_id"]:
+            return
+        return await handler(update, ctx)
+
+    return wrapper
+
+
+def chunks(text: str, size: int = MESSAGE_LIMIT):
+    while text:
+        if len(text) <= size:
+            yield text
+            return
+        cut = text.rfind("\n", 0, size)
+        cut = cut if cut > size // 2 else size
+        yield text[:cut]
+        text = text[cut:].lstrip("\n")
+
+
+async def reply_long(update: Update, text: str) -> None:
+    for part in chunks(text.strip() or "(빈 응답)"):
+        await update.effective_message.reply_text(part)
+
+
+async def keep_typing(update: Update, ctx: ContextTypes.DEFAULT_TYPE, action=ChatAction.TYPING):
+    while True:
+        try:
+            await ctx.bot.send_chat_action(update.effective_chat.id, action)
+        except Exception:
+            pass
+        await asyncio.sleep(4)
+
+
+def bar(pct: float, width: int = 12) -> str:
+    filled = max(0, min(width, round(pct / 100 * width)))
+    return "█" * filled + "░" * (width - filled)
+
+
+def human_duration(seconds: float) -> str:
+    seconds = int(seconds)
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    if days:
+        return f"{days}일 {hours}시간"
+    if hours:
+        return f"{hours}시간 {minutes}분"
+    return f"{minutes}분"
+
+
+def collect_status() -> dict:
+    disks = []
+    for part in psutil.disk_partitions(all=False):
+        if "fixed" not in part.opts:
+            continue
+        try:
+            usage = psutil.disk_usage(part.mountpoint)
+        except OSError:
+            continue
+        disks.append((part.mountpoint.rstrip("\\"), usage))
+    return {
+        "cpu": psutil.cpu_percent(interval=0.7),
+        "mem": psutil.virtual_memory(),
+        "disks": disks,
+        "uptime": time.time() - psutil.boot_time(),
+    }
+
+
+async def collect_gpu() -> list[tuple[str, ...]]:
+    try:
+        rc, out, _ = await run(
+            "nvidia-smi.exe",
+            "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+            timeout=10,
+        )
+    except (OSError, TimeoutError):
+        return []
+    if rc != 0:
+        return []
+    return [tuple(x.strip() for x in line.split(",")) for line in out.decode().splitlines() if line.strip()]
+
+
+async def render_status() -> str:
+    s = await asyncio.to_thread(collect_status)
+    gpus = await collect_gpu()
+    gb = 1024**3
+    rows = [
+        f"CPU   {bar(s['cpu'])} {s['cpu']:3.0f}%",
+        f"RAM   {bar(s['mem'].percent)} {s['mem'].percent:3.0f}%  {s['mem'].used / gb:.1f}/{s['mem'].total / gb:.0f}G",
+    ]
+    for name, util, temp, used, total in gpus:
+        mem_pct = float(used) / float(total) * 100
+        rows.append(f"GPU   {bar(float(util))} {float(util):3.0f}%  {temp}°C")
+        rows.append(f"VRAM  {bar(mem_pct)} {mem_pct:3.0f}%  {float(used) / 1024:.1f}/{float(total) / 1024:.0f}G")
+    for mount, usage in s["disks"]:
+        rows.append(f"{mount:<5} {bar(usage.percent)} {usage.percent:3.0f}%  {usage.free / gb:.0f}G 남음")
+    host = html.escape(os.environ.get("COMPUTERNAME", "PC"))
+    return (
+        f"🖥 <b>{host}</b> · 켜진 지 {human_duration(s['uptime'])}\n"
+        f"<pre>{html.escape(chr(10).join(rows))}</pre>\n"
+        f"<i>{dt.datetime.now():%H:%M:%S} 기준</i>"
+    )
+
+
+STATUS_KEYS = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 새로고침", callback_data="status")]])
+
+
+@owner_only
+async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        await render_status(), parse_mode=ParseMode.HTML, reply_markup=STATUS_KEYS
+    )
+
+
+POWER = {
+    "off": ("끌까요", "⏻ 10초 후 꺼져요", ["shutdown.exe", "/s", "/t", "10"]),
+    "restart": ("재시작할까요", "🔁 10초 후 재시작해요", ["shutdown.exe", "/r", "/t", "10"]),
+    "sleep": ("절전 모드로 보낼까요", "🌙 절전 모드로 들어가요", None),
+}
+
+
+def power_prompt(action: str):
+    question = POWER[action][0]
+    keys = InlineKeyboardMarkup([[
+        InlineKeyboardButton("확인", callback_data=f"power:{action}"),
+        InlineKeyboardButton("취소", callback_data="cancel"),
+    ]])
+    return f"PC를 {question}?", keys
+
+
+def power_command(action: str):
+    @owner_only
+    async def handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        text, keys = power_prompt(action)
+        await update.effective_message.reply_text(text, reply_markup=keys)
+
+    return handler
+
+
+async def do_power(action: str, query) -> None:
+    _, done, argv = POWER[action]
+    if argv:
+        rc, out, err = await run(*argv, timeout=15)
+        if rc != 0:
+            await query.edit_message_text(f"⚠️ 실패: {(err or out).decode('utf-8', 'replace').strip()}")
+            return
+        abort = InlineKeyboardMarkup([[InlineKeyboardButton("멈추기", callback_data="abort")]])
+        await query.edit_message_text(done, reply_markup=abort)
+        return
+    await query.edit_message_text(done)
+    await asyncio.sleep(2)
+    await powershell(
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "[void][System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)"
+    )
+
+
+@owner_only
+async def cmd_lock(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await run("rundll32.exe", "user32.dll,LockWorkStation", timeout=10)
+    await update.effective_message.reply_text("🔒 화면을 잠갔어요")
+
+
+def grab_screens() -> list[bytes]:
+    import mss
+    from PIL import Image
+
+    shots = []
+    with getattr(mss, "MSS", mss.mss)() as sct:
+        for mon in sct.monitors[1:]:
+            raw = sct.grab(mon)
+            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=88)
+            shots.append(buf.getvalue())
+    return shots
+
+
+@owner_only
+async def cmd_screenshot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await ctx.bot.send_chat_action(update.effective_chat.id, ChatAction.UPLOAD_PHOTO)
+    shots = await asyncio.to_thread(grab_screens)
+    if len(shots) == 1:
+        await update.effective_message.reply_photo(shots[0])
+    else:
+        await update.effective_message.reply_media_group([InputMediaPhoto(s) for s in shots[:10]])
+
+
+CLIP_SCRIPT = r"""
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$c = [System.Windows.Forms.Clipboard]
+if ($c::ContainsFileDropList()) {
+  'FILES'; $c::GetFileDropList() | ForEach-Object { $_ }
+} elseif ($c::ContainsImage()) {
+  $p = Join-Path $env:TEMP 'telegram-bot-clip.png'
+  $c::GetImage().Save($p, [System.Drawing.Imaging.ImageFormat]::Png)
+  'IMAGE'; $p
+} elseif ($c::ContainsText()) {
+  'TEXT'; [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($c::GetText()))
+} else { 'EMPTY' }
+"""
+
+
+@owner_only
+async def cmd_clip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    rc, out = await powershell(CLIP_SCRIPT)
+    if rc != 0:
+        await update.effective_message.reply_text(f"⚠️ 클립보드를 못 읽었어요: {out}")
+        return
+    kind, *rest = out.splitlines() or ["EMPTY"]
+    msg = update.effective_message
+    if kind == "TEXT":
+        await reply_long(update, base64.b64decode(rest[0]).decode("utf-8", "replace"))
+    elif kind == "IMAGE":
+        await msg.reply_document(Path(rest[0]), filename="clipboard.png")
+    elif kind == "FILES":
+        for f in rest:
+            await send_path(update, Path(f))
+    else:
+        await msg.reply_text("클립보드가 비어 있어요")
+
+
+async def send_path(update: Update, path: Path) -> None:
+    msg = update.effective_message
+    await wsl_env()
+    shown = windows_to_display(path)
+    if is_blocked(path):
+        log.warning("blocked send: %s", path)
+        await msg.reply_text(f"🚫 {shown}: 보호된 경로라 보낼 수 없어요")
+        return
+    try:
+        if path.is_dir():
+            entries = sorted(path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            lines = [f"{'📁' if p.is_dir() else '📄'} {p.name}" for p in entries[:80]]
+            more = f"\n… 외 {len(entries) - 80}개" if len(entries) > 80 else ""
+            await reply_long(update, f"{shown}\n\n" + "\n".join(lines) + more)
+            return
+        size = path.stat().st_size
+    except OSError as e:
+        await msg.reply_text(f"⚠️ {shown}: {e.strerror or e}")
+        return
+    if size > UPLOAD_LIMIT:
+        await msg.reply_text(f"⚠️ {shown}: {size / 1024**2:.0f}MB라 보낼 수 없어요 (봇 업로드 한도 50MB)")
+        return
+    with path.open("rb") as fh:
+        await msg.reply_document(fh, filename=path.name, caption=shown)
+
+
+@owner_only
+async def cmd_get(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not ctx.args:
+        await update.effective_message.reply_text("사용법: /get ~/경로  또는  /get C:\\경로")
+        return
+    await ctx.bot.send_chat_action(update.effective_chat.id, ChatAction.UPLOAD_DOCUMENT)
+    await wsl_env()
+    await send_path(update, resolve_user_path(" ".join(ctx.args)))
+
+
+async def hold_for_hyper_v(text: str) -> bool:
+    proc = subprocess.Popen(
+        [str(AHK), "/ErrorStdOut", str(TYPE_SECRET), str(HOLD_SECONDS)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        creationflags=NO_WINDOW,
+    )
+    proc.stdin.write(base64.b64encode(text.encode("utf-8")) + b"\n")
+    proc.stdin.close()
+    try:
+        line = await asyncio.wait_for(asyncio.to_thread(proc.stdout.readline), 5)
+    except TimeoutError:
+        proc.kill()
+        return False
+    held_slots[:] = [p for p in held_slots if p.poll() is None] + [proc]
+    return line.startswith(b"ready")
+
+
+@owner_only
+async def cmd_v(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    text = msg.text.partition(" ")[2] if msg.text else ""
+    if not text and msg.reply_to_message:
+        text = msg.reply_to_message.text or msg.reply_to_message.caption or ""
+    if not text:
+        await msg.reply_text("사용법: /v 텍스트  (또는 메시지에 답장으로 /v)")
+        return
+    if not await hold_for_hyper_v(text):
+        await msg.reply_text("⚠️ Hyper+V 슬롯을 못 열었어요 (AutoHotkey 확인)")
+        return
+    try:
+        await msg.delete()
+    except BadRequest:
+        pass
+    await ctx.bot.send_message(
+        msg.chat_id, f"⌨️ {HOLD_SECONDS // 60}분 안에 PC에서 Hyper+V로 입력돼요 (Esc 누르면 취소)"
+    )
+
+
+def safe_name(name: str) -> str:
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
+    return name[:120] or "file"
+
+
+@owner_only
+async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    stamp = dt.datetime.now()
+    if msg.photo:
+        media, name = msg.photo[-1], "photo.jpg"
+    elif msg.document:
+        media, name = msg.document, msg.document.file_name or "file"
+    elif msg.video:
+        media, name = msg.video, msg.video.file_name or "video.mp4"
+    elif msg.audio:
+        media, name = msg.audio, msg.audio.file_name or "audio"
+    elif msg.voice:
+        media, name = msg.voice, "voice.ogg"
+    elif msg.video_note:
+        media, name = msg.video_note, "video_note.mp4"
+    else:
+        return
+    if media.file_size and media.file_size > DOWNLOAD_LIMIT:
+        await msg.reply_text("⚠️ 봇은 20MB 넘는 파일을 받을 수 없어요. 큰 파일은 저장한 메시지나 다른 방법을 써주세요.")
+        return
+    env = await wsl_env()
+    wsl_path = f"{env['inbox']}/{stamp:%Y-%m-%d}/{stamp:%H%M%S}_{safe_name(name)}"
+    dest = wsl_to_windows(wsl_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tg_file = await media.get_file()
+    await tg_file.download_to_drive(dest)
+    if msg.caption:
+        await ask_claude(update, ctx, f"사용자가 휴대폰에서 파일을 보냈다: {wsl_path}\n\n요청: {msg.caption}")
+    else:
+        await msg.reply_text(f"📥 {windows_to_display(dest)}")
+
+
+async def ask_claude(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prompt: str) -> None:
+    typing = asyncio.create_task(keep_typing(update, ctx))
+    try:
+        async with claude_lock:
+            state = load_json(STATE_FILE)
+            session = state.get("claude_session", "")
+            argv = [
+                "wsl.exe", "-d", CFG["wsl_distro"], "-e", "zsh", "-lc", 'exec "$0" "$@"',
+                f"{CFG['wsl_dotfiles']}/telegram-bot/claude-run.sh", uuid.uuid4().hex,
+                session or "-", state.get("claude_model") or "-",
+            ]
+            try:
+                rc, out, err = await run(*argv, stdin=prompt.encode("utf-8"), timeout=CLAUDE_TIMEOUT)
+            except TimeoutError:
+                await update.effective_message.reply_text(f"⚠️ Claude가 {CLAUDE_TIMEOUT // 60}분 안에 끝내지 못했어요")
+                return
+            try:
+                result = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                detail = (err or out).decode("utf-8", "replace").strip()[-1500:]
+                if session:
+                    state.pop("claude_session", None)
+                    save_state(state)
+                await update.effective_message.reply_text(f"⚠️ Claude 실행 실패 (대화는 새로 시작돼요)\n{detail}")
+                return
+            if result.get("session_id"):
+                state["claude_session"] = result["session_id"]
+                save_state(state)
+    finally:
+        typing.cancel()
+    await reply_long(update, result.get("result") or "")
+    for f in result.get("files", []):
+        await send_path(update, wsl_to_windows(f))
+
+
+@owner_only
+async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await ask_claude(update, ctx, update.effective_message.text)
+
+
+@owner_only
+async def cmd_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    state = load_json(STATE_FILE)
+    state.pop("claude_session", None)
+    save_state(state)
+    await update.effective_message.reply_text("🆕 Claude 대화를 새로 시작해요")
+
+
+MODELS = [
+    ("haiku", "Haiku", "가장 빠름"),
+    ("sonnet", "Sonnet", "빠르고 가벼움"),
+    ("opus", "Opus", "가장 똑똑함"),
+    ("", "계정 기본값", "Claude Code 기본 설정"),
+]
+
+
+def model_menu(current: str):
+    rows = [[InlineKeyboardButton(
+        f"{'✅ ' if key == current else ''}{label} · {desc}", callback_data=f"model:{key}"
+    )] for key, label, desc in MODELS]
+    label = next((label for key, label, _ in MODELS if key == current), current)
+    return f"🧠 지금 모델: {label}\n바꿀 모델을 골라주세요 (대화는 이어져요)", InlineKeyboardMarkup(rows)
+
+
+@owner_only
+async def cmd_model(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    text, keys = model_menu(load_json(STATE_FILE).get("claude_model", ""))
+    await update.effective_message.reply_text(text, reply_markup=keys)
+
+
+COMMANDS = [
+    ("status", "PC 상태"),
+    ("screenshot", "화면 캡처"),
+    ("clip", "PC 클립보드 받기"),
+    ("get", "파일 받기 (/get ~/경로)"),
+    ("v", "Hyper+V로 입력할 텍스트 (/v 텍스트)"),
+    ("new", "Claude 대화 새로 시작"),
+    ("model", "Claude 모델 선택"),
+    ("lock", "화면 잠금"),
+    ("sleep", "절전"),
+    ("restart", "재시작"),
+    ("off", "끄기"),
+]
+
+
+@owner_only
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    lines = "\n".join(f"/{c} — {d}" for c, d in COMMANDS)
+    await update.effective_message.reply_text(
+        "그냥 보낸 텍스트는 Claude가 처리해요 (예: 다운로드 폴더에 있는 pdf 보내줘).\n"
+        "사진·파일은 Documents/telegram-inbox에 저장되고, 설명을 붙이면 Claude가 그 파일로 작업해요.\n\n"
+        + lines
+    )
+
+
+@owner_only
+async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ""
+    if data == "status":
+        try:
+            await query.edit_message_text(await render_status(), parse_mode=ParseMode.HTML, reply_markup=STATUS_KEYS)
+        except BadRequest as e:
+            if "not modified" not in str(e):
+                raise
+    elif data.startswith("power:"):
+        await do_power(data.split(":", 1)[1], query)
+    elif data == "abort":
+        rc, _, _ = await run("shutdown.exe", "/a", timeout=10)
+        await query.edit_message_text("✋ 멈췄어요" if rc == 0 else "⚠️ 이미 진행됐거나 멈출 수 없어요")
+    elif data.startswith("model:"):
+        key = data.split(":", 1)[1]
+        if key not in {k for k, _, _ in MODELS}:
+            return
+        state = load_json(STATE_FILE)
+        state["claude_model"] = key
+        save_state(state)
+        text, keys = model_menu(key)
+        await query.edit_message_text(text, reply_markup=keys)
+    elif data == "cancel":
+        await query.edit_message_text("취소했어요")
+
+
+async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
+    log.error("handler failed", exc_info=ctx.error)
+    if isinstance(update, Update) and update.effective_message and update.effective_user \
+            and update.effective_user.id == CFG.get("user_id"):
+        await update.effective_message.reply_text(f"⚠️ 오류: {ctx.error}")
+
+
+async def post_init(app: Application) -> None:
+    try:
+        await wsl_env()
+    except RuntimeError as e:
+        log.warning("%s", e)
+    await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS])
+    await app.bot.send_message(
+        CFG["user_id"], f"🤖 {os.environ.get('COMPUTERNAME', 'PC')} 봇 연결됨", disable_notification=True
+    )
+
+
+def main() -> int:
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(APP_DIR / "bot.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    logging.basicConfig(level=logging.INFO, handlers=[handler], format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    if not {"token", "user_id", "wsl_distro", "wsl_dotfiles"} <= CFG.keys():
+        log.error("config missing or incomplete: %s (run telegram-bot/setup.sh)", CONFIG_FILE)
+        return EXIT_NO_CONFIG
+
+    app = Application.builder().token(CFG["token"]).concurrent_updates(True).post_init(post_init).build()
+    app.add_handler(CommandHandler(["start", "help"], cmd_start))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("screenshot", cmd_screenshot))
+    app.add_handler(CommandHandler("clip", cmd_clip))
+    app.add_handler(CommandHandler("get", cmd_get))
+    app.add_handler(CommandHandler("v", cmd_v))
+    app.add_handler(CommandHandler("new", cmd_new))
+    app.add_handler(CommandHandler("model", cmd_model))
+    app.add_handler(CommandHandler("lock", cmd_lock))
+    for action in POWER:
+        app.add_handler(CommandHandler(action, power_command(action)))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(
+        filters.PHOTO | filters.Document.ALL | filters.VIDEO | filters.AUDIO | filters.VOICE | filters.VIDEO_NOTE,
+        on_file,
+    ))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_error_handler(on_error)
+    log.info("starting")
+    app.run_polling(allowed_updates=["message", "callback_query"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
