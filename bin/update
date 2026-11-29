@@ -86,10 +86,24 @@ step_yazi() {
 }
 
 step_tmux() {
-  local tpm
+  local tpm patched="$HOME/.local/bin/tmux" want running
   tpm="$(brew --prefix tpm 2>/dev/null)/share/tpm/bin/update_plugins"
-  [ -x "$tpm" ] || { log_skip "tpm not found"; return 0; }
-  run "$tpm" all
+  if [ -x "$tpm" ]; then
+    run "$tpm" all || return 1
+  else
+    log_skip "tpm not found"
+  fi
+
+  [ "$(detect_os)" = linux ] || return 0
+  want="$(brew list --versions tmux 2>/dev/null | awk '{print $2}' | sed 's/_.*//')"
+  [ -n "$want" ] || { log_skip "brew tmux not found"; return 0; }
+  if [ -x "$patched" ] && [ "$("$patched" -V)" != "tmux $want" ]; then
+    run "$DOTFILES_PATH/bin/tmux-rebuild-patched" "$want" || return 1
+  fi
+  running="$(tmux display -p '#{version}' 2>/dev/null)"
+  if [ -n "$running" ] && [ "$running" != "$want" ]; then
+    log_manual "tmux server still runs $running — save work, then: tmux kill-server"
+  fi
 }
 
 step_nvim() {
