@@ -461,6 +461,17 @@ JumpToWindow(idx) {
 }
 #HotIf
 
+HideZebarFromAltTab() {
+    for hwnd in WinGetList("ahk_exe zebar.exe") {
+        try {
+            ex := WinGetExStyle(hwnd)
+            if (ex & 0x40000) || !(ex & 0x80)
+                WinSetExStyle((ex | 0x80) & ~0x40000, hwnd)
+        }
+    }
+}
+SetTimer(HideZebarFromAltTab, 2000)
+
 VmActive() => WinActive("ahk_exe AccordD64.exe")
 RawF13() => FileExist(A_Temp "\vm-raw-f13.flag")
 HyperHeld() => GetKeyState("Ctrl") || GetKeyState("Alt")
