@@ -452,7 +452,13 @@ JumpToWindow(idx) {
 ~F13 & w::JumpToWindow(7)
 ~F13 & e::JumpToWindow(8)
 ~F13 & g::JumpToWindow(9)
-~F13 & r::(MarkHotkey("RunDlg"), ComObject("Shell.Application").FileRun())
+~F13 & r:: {
+    MarkHotkey("RunDlg")
+    ComObject("Shell.Application").FileRun()
+    SetTitleMatchMode("RegEx")
+    if hwnd := WinWait("^(실행|Run)$ ahk_class #32770 ahk_exe explorer.exe", , 2)
+        WinActivate(hwnd)
+}
 #HotIf
 
 VmActive() => WinActive("ahk_exe AccordD64.exe")
