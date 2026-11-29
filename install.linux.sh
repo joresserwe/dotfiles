@@ -1075,6 +1075,20 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
   fi
 
   if [[ -n "${dotfiles_win:-}" && -n "${run_hidden_win:-}" ]]; then
+    keepalive_win="${dotfiles_win}\\winget\\wsl-keepalive.ps1"
+    if register_task 'wsl-keepalive' "
+      \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"$run_hidden_win\" \"$keepalive_win\" \"-Distro\" \"$WSL_DISTRO_NAME\"'
+      \$trg = New-ScheduledTaskTrigger -AtLogOn -User \$env:USERNAME
+      \$trg.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Days 3650)).Repetition
+      \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
+      \$prn = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Highest
+      Register-ScheduledTask -TaskName 'wsl-keepalive' -Action \$act -Trigger \$trg -Settings \$set -Principal \$prn -Force | Out-Null
+    "; then
+      log_done "Scheduled Task 'wsl-keepalive' registered (logon + every 10 min -> keeps $WSL_DISTRO_NAME running; wsl-autocompact pauses it)"
+    else
+      log_manual "Scheduled Task 'wsl-keepalive' NOT registered: $REGISTER_TASK_ERROR"
+    fi
+
     watchdog_local_win="${dotfiles_win}\\winget\\wslhost-watchdog.ps1"
     if register_task 'wslhost-watchdog' "
       \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"$run_hidden_win\" \"$watchdog_local_win\"'
