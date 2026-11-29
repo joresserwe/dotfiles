@@ -156,6 +156,7 @@ window_rules:
     match:
       - window_process: { equals: 'CalculatorApp' }
       - window_process: { equals: 'KakaoTalk' }
+      - window_process: { equals: 'Telegram' }
       - window_process: { equals: 'Listary' }
       # Webex (new desktop app) — main window and meeting windows both live
       # in CiscoCollabHost.exe; keep them out of the tile layout permanently.
