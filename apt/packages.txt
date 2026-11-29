@@ -29,3 +29,4 @@ unzip
 # wslu dropped: removed from Ubuntu 26.04 (resolute) archives, and nothing
 # in this repo uses wslview — clipboard/browser interop goes through clip.exe.
 zsh
+xdg-user-dirs

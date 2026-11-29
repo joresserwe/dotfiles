@@ -458,6 +458,17 @@ if [ -n "$TMUX_BIN" ] && "$TMUX_BIN" list-sessions >/dev/null 2>&1; then
   log_done "tmux: reloaded running server config"
 fi
 
+if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
+  documents_dir="$(xdg-user-dir DOCUMENTS 2>/dev/null || true)"
+  if [[ -z "$documents_dir" || "$documents_dir" == "$HOME" ]]; then
+    documents_dir="$HOME/Documents"
+    command -v xdg-user-dirs-update >/dev/null 2>&1 \
+      && xdg-user-dirs-update --set DOCUMENTS "$documents_dir"
+  fi
+  mkdir -p "$documents_dir"
+  log_done "XDG_DOCUMENTS_DIR: $documents_dir"
+fi
+
 # ~/Drives (WSL-only): symlink every Windows drive — local AND mapped network
 # drives — under one directory. WSL automount covers only fixed local drives;
 # link-drives.sh also drvfs-mounts anything else Windows reports (needs the
