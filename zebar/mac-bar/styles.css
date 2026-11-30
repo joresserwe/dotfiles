@@ -271,6 +271,52 @@ i {
 .win:hover     { background: rgba(255, 255, 255, 0.08); }
 .win.minimized:hover { opacity: 0.7; }
 
+.sessions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  height: 18px;
+  margin-left: 6px;
+  padding: 0 2px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.05);
+  transition: background 120ms;
+}
+.sess {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 14px;
+  padding: 0 5px;
+  border-radius: 4px;
+  color: var(--fg-dim);
+  font-size: 10px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 120ms, color 120ms;
+}
+.sess i { font-size: 11px; opacity: 0.75; }
+.sess-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
+.sess.current { background: rgba(120, 170, 255, 0.2); color: var(--fg); }
+.sess.current i { color: var(--accent); opacity: 1; }
+.sess .hint {
+  min-width: 10px;
+  padding: 0 2px;
+  border-radius: 3px;
+  background: rgba(120, 170, 255, 0.25);
+  color: var(--accent);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 12px;
+  text-align: center;
+  text-transform: uppercase;
+}
+.sessions.picking { background: rgba(120, 170, 255, 0.12); box-shadow: inset 0 0 0 1px rgba(120, 170, 255, 0.35); }
+.sessions.picking .sess.current { background: transparent; }
+.sessions.picking .sess.selected { background: rgba(120, 170, 255, 0.45); color: #fff; }
+.sessions.picking .sess.selected i { color: #fff; }
+.sessions.picking .sess.selected .hint { background: rgba(255, 255, 255, 0.25); color: #fff; }
+
 .pill {
   height: 16px;
   padding: 0 6px;

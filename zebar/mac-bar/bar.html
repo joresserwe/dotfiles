@@ -351,20 +351,21 @@
         return gpu;
       }
 
-      function ImeBadge() {
-        const [ime, setIme] = useState(null);
+      function useWatchedFile(name, parse) {
+        const [value, setValue] = useState(null);
         useEffect(() => {
           let closed = false;
           let watcher;
           let timer;
           let polling = false;
           function update(text) {
-            const state = text.trim();
-            if (!closed && (state === 'KO' || state === 'EN')) setIme(state);
+            const v = parse(text.trim());
+            if (!closed && v !== undefined) setValue(v);
+            return v !== undefined;
           }
           async function poll() {
             try {
-              const r = await fetch('./ime-state.txt', { cache: 'no-store' });
+              const r = await fetch(`./${name}`, { cache: 'no-store' });
               if (r.ok) update(await r.text());
             } catch { /* AHK may still be starting. */ }
             if (!closed) timer = setTimeout(poll, 400);
@@ -386,14 +387,12 @@
           async function connect() {
             const cwd = zebar.currentWidget().htmlPath.replace(/[^\\/]+$/, '');
             const child = await zebar.shellSpawn('C:\\Program Files\\AutoHotkey\\v2\\AutoHotkey64.exe',
-              ['/ErrorStdOut', '.\\watch-ime.ahk'], { cwd });
+              ['/ErrorStdOut', '.\\watch-state.ahk', name], { cwd });
             watcher = child;
             if (closed) { stop(); return; }
             let received = false;
             child.onStdout(line => {
-              if (!['KO', 'EN'].includes(line.trim())) return;
-              received = true;
-              update(line);
+              if (update(line)) received = true;
             });
             child.onExit(() => {
               watcher = null;
@@ -409,8 +408,46 @@
           start();
           window.addEventListener('pagehide', stop);
           return () => { window.removeEventListener('pagehide', stop); stop(); };
-        }, []);
+        }, [name, parse]);
+        return value;
+      }
+
+      const parseIme = s => (s === 'KO' || s === 'EN' ? s : undefined);
+
+      function ImeBadge() {
+        const ime = useWatchedFile('ime-state.txt', parseIme);
         return ime && <span className={`ime divider-left ime-${ime.toLowerCase()}`}>{ime}</span>;
+      }
+
+      const parseSessions = s => {
+        try {
+          const v = JSON.parse(s);
+          return Array.isArray(v?.items) ? v : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+
+      const SESSION_ICONS = { T: 'nf-md-cloud', R: 'nf-md-monitor_share' };
+
+      function SessionStrip() {
+        const state = useWatchedFile('session-state.txt', parseSessions);
+        if (!state?.items.length) return null;
+        const entries = [
+          { key: '␣', icon: 'nf-md-home', name: 'local', cur: state.local, sel: state.localSel },
+          ...state.items.map(it => ({ key: it.key, icon: SESSION_ICONS[it.kind], name: it.name, cur: it.cur, sel: it.sel })),
+        ];
+        return (
+          <div className={`sessions ${state.pick ? 'picking' : ''}`}>
+            {entries.map(it => (
+              <span key={it.key} className={`sess ${it.cur ? 'current' : ''} ${state.pick && it.sel ? 'selected' : ''}`} title={it.name}>
+                {state.pick && <span className="hint">{it.key}</span>}
+                <i className={`nf ${it.icon}`}></i>
+                {(state.pick || (it.cur && it.key !== '␣')) && <span className="sess-name">{it.name}</span>}
+              </span>
+            ))}
+          </div>
+        );
       }
 
       const CAT_MIN_FPS = 4;
@@ -2061,6 +2098,7 @@
                   ))}
                 </div>
               )}
+              <SessionStrip />
               {out.glazewm?.isPaused && (
                 <button className="pill paused" onClick={() => out.glazewm.runCommand('wm-toggle-pause')}>
                   PAUSED

@@ -2,6 +2,10 @@
 #SingleInstance Off
 #NoTrayIcon
 
+if A_Args.Length != 1
+    ExitApp(1)
+target := A_ScriptDir "\" A_Args[1]
+
 changes := DllCall("FindFirstChangeNotificationW", "Str", A_ScriptDir, "Int", false,
     "UInt", 0x11, "Ptr") ; FILE_NAME | LAST_WRITE
 if changes = -1
@@ -15,8 +19,8 @@ loop {
     ; A rename can signal before the writer releases its handle.
     loop 3 {
         try {
-            state := Trim(FileRead(A_ScriptDir "\ime-state.txt", "UTF-8"))
-            if (state = "KO" || state = "EN") {
+            state := Trim(FileRead(target, "UTF-8"), " `t`r`n")
+            if (state != "" && !InStr(state, "`n")) {
                 if state != previous {
                     FileAppend(state "`n", "*", "UTF-8-RAW")
                     previous := state

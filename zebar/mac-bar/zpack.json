@@ -13,11 +13,11 @@
       "focused": false,
       "resizable": false,
       "transparent": true,
-      "includeFiles": ["*.html", "*.css", "*.js", "*.txt", "market.json", "quotes.json", "quotes-hist.json", "gpu-usage.ps1", "watch-ime.ahk"],
+      "includeFiles": ["*.html", "*.css", "*.js", "*.txt", "market.json", "quotes.json", "quotes-hist.json", "gpu-usage.ps1", "watch-state.ahk"],
       "caching": { "defaultDuration": 604800, "rules": [] },
       "privileges": {
         "shellCommands": [
-          { "program": "C:\\Program Files\\AutoHotkey\\v2\\AutoHotkey64.exe", "argsRegex": "^/ErrorStdOut \\.\\\\watch-ime\\.ahk$" },
+          { "program": "C:\\Program Files\\AutoHotkey\\v2\\AutoHotkey64.exe", "argsRegex": "^/ErrorStdOut \\.\\\\watch-state\\.ahk (ime|session)-state\\.txt$" },
           { "program": "powershell.exe", "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\.\\\\gpu-usage\\.ps1$" }
         ]
       },

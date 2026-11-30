@@ -179,6 +179,312 @@ ReviveZebar() {
 *VK19::(MarkHotkey("VK19"), Send("{Blind}{LCtrl down}{LAlt down}{F13 down}"))
 *VK19 Up::Send("{Blind}{LCtrl up}{LAlt up}{F13 up}")
 
+SESSION_KEYS := "asdfghjkl"
+global sessPicking := false, sessForward := false, sessF13Latch := false, sessSel := 1
+global sessCur := 0, sessPrev := 0, sessLastLocal := 0, sessStateLast := ""
+global sessOverlays := []
+sessionStateFile := A_ScriptDir "\..\zebar\mac-bar\session-state.txt"
+
+#HotIf !sessForward
+~F13 & Tab::SessionTab()
+#HotIf
+
+; These variants must be created before the ~F13 & <letter> window-jump
+; combos further down: AHK fires the earliest-created eligible variant.
+#HotIf sessPicking || sessForward
+~F13 & a::
+~F13 & s::
+~F13 & d::
+~F13 & f::
+~F13 & g::
+~F13 & h::
+~F13 & j::
+~F13 & k::
+~F13 & l::
+~F13 & Space::SessionKey(ThisHotkey)
+#HotIf
+#HotIf sessPicking
+*Esc::SessionCancel()
+#HotIf
+
+SessionWindows() {
+    list := []
+    for hwnd in WinGetList("ahk_class DStation9_AccordD")
+        if DllCall("IsWindowVisible", "Ptr", hwnd)
+            list.Push(hwnd)
+    remote := []
+    for hwnd in WinGetList("ahk_exe rustdesk.exe") {
+        try {
+            if DllCall("IsWindowVisible", "Ptr", hwnd) && InStr(WinGetTitle(hwnd), " - Remote Desktop")
+                remote.Push(hwnd)
+        }
+    }
+    SortByHwnd(list)
+    SortByHwnd(remote)
+    for hwnd in remote
+        list.Push(hwnd)
+    if list.Length > StrLen(SESSION_KEYS)
+        list.Length := StrLen(SESSION_KEYS)
+    return list
+}
+
+IsTilon(hwnd) {
+    try return WinGetClass(hwnd) = "DStation9_AccordD"
+    return false
+}
+
+IsSession(hwnd) {
+    if IsTilon(hwnd)
+        return true
+    try return WinGetProcessName(hwnd) = "rustdesk.exe" && InStr(WinGetTitle(hwnd), " - Remote Desktop")
+    return false
+}
+
+SessionName(hwnd) {
+    title := WinGetTitle(hwnd)
+    if IsTilon(hwnd)
+        return title
+    return RegExReplace(RegExReplace(title, " - Remote Desktop.*$"), "^.*@")
+}
+
+SessionEntries() {
+    entries := [{key: "", hwnd: 0, kind: "L", name: "local"}]
+    for i, hwnd in SessionWindows() {
+        try name := SessionName(hwnd)
+        catch
+            continue
+        entries.Push({key: SubStr(SESSION_KEYS, i, 1), hwnd: hwnd, kind: IsTilon(hwnd) ? "T" : "R", name: name})
+    }
+    return entries
+}
+
+SessionIndex(entries, hwnd) {
+    for i, e in entries
+        if hwnd && e.hwnd = hwnd
+            return i
+    return 1
+}
+
+JsonStr(s) {
+    s := StrReplace(s, "\", "\\")
+    s := StrReplace(s, '"', '\"')
+    return '"' RegExReplace(s, "[\x00-\x1F]") '"'
+}
+
+Bool(v) => v ? "true" : "false"
+
+WriteSessionState(entries := 0) {
+    global sessStateLast, sessionStateFile
+    if !entries
+        entries := SessionEntries()
+    cur := SessionIndex(entries, sessCur)
+    items := ""
+    for i, e in entries {
+        if i = 1
+            continue
+        items .= (items = "" ? "" : ",") '{"key":"' e.key '","kind":"' e.kind '","name":' JsonStr(e.name)
+            . ',"cur":' Bool(i = cur) ',"sel":' Bool(sessPicking && i = sessSel) "}"
+    }
+    state := '{"pick":' Bool(sessPicking) ',"local":' Bool(cur = 1) ',"localSel":' Bool(sessPicking && sessSel = 1)
+        . ',"items":[' items "]}"
+    if state = sessStateLast
+        return
+    try {
+        file := FileOpen(sessionStateFile ".tmp", "w", "UTF-8-RAW")
+        file.Write(state)
+        file.Close()
+        FileMove(sessionStateFile ".tmp", sessionStateFile, 1)
+        sessStateLast := state
+    }
+}
+
+SessionTrack(hwnd) {
+    global sessCur, sessPrev, sessLastLocal
+    try {
+        if WinGetTitle(hwnd) = "" || (WinGetExStyle(hwnd) & 0x80)
+            return WriteSessionState()
+    } catch
+        return
+    ctx := IsSession(hwnd) ? hwnd : 0
+    if !ctx
+        sessLastLocal := hwnd
+    if ctx != sessCur {
+        sessPrev := sessCur, sessCur := ctx
+        if IsTilon(ctx)
+            SetTimer(() => InstallKeybdHook(true, true), -300)
+    }
+    WriteSessionState()
+}
+
+SessionTab() {
+    global sessPicking, sessF13Latch, sessSel, vmWinHeld
+    MarkHotkey("Session")
+    entries := SessionEntries()
+    if entries.Length < 2
+        return
+    if !sessPicking {
+        if vmWinHeld {
+            vmWinHeld := false
+            Send("{Blind}{LCtrl}{LWin up}")
+        }
+        sessPicking := true
+        sessF13Latch := true
+        sessSel := SessionIndex(entries, sessCur)
+    }
+    step := GetKeyState("Shift", "P") ? -1 : 1
+    sessSel := Mod(sessSel - 1 + step + entries.Length, entries.Length) + 1
+    WriteSessionState(entries)
+    SessionOverlay(entries)
+    SetTimer(SessionCancel, -10000)
+}
+
+SessionCancel(*) {
+    global sessPicking
+    SetTimer(SessionCancel, 0)
+    sessPicking := false
+    SessionOverlayClose()
+    WriteSessionState()
+}
+
+SessionCommit() {
+    entries := SessionEntries()
+    sel := sessSel
+    SessionCancel()
+    if sel <= entries.Length
+        SessionFocus(entries[sel].hwnd)
+}
+
+SessionKey(hotkey) {
+    global sessForward
+    key := RegExReplace(hotkey, ".*& ")
+    if sessForward
+        return Send("{Blind}{" key "}")
+    MarkHotkey("SessionPick")
+    deeper := GetKeyState("Shift", "P")
+    entries := SessionEntries()
+    target := 0
+    for e in entries
+        if e.key = (key = "Space" ? "" : key)
+            target := e
+    SessionCancel()
+    if !target || !SessionFocus(target.hwnd) || !deeper || !target.hwnd
+        return
+    sessForward := true
+    Sleep(150)
+    Send("{F13 down}{Tab}")
+}
+
+SessionFocus(hwnd) {
+    if hwnd && !WinExist("ahk_id " hwnd)
+        hwnd := 0
+    if !hwnd {
+        hwnd := sessLastLocal
+        if !(hwnd && WinExist("ahk_id " hwnd))
+            return false
+    }
+    from := WinExist("A")
+    if WinGetMinMax(hwnd) = -1
+        WinRestore(hwnd)
+    ; A fullscreen session left behind on the same monitor keeps covering the
+    ; bar strip above the newly focused window (Tilon showed its own toolbar
+    ; and desktop edge there).
+    if from && from != hwnd && IsSession(from) && FillsMonitor(from)
+        && MonitorOf(from) = MonitorOf(hwnd)
+        WinMinimize(from)
+    WinActivate("ahk_id " hwnd)
+    WinWaitActive("ahk_id " hwnd, , 1)
+    if IsSession(hwnd)
+        try ControlFocus(IsTilon(hwnd) ? "IHWindowClass1" : "FLUTTERVIEW1", "ahk_id " hwnd)
+    CursorInto(hwnd)
+    return true
+}
+
+CursorInto(hwnd) {
+    try WinGetPos(&x, &y, &w, &h, hwnd)
+    catch
+        return
+    pt := Buffer(8)
+    DllCall("GetCursorPos", "Ptr", pt)
+    cx := NumGet(pt, 0, "Int"), cy := NumGet(pt, 4, "Int")
+    if (cx >= x && cx < x + w && cy >= y && cy < y + h)
+        return
+    DllCall("SetCursorPos", "Int", x + w // 2, "Int", y + h // 2)
+}
+
+MonitorOf(hwnd) => DllCall("MonitorFromWindow", "Ptr", hwnd, "UInt", 2, "Ptr")
+
+FillsMonitor(hwnd) {
+    try WinGetPos(&x, &y, &w, &h, hwnd)
+    catch
+        return false
+    mi := Buffer(40, 0)
+    NumPut("UInt", 40, mi)
+    if !DllCall("GetMonitorInfo", "Ptr", MonitorOf(hwnd), "Ptr", mi)
+        return false
+    return x <= NumGet(mi, 4, "Int") && y <= NumGet(mi, 8, "Int")
+        && x + w >= NumGet(mi, 12, "Int") && y + h >= NumGet(mi, 16, "Int")
+}
+
+SessionIcon(kind) => Chr(kind = "T" ? 0xF015F : kind = "R" ? 0xF1483 : 0xF02DC)
+
+SessionOverlay(entries) {
+    global sessOverlays
+    if sessOverlays.Length && sessOverlays[1].ctl.Length = entries.Length
+        return SessionOverlayPaint()
+    SessionOverlayClose()
+    loop MonitorGetCount() {
+        MonitorGet(A_Index, &l, &t, &r)
+        g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
+        g.BackColor := "1C1D26"
+        g.MarginX := 8, g.MarginY := 8
+        ctl := []
+        for i, e in entries {
+            g.SetFont("s9 w700", "Segoe UI")
+            hint := g.AddText((i = 1 ? "xm ym" : "x+6 yp") " h28 0x200 Center", "  " (e.key = "" ? "SPC" : StrUpper(e.key)) "  ")
+            g.SetFont("s12 w400", "0xProto Nerd Font Propo")
+            icon := g.AddText("x+0 yp h28 0x200", " " SessionIcon(e.kind) " ")
+            g.SetFont("s10 w600", "Segoe UI")
+            name := g.AddText("x+0 yp h28 0x200", e.name "   ")
+            ctl.Push([hint, icon, name])
+        }
+        sessOverlays.Push({gui: g, ctl: ctl, l: l, t: t, r: r})
+    }
+    SessionOverlayPaint()
+    for o in sessOverlays {
+        g := o.gui
+        try DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", g.Hwnd, "UInt", 33, "Int*", 2, "UInt", 4)
+        WinSetTransparent(242, g.Hwnd)
+        g.Show("NoActivate AutoSize x-32000 y-32000")
+        WinGetPos(, , &w, , g.Hwnd)
+        WinMove(o.l + (o.r - o.l - w) // 2, o.t + 64, , , g.Hwnd)
+        WinRedraw(g.Hwnd)
+    }
+}
+
+SessionOverlayPaint() {
+    cur := SessionIndex(SessionEntries(), sessCur)
+    for o in sessOverlays {
+        for i, c in o.ctl {
+            bg := i = sessSel ? "35467A" : "1C1D26"
+            c[1].Opt("+Background" (i = sessSel ? "4A5F9E" : "2A2D3A"))
+            c[1].SetFont("c" (i = sessSel ? "FFFFFF" : "8FB8FF"))
+            c[2].Opt("+Background" bg)
+            c[2].SetFont("c" (i = cur || i = sessSel ? "8FB8FF" : "8A8C99"))
+            c[3].Opt("+Background" bg)
+            c[3].SetFont("c" (i = sessSel ? "FFFFFF" : "B4B6C2"))
+            for t in c
+                t.Redraw()
+        }
+    }
+}
+
+SessionOverlayClose() {
+    global sessOverlays
+    for o in sessOverlays
+        o.gui.Destroy()
+    sessOverlays := []
+}
+
 ; Per-shortcut blocks — ONLY relevant on machines without the kernel remap
 ; (there, physical Win is a real Win key and these can mute native leftovers).
 ; On remapped machines no Win modifier ever exists, so nothing to block.
@@ -473,13 +779,28 @@ HideZebarFromAltTab() {
 SetTimer(HideZebarFromAltTab, 2000)
 
 VmActive() => WinActive("ahk_exe AccordD64.exe")
+
+; Tilon's RDP client re-takes the top of the hook chain and then swallows
+; every physical key (observed: lastHotkey froze while F13+Tab was pressed
+; inside Tilon; injected keys still got through). Keyboard input the system
+; saw but this hook did not means we were bumped.
+RehookUnderTilon() {
+    static last := 0
+    if !VmActive() || A_TimeIdle > 1000 || A_TimeIdleKeyboard - A_TimeIdle < 150
+        return
+    if A_TickCount - last < 1000
+        return
+    last := A_TickCount
+    InstallKeybdHook(true, true)
+}
+SetTimer(RehookUnderTilon, 200)
 RawF13() => FileExist(A_Temp "\vm-raw-f13.flag")
 HyperHeld() => GetKeyState("Ctrl") || GetKeyState("Alt")
 
 try FileDelete(A_Temp "\vm-raw-f13.flag")
 
 global vmWinHeld := false
-#HotIf VmActive() && !RawF13()
+#HotIf VmActive() && !RawF13() && !sessPicking && !sessF13Latch && !sessForward
 *F13:: {
     global vmWinHeld
     MarkHotkey("VmWin")
@@ -488,7 +809,14 @@ global vmWinHeld := false
 }
 #HotIf
 ~*F13 up:: {
-    global vmWinHeld
+    global vmWinHeld, sessF13Latch, sessForward
+    sessF13Latch := false
+    if sessForward {
+        sessForward := false
+        Send("{F13 up}")
+    }
+    if sessPicking
+        SessionCommit()
     if vmWinHeld {
         vmWinHeld := false
         Send("{Blind}{LWin up}")
@@ -586,6 +914,7 @@ MonitorImeState() {
         }
     }
     SyncGlazePause()
+    SessionTrack(hwnd)
     if GameForeground(hwnd)
         return
     mode := IME_GetConversionMode(hwnd)
