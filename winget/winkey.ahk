@@ -318,6 +318,7 @@ SessionTrack(hwnd) {
 
 SessionTab() {
     global sessPicking, sessF13Latch, sessSel, vmWinHeld
+    Critical
     MarkHotkey("Session")
     entries := SessionEntries()
     if entries.Length < 2
@@ -335,11 +336,14 @@ SessionTab() {
     sessSel := Mod(sessSel - 1 + step + entries.Length, entries.Length) + 1
     WriteSessionState(entries)
     SessionOverlay(entries)
+    DbgLog("SESSION tab sel=" sessSel "/" entries.Length)
     SetTimer(SessionCancel, -10000)
 }
 
 SessionCancel(*) {
     global sessPicking
+    if sessPicking
+        DbgLog("SESSION close")
     SetTimer(SessionCancel, 0)
     sessPicking := false
     SessionOverlayClose()
@@ -349,6 +353,7 @@ SessionCancel(*) {
 SessionCommit() {
     entries := SessionEntries()
     sel := sessSel
+    DbgLog("SESSION commit sel=" sel "/" entries.Length)
     SessionCancel()
     if sel <= entries.Length
         SessionFocus(entries[sel].hwnd)
@@ -380,17 +385,25 @@ SessionFocus(hwnd) {
     if !hwnd {
         hwnd := sessLastLocal
         if !(hwnd && WinExist("ahk_id " hwnd))
+            hwnd := TopLocalWindow()
+        if !hwnd {
+            DbgLog("SESSION focus local: no window")
             return false
+        }
     }
-    from := WinExist("A")
     if WinGetMinMax(hwnd) = -1
         WinRestore(hwnd)
-    ; A fullscreen session left behind on the same monitor keeps covering the
-    ; bar strip above the newly focused window (Tilon showed its own toolbar
-    ; and desktop edge there).
-    if from && from != hwnd && IsSession(from) && FillsMonitor(from)
-        && MonitorOf(from) = MonitorOf(hwnd)
-        WinMinimize(from)
+    ; A fullscreen session left behind on the target's monitor keeps covering
+    ; the bar strip above the newly focused window (Tilon showed its own
+    ; toolbar and desktop edge there).
+    hidden := 0
+    for w in SessionWindows() {
+        if w != hwnd && MonitorOf(w) = MonitorOf(hwnd) && WinGetMinMax(w) != -1 && FillsMonitor(w) {
+            WinMinimize(w)
+            hidden++
+        }
+    }
+    DbgLog("SESSION focus " WinGetProcessName(hwnd) " minimized=" hidden)
     WinActivate("ahk_id " hwnd)
     WinWaitActive("ahk_id " hwnd, , 1)
     if IsSession(hwnd)
@@ -409,6 +422,23 @@ CursorInto(hwnd) {
     if (cx >= x && cx < x + w && cy >= y && cy < y + h)
         return
     DllCall("SetCursorPos", "Int", x + w // 2, "Int", y + h // 2)
+}
+
+TopLocalWindow() {
+    for hwnd in WinGetList() {
+        try {
+            if !DllCall("IsWindowVisible", "Ptr", hwnd) || WinGetTitle(hwnd) = ""
+                || (WinGetExStyle(hwnd) & 0x80) || IsSession(hwnd)
+                continue
+            if WinGetClass(hwnd) ~= "^(Progman|WorkerW|Shell_TrayWnd|Shell_SecondaryTrayWnd|AutoHotkeyGUI)$"
+                continue
+            cloaked := 0
+            DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", hwnd, "UInt", 14, "UInt*", &cloaked, "UInt", 4)
+            if !cloaked
+                return hwnd
+        }
+    }
+    return 0
 }
 
 MonitorOf(hwnd) => DllCall("MonitorFromWindow", "Ptr", hwnd, "UInt", 2, "Ptr")
@@ -452,12 +482,14 @@ SessionOverlay(entries) {
     SessionOverlayPaint()
     for o in sessOverlays {
         g := o.gui
-        try DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", g.Hwnd, "UInt", 33, "Int*", 2, "UInt", 4)
-        WinSetTransparent(242, g.Hwnd)
-        g.Show("NoActivate AutoSize x-32000 y-32000")
-        WinGetPos(, , &w, , g.Hwnd)
-        WinMove(o.l + (o.r - o.l - w) // 2, o.t + 64, , , g.Hwnd)
-        WinRedraw(g.Hwnd)
+        try {
+            DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", g.Hwnd, "UInt", 33, "Int*", 2, "UInt", 4)
+            WinSetTransparent(242, g.Hwnd)
+            g.Show("NoActivate AutoSize x-32000 y-32000")
+            WinGetPos(, , &w, , g.Hwnd)
+            WinMove(o.l + (o.r - o.l - w) // 2, o.t + 64, , , g.Hwnd)
+            WinRedraw(g.Hwnd)
+        }
     }
 }
 
@@ -465,15 +497,17 @@ SessionOverlayPaint() {
     cur := SessionIndex(SessionEntries(), sessCur)
     for o in sessOverlays {
         for i, c in o.ctl {
-            bg := i = sessSel ? "35467A" : "1C1D26"
-            c[1].Opt("+Background" (i = sessSel ? "4A5F9E" : "2A2D3A"))
-            c[1].SetFont("c" (i = sessSel ? "FFFFFF" : "8FB8FF"))
-            c[2].Opt("+Background" bg)
-            c[2].SetFont("c" (i = cur || i = sessSel ? "8FB8FF" : "8A8C99"))
-            c[3].Opt("+Background" bg)
-            c[3].SetFont("c" (i = sessSel ? "FFFFFF" : "B4B6C2"))
-            for t in c
-                t.Redraw()
+            try {
+                bg := i = sessSel ? "35467A" : "1C1D26"
+                c[1].Opt("+Background" (i = sessSel ? "4A5F9E" : "2A2D3A"))
+                c[1].SetFont("c" (i = sessSel ? "FFFFFF" : "8FB8FF"))
+                c[2].Opt("+Background" bg)
+                c[2].SetFont("c" (i = cur || i = sessSel ? "8FB8FF" : "8A8C99"))
+                c[3].Opt("+Background" bg)
+                c[3].SetFont("c" (i = sessSel ? "FFFFFF" : "B4B6C2"))
+                for t in c
+                    t.Redraw()
+            }
         }
     }
 }
@@ -791,6 +825,7 @@ RehookUnderTilon() {
     if A_TickCount - last < 1000
         return
     last := A_TickCount
+    DbgLog("SESSION rehook")
     InstallKeybdHook(true, true)
 }
 SetTimer(RehookUnderTilon, 200)
