@@ -7,7 +7,7 @@ ZSH="${ZSH:-$XDG_CONFIG_HOME/zsh/oh-my-zsh}"
 # shellcheck source=../lib/common.sh
 source "$DOTFILES_PATH/lib/common.sh"
 
-DEFAULT_STEPS="os brew mise pnpm uv omz yazi tmux nvim gcloud codex-plugins kiro"
+DEFAULT_STEPS="os brew mise pnpm uv omz yazi tmux nvim gcloud codex codex-plugins kiro claude agy"
 EXTRA_STEPS="winget"
 
 usage() {
@@ -122,6 +122,11 @@ step_gcloud() {
   run gcloud components update --quiet
 }
 
+step_codex() {
+  have codex || { log_skip "codex not found"; return 0; }
+  run codex update </dev/null
+}
+
 step_codex-plugins() {
   have codex || { log_skip "codex not found"; return 0; }
   local markets
@@ -137,6 +142,16 @@ step_codex-plugins() {
 step_kiro() {
   have kiro-cli || { log_skip "kiro-cli not found"; return 0; }
   run kiro-cli update </dev/null
+}
+
+step_claude() {
+  have claude || { log_skip "claude not found"; return 0; }
+  run claude update </dev/null
+}
+
+step_agy() {
+  have agy || { log_skip "agy not found"; return 0; }
+  run agy update </dev/null
 }
 
 step_winget() {
