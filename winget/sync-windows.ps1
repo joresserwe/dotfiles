@@ -67,7 +67,8 @@ foreach ($f in 'ApplicationConfig.json', 'HotkeysConfig.json') {
   $snap = Join-Path $src "sharex\$f"
   try {
     $text = [IO.File]::ReadAllText($live)
-    $text = [regex]::Replace($text, '(?m)^ *"(MainFormPosition|MainFormSize|ScreenRecordRegion|MagnifierPixelCount)": .*\n', '')
+    $text = [regex]::Replace($text, '(?m)^ *"(MainFormPosition|MainFormSize|ScreenRecordRegion|MagnifierPixelCount|ToolbarPosition)": .*\n', '')
+    $text = [regex]::Replace($text, ',(\r?\n *[}\]])', '$1')
     if ((Test-Path -LiteralPath $snap) -and ([IO.File]::ReadAllText($snap) -eq $text)) { continue }
     [IO.File]::WriteAllText($snap, $text, (New-Object System.Text.UTF8Encoding($false)))
   } catch { continue }

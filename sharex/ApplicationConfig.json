@@ -188,8 +188,7 @@
         "UseSquareMagnifier": false,
         "MagnifierSize": 150,
         "ShowCenterCrosshair": true,
-        "ShowScreenCrosshair": false,
-        "ToolbarPosition": "0, 0"
+        "ShowScreenCrosshair": false
       },
       "FFmpegOptions": {
         "OverrideCLIPath": false,
