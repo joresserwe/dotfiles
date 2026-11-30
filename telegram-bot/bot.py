@@ -9,6 +9,7 @@
 # ///
 import asyncio
 import base64
+import ctypes
 import datetime as dt
 import fnmatch
 import html
@@ -86,15 +87,18 @@ def wsl_to_windows(path: str) -> Path:
     return Path(rf"\\wsl.localhost\{CFG['wsl_distro']}\\") / path.lstrip("/")
 
 
+def wsl_script(name: str, *args: str) -> list[str]:
+    return [
+        "wsl.exe", "-d", CFG["wsl_distro"], "-e", "zsh", "-lc", 'exec "$0" "$@"',
+        f"{CFG['wsl_dotfiles']}/telegram-bot/{name}", *args,
+    ]
+
+
 async def wsl_env() -> dict:
     if WSL and time.monotonic() - WSL["loaded"] < WSL_TTL:
         return WSL
     try:
-        rc, out, err = await run(
-            "wsl.exe", "-d", CFG["wsl_distro"], "-e", "zsh", "-lc", 'exec "$0"',
-            f"{CFG['wsl_dotfiles']}/telegram-bot/env.sh",
-            timeout=90,
-        )
+        rc, out, err = await run(*wsl_script("env.sh"), timeout=90)
         if rc != 0:
             raise RuntimeError((err or out).decode("utf-8", "replace").strip() or f"exit {rc}")
         env = json.loads(out.decode("utf-8"))
@@ -215,6 +219,14 @@ async def keep_typing(update: Update, ctx: ContextTypes.DEFAULT_TYPE, action=Cha
         await asyncio.sleep(4)
 
 
+async def edit(query, text: str, **kwargs) -> None:
+    try:
+        await query.edit_message_text(text, **kwargs)
+    except BadRequest as e:
+        if "not modified" not in str(e):
+            raise
+
+
 def bar(pct: float, width: int = 12) -> str:
     filled = max(0, min(width, round(pct / 100 * width)))
     return "█" * filled + "░" * (width - filled)
@@ -327,12 +339,12 @@ async def do_power(action: str, query) -> None:
     if argv:
         rc, out, err = await run(*argv, timeout=15)
         if rc != 0:
-            await query.edit_message_text(f"⚠️ 실패: {(err or out).decode('utf-8', 'replace').strip()}")
+            await edit(query, f"⚠️ 실패: {(err or out).decode('utf-8', 'replace').strip()}")
             return
         abort = InlineKeyboardMarkup([[InlineKeyboardButton("멈추기", callback_data="abort")]])
-        await query.edit_message_text(done, reply_markup=abort)
+        await edit(query, done, reply_markup=abort)
         return
-    await query.edit_message_text(done)
+    await edit(query, done)
     await asyncio.sleep(2)
     await powershell(
         "Add-Type -AssemblyName System.Windows.Forms;"
@@ -344,6 +356,76 @@ async def do_power(action: str, query) -> None:
 async def cmd_lock(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await run("rundll32.exe", "user32.dll,LockWorkStation", timeout=10)
     await update.effective_message.reply_text("🔒 화면을 잠갔어요")
+
+
+HWND_BROADCAST = 0xFFFF
+WM_SYSCOMMAND = 0x0112
+SC_MONITORPOWER = 0xF170
+MONITOR_OFF = 2
+
+
+@owner_only
+async def cmd_screenoff(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text("🌑 화면을 꺼요 (마우스나 키보드를 쓰면 다시 켜져요)")
+    await asyncio.sleep(1)
+    ctypes.windll.user32.PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, MONITOR_OFF)
+
+
+SESSION_STATES = {
+    "busy": (0, "🔵", "작업 중"),
+    "waiting": (1, "🟠", "응답 필요"),
+    "idle": (2, "💤", "대기"),
+    "shell": (3, "⌨️", "셸"),
+}
+SESSIONS_KEYS = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 새로고침", callback_data="btw")]])
+
+
+def ago(since: float) -> str:
+    seconds = time.time() - since
+    return "방금" if seconds < 60 else human_duration(seconds)
+
+
+def render_session(s: dict) -> str:
+    _, icon, label = SESSION_STATES.get(s["status"], (9, "❔", s["status"]))
+    tool = "Claude" if s["tool"] == "claude" else "Codex"
+    model = s["model"].removeprefix("claude-")
+    lines = [
+        f"{icon} <b>{tool} · {html.escape(s['name'] or '새 세션')}</b> — {label} {ago(s['since'])}",
+        f"<i>{html.escape(s['cwd'])}{' · ' + html.escape(model) if model else ''}</i>",
+    ]
+    if s["prompt"]:
+        lines.append(f"💬 {html.escape(s['prompt'])}")
+    if s["activity"] and s["status"] in ("busy", "waiting"):
+        lines.append(f"🔧 {html.escape(s['activity'])}")
+    if s["reply"]:
+        lines.append(f"↩️ {html.escape(s['reply'])}")
+    return "\n".join(lines)
+
+
+async def render_sessions() -> str:
+    rc, out, err = await run(*wsl_script("sessions.py"), timeout=60)
+    if rc != 0:
+        return f"⚠️ 세션 정보를 못 읽었어요\n{html.escape((err or out).decode('utf-8', 'replace').strip()[-1000:])}"
+    sessions = json.loads(out.decode("utf-8").strip().splitlines()[-1])
+    if not sessions:
+        return "실행 중인 Claude·Codex 세션이 없어요"
+    sessions.sort(key=lambda s: (SESSION_STATES.get(s["status"], (9,))[0], -s["since"]))
+    head = f"🧠 세션 {len(sessions)}개 · {dt.datetime.now():%H:%M}"
+    text = head
+    for i, s in enumerate(sessions):
+        block = "\n\n" + render_session(s)
+        if len(text) + len(block) > MESSAGE_LIMIT - 100:
+            text += f"\n\n…외 {len(sessions) - i}개"
+            break
+        text += block
+    return text
+
+
+@owner_only
+async def cmd_btw(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        await render_sessions(), parse_mode=ParseMode.HTML, reply_markup=SESSIONS_KEYS
+    )
 
 
 def grab_screens() -> list[bytes]:
@@ -525,11 +607,9 @@ async def ask_claude(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prompt: str
         async with claude_lock:
             state = load_json(STATE_FILE)
             session = state.get("claude_session", "")
-            argv = [
-                "wsl.exe", "-d", CFG["wsl_distro"], "-e", "zsh", "-lc", 'exec "$0" "$@"',
-                f"{CFG['wsl_dotfiles']}/telegram-bot/claude-run.sh", uuid.uuid4().hex,
-                session or "-", state.get("claude_model") or "-",
-            ]
+            argv = wsl_script(
+                "claude-run.sh", uuid.uuid4().hex, session or "-", state.get("claude_model") or "-"
+            )
             try:
                 rc, out, err = await run(*argv, stdin=prompt.encode("utf-8"), timeout=CLAUDE_TIMEOUT)
             except TimeoutError:
@@ -546,7 +626,11 @@ async def ask_claude(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prompt: str
                 return
             if result.get("session_id"):
                 state["claude_session"] = result["session_id"]
-                save_state(state)
+            usage = result.get("modelUsage") or {}
+            if usage:
+                main_model = max(usage, key=lambda m: usage[m].get("outputTokens", 0))
+                state.setdefault("claude_seen", {})[state.get("claude_model") or "default"] = main_model
+            save_state(state)
     finally:
         typing.cancel()
     await reply_long(update, result.get("result") or "")
@@ -571,21 +655,34 @@ MODELS = [
     ("haiku", "Haiku", "가장 빠름"),
     ("sonnet", "Sonnet", "빠르고 가벼움"),
     ("opus", "Opus", "가장 똑똑함"),
-    ("", "계정 기본값", "Claude Code 기본 설정"),
+    ("", "계정 기본값", ""),
 ]
 
 
-def model_menu(current: str):
+def default_model_desc() -> str:
+    return f"Claude Code 설정: {WSL['claude_default']}" if WSL.get("claude_default") else "Claude Code 기본 설정"
+
+
+def model_menu(state: dict):
+    current = state.get("claude_model", "")
     rows = [[InlineKeyboardButton(
-        f"{'✅ ' if key == current else ''}{label} · {desc}", callback_data=f"model:{key}"
+        f"{'✅ ' if key == current else ''}{label} · {desc or default_model_desc()}", callback_data=f"model:{key}"
     )] for key, label, desc in MODELS]
     label = next((label for key, label, _ in MODELS if key == current), current)
-    return f"🧠 지금 모델: {label}\n바꿀 모델을 골라주세요 (대화는 이어져요)", InlineKeyboardMarkup(rows)
+    if not current:
+        label += f" ({default_model_desc()})"
+    seen = state.get("claude_seen", {}).get(current or "default")
+    used = f"\n마지막 응답 모델: {seen}" if seen else ""
+    return f"🧠 지금 모델: {label}{used}\n바꿀 모델을 골라주세요 (대화는 이어져요)", InlineKeyboardMarkup(rows)
 
 
 @owner_only
 async def cmd_model(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    text, keys = model_menu(load_json(STATE_FILE).get("claude_model", ""))
+    try:
+        await wsl_env()
+    except RuntimeError:
+        pass
+    text, keys = model_menu(load_json(STATE_FILE))
     await update.effective_message.reply_text(text, reply_markup=keys)
 
 
@@ -597,7 +694,9 @@ COMMANDS = [
     ("v", "Hyper+V로 입력할 텍스트 (/v 텍스트)"),
     ("new", "Claude 대화 새로 시작"),
     ("model", "Claude 모델 선택"),
+    ("btw", "실행 중인 Claude·Codex 세션 현황"),
     ("lock", "화면 잠금"),
+    ("screenoff", "화면 끄기"),
     ("sleep", "절전"),
     ("restart", "재시작"),
     ("off", "끄기"),
@@ -617,19 +716,20 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 @owner_only
 async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     data = query.data or ""
+    if data.startswith("model:") and data.split(":", 1)[1] == load_json(STATE_FILE).get("claude_model", ""):
+        await query.answer("이미 선택된 모델이에요")
+        return
+    await query.answer()
     if data == "status":
-        try:
-            await query.edit_message_text(await render_status(), parse_mode=ParseMode.HTML, reply_markup=STATUS_KEYS)
-        except BadRequest as e:
-            if "not modified" not in str(e):
-                raise
+        await edit(query, await render_status(), parse_mode=ParseMode.HTML, reply_markup=STATUS_KEYS)
+    elif data == "btw":
+        await edit(query, await render_sessions(), parse_mode=ParseMode.HTML, reply_markup=SESSIONS_KEYS)
     elif data.startswith("power:"):
         await do_power(data.split(":", 1)[1], query)
     elif data == "abort":
         rc, _, _ = await run("shutdown.exe", "/a", timeout=10)
-        await query.edit_message_text("✋ 멈췄어요" if rc == 0 else "⚠️ 이미 진행됐거나 멈출 수 없어요")
+        await edit(query, "✋ 멈췄어요" if rc == 0 else "⚠️ 이미 진행됐거나 멈출 수 없어요")
     elif data.startswith("model:"):
         key = data.split(":", 1)[1]
         if key not in {k for k, _, _ in MODELS}:
@@ -637,10 +737,10 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         state = load_json(STATE_FILE)
         state["claude_model"] = key
         save_state(state)
-        text, keys = model_menu(key)
-        await query.edit_message_text(text, reply_markup=keys)
+        text, keys = model_menu(state)
+        await edit(query, text, reply_markup=keys)
     elif data == "cancel":
-        await query.edit_message_text("취소했어요")
+        await edit(query, "취소했어요")
 
 
 async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
@@ -680,6 +780,8 @@ def main() -> int:
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("lock", cmd_lock))
+    app.add_handler(CommandHandler("screenoff", cmd_screenoff))
+    app.add_handler(CommandHandler("btw", cmd_btw))
     for action in POWER:
         app.add_handler(CommandHandler(action, power_command(action)))
     app.add_handler(CallbackQueryHandler(on_callback))
