@@ -257,6 +257,7 @@ for pkg in \
 done
 # atuin
 create_link "$DOTFILES_PATH/atuin/config.toml" "$XDG_CONFIG_HOME/atuin/config.toml"
+create_link "$DOTFILES_PATH/atuin/themes/catppuccin-mocha-mauve.toml" "$XDG_CONFIG_HOME/atuin/themes/catppuccin-mocha-mauve.toml"
 # mise
 create_link "$DOTFILES_PATH/mise/config.toml" "$XDG_CONFIG_HOME/mise/config.toml"
 create_link "$DOTFILES_PATH/wget/wgetrc" "$XDG_CONFIG_HOME/wget/wgetrc"

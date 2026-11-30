@@ -95,6 +95,8 @@ export DUCKDB_HISTORY="$XDG_STATE_HOME/duckdb/history"
 export PSQL_HISTORY="$XDG_STATE_HOME/psql/history"
 export SQLITE_HISTORY="$XDG_STATE_HOME/sqlite/history"
 
+export ATUIN_THEME_DIR="$XDG_CONFIG_HOME/atuin/themes"
+
 export WGETRC="$XDG_CONFIG_HOME/wget/wgetrc"
 
 export PLAYWRIGHT_BROWSERS_PATH="$XDG_CACHE_HOME/ms-playwright"

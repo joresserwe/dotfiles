@@ -355,6 +355,7 @@ if [ -d "$XDG_CONFIG_HOME/tmux/plugins/tmux-fingers" ] && [ ! -x "$FINGERS_BIN" 
 fi
 
 create_link "$DOTFILES_PATH/atuin/config.toml" "$XDG_CONFIG_HOME/atuin/config.toml"
+create_link "$DOTFILES_PATH/atuin/themes/catppuccin-mocha-mauve.toml" "$XDG_CONFIG_HOME/atuin/themes/catppuccin-mocha-mauve.toml"
 
 create_link "$DOTFILES_PATH/mise/config.toml" "$XDG_CONFIG_HOME/mise/config.toml"
 
