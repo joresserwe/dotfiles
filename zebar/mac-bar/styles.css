@@ -514,8 +514,10 @@ i {
   background: rgba(255, 255, 255, 0.05);
 }
 .mk-tab {
-  display: grid;
-  gap: 4px;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
   padding: 7px 10px;
   border-radius: 7px;
   text-align: left;
@@ -569,8 +571,8 @@ i {
 .mk-tab-name { display: flex; justify-content: space-between; }
 .mk-tab-px {
   display: flex;
-  justify-content: space-between;
   align-items: baseline;
+  gap: 6px;
   font-size: 17px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
