@@ -7,7 +7,7 @@ ZSH="${ZSH:-$XDG_CONFIG_HOME/zsh/oh-my-zsh}"
 # shellcheck source=../lib/common.sh
 source "$DOTFILES_PATH/lib/common.sh"
 
-DEFAULT_STEPS="os brew mise pnpm uv omz yazi tmux nvim gcloud codex-plugins"
+DEFAULT_STEPS="os brew mise pnpm uv omz yazi tmux nvim gcloud codex-plugins kiro"
 EXTRA_STEPS="winget"
 
 usage() {
@@ -132,6 +132,11 @@ step_codex-plugins() {
   else
     log_skip "googlechrome marketplace not configured"
   fi
+}
+
+step_kiro() {
+  have kiro-cli || { log_skip "kiro-cli not found"; return 0; }
+  run kiro-cli update </dev/null
 }
 
 step_winget() {
