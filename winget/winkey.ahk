@@ -204,6 +204,7 @@ sessionStateFile := A_ScriptDir "\..\zebar\mac-bar\session-state.txt"
 ~F13 & Space::SessionKey(ThisHotkey)
 #HotIf
 #HotIf sessPicking
+*Tab::SessionTab()
 *Esc::SessionCancel()
 #HotIf
 
@@ -311,7 +312,8 @@ SessionTrack(hwnd) {
     if ctx != sessCur {
         sessPrev := sessCur, sessCur := ctx
         if IsTilon(ctx)
-            SetTimer(() => InstallKeybdHook(true, true), -300)
+            for delay in [150, 400, 1000, 2500]
+                SetTimer(() => InstallKeybdHook(true, true), -delay)
     }
     WriteSessionState()
 }
@@ -337,6 +339,10 @@ SessionTab() {
     WriteSessionState(entries)
     SessionOverlay(entries)
     DbgLog("SESSION tab sel=" sessSel "/" entries.Length)
+    ; Opening the picker over Tilon let its RDP hook bump ours again: the
+    ; following Tabs vanished for seconds while F13 repeats still arrived.
+    if VmActive()
+        InstallKeybdHook(true, true)
     SetTimer(SessionCancel, -10000)
 }
 
@@ -409,6 +415,10 @@ SessionFocus(hwnd) {
     if IsSession(hwnd)
         try ControlFocus(IsTilon(hwnd) ? "IHWindowClass1" : "FLUTTERVIEW1", "ahk_id " hwnd)
     CursorInto(hwnd)
+    if IsTilon(hwnd) {
+        Sleep(50)
+        InstallKeybdHook(true, true)
+    }
     return true
 }
 
@@ -814,18 +824,21 @@ SetTimer(HideZebarFromAltTab, 2000)
 
 VmActive() => WinActive("ahk_exe AccordD64.exe")
 
-; Tilon's RDP client re-takes the top of the hook chain and then swallows
-; every physical key (observed: lastHotkey froze while F13+Tab was pressed
-; inside Tilon; injected keys still got through). Keyboard input the system
-; saw but this hook did not means we were bumped.
+; Tilon's RDP client re-takes the top of the hook chain, repeatedly and
+; seconds after it gains focus, and then swallows every physical key
+; (observed: lastHotkey froze while F13+Tab was pressed inside Tilon; injected
+; keys still got through). Keyboard input the system saw but this hook did not
+; means we were bumped; the idle-time re-install keeps the bump window short.
 RehookUnderTilon() {
     static last := 0
-    if !VmActive() || A_TimeIdle > 1000 || A_TimeIdleKeyboard - A_TimeIdle < 150
+    if !VmActive()
         return
-    if A_TickCount - last < 1000
+    missed := A_TimeIdle <= 1000 && A_TimeIdleKeyboard - A_TimeIdle >= 150
+    if missed ? A_TickCount - last < 300 : A_TickCount - last < 1000 || A_TimeIdleKeyboard < 400
         return
     last := A_TickCount
-    DbgLog("SESSION rehook")
+    if missed
+        DbgLog("SESSION rehook (missed input)")
     InstallKeybdHook(true, true)
 }
 SetTimer(RehookUnderTilon, 200)
