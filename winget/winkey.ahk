@@ -632,7 +632,7 @@ CycleOnMonitor(dir) {
 }
 ; F13 combos (physical Win+U/D/F after the kernel remap). `~F13 &` keeps F13
 ; flowing to glazewm's hook — see the F13 comment block above.
-#HotIf !VmActive() && !HyperHeld()
+#HotIf !SessionActive() && !HyperHeld()
 ~F13 & u::(MarkHotkey("WinU"), CycleOnMonitor(1))
 ~F13 & d::(MarkHotkey("WinD"), CycleOnMonitor(-1))
 ; Win+F was glazewm's wm-cycle-focus, but that needs a focused window as
@@ -717,7 +717,7 @@ FloatKey(dir, dx, dy) {
     if !FloatNav(dx, dy)
         RunWait(gw ' command focus --workspace-in-direction ' dir, , 'Hide')
 }
-#HotIf FileExist(A_Temp "\glazewm-float-focus.flag") && !VmActive() && !HyperHeld()
+#HotIf FileExist(A_Temp "\glazewm-float-focus.flag") && !SessionActive() && !HyperHeld()
 ~F13 & h::FloatKey("left", -1, 0)
 ~F13 & j::FloatKey("down", 0, 1)
 ~F13 & k::FloatKey("up", 0, -1)
@@ -742,7 +742,7 @@ FloatKey(dir, dx, dy) {
 ; is dispatched here too: f13+shift+z = restore most-recently-minimized via
 ; restore-window.ps1 (low-frequency, spawn cost acceptable there).
 global curActiveHwnd := 0, prevActiveHwnd := 0
-#HotIf !VmActive() && !HyperHeld()
+#HotIf !SessionActive() && !HyperHeld()
 ~F13 & z:: {
     global prevActiveHwnd
     if GetKeyState("Shift", "P") {
@@ -785,7 +785,7 @@ JumpToWindow(idx) {
         WinActivate("ahk_id " hwnd)
     }
 }
-#HotIf !VmActive() && !HyperHeld()
+#HotIf !SessionActive() && !HyperHeld()
 ~F13 & a::JumpToWindow(1)
 ~F13 & s:: {
     if GetKeyState("Shift", "P") {
@@ -823,6 +823,7 @@ HideZebarFromAltTab() {
 SetTimer(HideZebarFromAltTab, 2000)
 
 VmActive() => WinActive("ahk_exe AccordD64.exe")
+SessionActive() => IsSession(WinExist("A"))
 
 ; Tilon's RDP client re-takes the top of the hook chain, repeatedly and
 ; seconds after it gains focus, and then swallows every physical key
