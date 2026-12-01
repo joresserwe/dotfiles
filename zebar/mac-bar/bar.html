@@ -351,6 +351,79 @@
         return gpu;
       }
 
+      function useWallpaperPalette() {
+        useEffect(() => {
+          const topic = 'dotfiles.mac-bar.palette';
+          const channel = new BroadcastChannel(topic);
+          const controller = new AbortController();
+          const { signal } = controller;
+          const stopped = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+          const rootStyle = document.documentElement.style;
+
+          async function apply(text) {
+            let screens;
+            try { screens = JSON.parse(text).screens; } catch { return; }
+            if (!Array.isArray(screens)) return;
+            const at = await zebar.currentWidget().window.tauri.outerPosition().catch(() => null);
+            if (signal.aborted || !at) return;
+            const own = screens.find(s => at.x >= s.x && at.x < s.x + s.w && at.y >= s.y && at.y < s.y + s.h);
+            for (const [prop, value] of [['--bg-rgb', own?.bg], ['--accent-rgb', own?.accent]]) {
+              if (value) rootStyle.setProperty(prop, value);
+              else rootStyle.removeProperty(prop);
+            }
+          }
+          channel.onmessage = event => apply(event.data);
+          try {
+            const saved = localStorage.getItem(topic);
+            if (saved) apply(saved);
+          } catch {}
+
+          function publish(text) {
+            if (signal.aborted) return;
+            try { localStorage.setItem(topic, text); } catch {}
+            channel.postMessage(text);
+            apply(text);
+          }
+
+          async function sample() {
+            const cwd = zebar.currentWidget().htmlPath.replace(/[^\\/]+$/, '');
+            let sampler;
+            let heartbeat;
+            try {
+              sampler = await zebar.shellSpawn('powershell.exe',
+                ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', '.\\wallpaper-palette.ps1'], { cwd });
+              if (signal.aborted) return;
+              const pid = sampler.processId;
+              const ended = new Promise(resolve => {
+                sampler.onExit(() => { sampler = null; resolve(); });
+                heartbeat = setInterval(() => invoke('shell_write', { pid, buffer: '\n' }).catch(resolve), 5000);
+              });
+              sampler.onStdout(line => { if (line.trim()) publish(line.trim()); });
+              await Promise.race([ended, stopped]);
+            } finally {
+              clearInterval(heartbeat);
+              if (sampler) await invoke('shell_kill', { pid: sampler.processId }).catch(() => {});
+            }
+          }
+
+          async function ownSampler() {
+            while (!signal.aborted) {
+              const started = Date.now();
+              await sample().catch(() => {});
+              const backoff = Date.now() - started < 30000 ? 60000 : 5000;
+              await Promise.race([stopped, new Promise(resolve => setTimeout(resolve, backoff))]);
+            }
+          }
+          navigator.locks.request(topic, { signal }, ownSampler).catch(() => {});
+          function stop() {
+            controller.abort();
+            channel.close();
+          }
+          window.addEventListener('pagehide', stop);
+          return () => { window.removeEventListener('pagehide', stop); stop(); };
+        }, []);
+      }
+
       function useWatchedFile(name, parse) {
         const [value, setValue] = useState(null);
         useEffect(() => {
@@ -2077,6 +2150,7 @@
           return () => { clearTimeout(id); if (typeof unsub === 'function') unsub(); };
         }, []);
         const gpu = useGpu();
+        useWallpaperPalette();
         const quotes = useJson('./quotes.json', QUOTES_POLL_MS);
         const market = useJson('./market.json', MARKET_POLL_MS, quotes?.market);
         const hover = useHoverPanel();
