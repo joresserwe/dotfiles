@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() { printf 'tg-cmd: %s\n' "$1" >&2; exit 1; }
+[ -n "${TG_ACTIONS:-}" ] || die "only usable from the Telegram bot"
+[ $# -gt 0 ] || die "usage: tg-cmd <command> [args...]"
+
+case "$1" in
+  status | screenshot | clip | btw | model | new | lock | screenoff | sleep | restart | off)
+    [ $# -eq 1 ] || die "/$1 takes no arguments" ;;
+  volume) [ $# -le 2 ] || die 'usage: tg-cmd volume [<0-100> | +N | -N | mute | unmute | toggle]' ;;
+  v) [ $# -eq 2 ] && [ -n "$2" ] || die 'usage: tg-cmd v "<text>"' ;;
+  *) die "unknown command: $1" ;;
+esac
+
+jq -cn --arg cmd "$1" '{cmd: $cmd, args: $ARGS.positional}' --args "${@:2}" >>"$TG_ACTIONS"
+printf 'queued: /%s (runs after your reply)\n' "$1"

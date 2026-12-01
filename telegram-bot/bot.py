@@ -574,6 +574,16 @@ async def hold_for_hyper_v(text: str) -> bool:
     return line.startswith(b"ready")
 
 
+async def offer_hyper_v(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str) -> bool:
+    if not await hold_for_hyper_v(text):
+        await ctx.bot.send_message(chat_id, "⚠️ Hyper+V 슬롯을 못 열었어요 (AutoHotkey 확인)")
+        return False
+    await ctx.bot.send_message(
+        chat_id, f"⌨️ {HOLD_SECONDS // 60}분 안에 PC에서 Hyper+V로 입력돼요 (Esc 누르면 취소)"
+    )
+    return True
+
+
 @owner_only
 async def cmd_v(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
@@ -583,16 +593,12 @@ async def cmd_v(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not text:
         await msg.reply_text("사용법: /v 텍스트  (또는 메시지에 답장으로 /v)")
         return
-    if not await hold_for_hyper_v(text):
-        await msg.reply_text("⚠️ Hyper+V 슬롯을 못 열었어요 (AutoHotkey 확인)")
+    if not await offer_hyper_v(ctx, msg.chat_id, text):
         return
     try:
         await msg.delete()
     except BadRequest:
         pass
-    await ctx.bot.send_message(
-        msg.chat_id, f"⌨️ {HOLD_SECONDS // 60}분 안에 PC에서 Hyper+V로 입력돼요 (Esc 누르면 취소)"
-    )
 
 
 def safe_name(name: str) -> str:
@@ -668,6 +674,8 @@ async def ask_claude(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prompt: str
     await reply_long(update, result.get("result") or "")
     for f in result.get("files", []):
         await send_path(update, wsl_to_windows(f))
+    for action in result.get("actions", []):
+        await run_chat_action(update, ctx, action.get("cmd", ""), [str(a) for a in action.get("args", [])])
 
 
 @owner_only
@@ -718,6 +726,26 @@ async def cmd_model(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(text, reply_markup=keys)
 
 
+def chat_actions() -> dict:
+    return {
+        "status": cmd_status, "screenshot": cmd_screenshot, "clip": cmd_clip, "btw": cmd_btw,
+        "model": cmd_model, "new": cmd_new, "volume": cmd_volume, "lock": cmd_lock,
+        "screenoff": cmd_screenoff, **{a: power_command(a) for a in POWER},
+    }
+
+
+async def run_chat_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE, cmd: str, args: list[str]) -> None:
+    if cmd == "v":
+        await offer_hyper_v(ctx, update.effective_chat.id, " ".join(args))
+        return
+    handler = chat_actions().get(cmd)
+    if not handler:
+        log.warning("unknown chat action: %s", cmd)
+        return
+    ctx.args = args
+    await handler(update, ctx)
+
+
 COMMANDS = [
     ("status", "PC 상태"),
     ("screenshot", "화면 캡처"),
@@ -741,6 +769,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     lines = "\n".join(f"/{c} — {d}" for c, d in COMMANDS)
     await update.effective_message.reply_text(
         "그냥 보낸 텍스트는 Claude가 처리해요 (예: 다운로드 폴더에 있는 pdf 보내줘, 볼륨 30으로 해줘).\n"
+        "아래 명령도 말로 시켜도 돼요 (예: 화면 잠가줘, 스크린샷 찍어줘).\n"
         "사진·파일은 Documents/telegram-inbox에 저장되고, 설명을 붙이면 Claude가 그 파일로 작업해요.\n\n"
         + lines
     )

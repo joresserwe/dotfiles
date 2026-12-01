@@ -13,9 +13,11 @@ mkdir -p "$runtime" 2>/dev/null && chmod 700 "$runtime" || runtime="$(mktemp -d)
 
 export TG_ENV
 export TG_OUTBOX="$runtime/outbox-$run_id"
+export TG_ACTIONS="$runtime/actions-$run_id"
 export PATH="$here/bin:$PATH"
 : >"$TG_OUTBOX"
-trap 'rm -f "$TG_OUTBOX"' EXIT
+: >"$TG_ACTIONS"
+trap 'rm -f "$TG_OUTBOX" "$TG_ACTIONS"' EXIT
 
 settings="$(jq -c '{permissions: {deny: (
   (.blocked.paths | map("Read(/\(.))", "Read(/\(.)/**)")) +
@@ -28,7 +30,9 @@ Reply in Korean, short, as plain text: Telegram shows Markdown literally, so no 
 WSL home is ~ ($HOME); the Windows user folder is $win_home.
 To deliver a file to the phone, run: tg-send <path> [<path>...] (files only, 50MB max each).
 To check or change the Windows PC's speaker volume, run: tg-volume [get | <0-100> | +N | -N | mute | unmute | toggle] (it prints the resulting state).
-Apart from tg-send and tg-volume you can only read and search files; you cannot edit, delete or run other commands, so say so if asked.
+To run one of the bot's own commands for the user, run: tg-cmd <command> [args]. Commands: status (PC status), screenshot, clip (send the PC clipboard), btw (running Claude/Codex sessions), model (model picker), new (start a fresh conversation), lock (lock the screen), screenoff (turn the displays off), sleep, restart, off (power actions ask the user to confirm with a button), volume [arg] (volume panel with buttons), v "<text>" (stage text the user types on the PC with Hyper+V).
+Queued commands run after your reply and send their own output straight to the user, so do not wait for or describe their results; just say briefly what you queued.
+Apart from tg-send, tg-volume and tg-cmd you can only read and search files; you cannot edit, delete or run other commands, so say so if asked.
 Credential stores (SSH keys, browser profiles, password vaults, .env files and similar) are blocked; do not try to work around that.
 EOF
 )"
@@ -37,7 +41,7 @@ args=(
   -p --output-format json
   --restricted --strict-mcp-config --permission-mode default
   --tools "Read,Glob,Grep,Bash"
-  --allowedTools "Bash(tg-send:*),Bash(tg-volume:*)"
+  --allowedTools "Bash(tg-send:*),Bash(tg-volume:*),Bash(tg-cmd:*)"
   --settings "$settings"
   --add-dir "$win_home"
   --append-system-prompt "$prompt"
@@ -49,4 +53,7 @@ cd "$HOME" || exit 1
 out="$(claude "${args[@]}")"
 rc=$?
 [ -n "$out" ] || exit "$rc"
-jq -c --rawfile files "$TG_OUTBOX" '. + {files: ($files | split("\n") | map(select(length > 0)))}' <<<"$out"
+jq -c --rawfile files "$TG_OUTBOX" --rawfile actions "$TG_ACTIONS" '. + {
+  files: ($files | split("\n") | map(select(length > 0))),
+  actions: ($actions | split("\n") | map(select(length > 0) | fromjson))
+}' <<<"$out"
