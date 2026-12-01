@@ -279,6 +279,7 @@ create_link "$DOTFILES_PATH/bin/playwright-cli" "$HOME/.local/bin/playwright-cli
 create_link "$DOTFILES_PATH/bin/bwc" "$HOME/.local/bin/bwc"
 create_link "$DOTFILES_PATH/bin/bwg" "$HOME/.local/bin/bwg"
 create_link "$DOTFILES_PATH/bin/bw-type" "$HOME/.local/bin/bw-type"
+create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
 
 # -----------------------------------------------------------------------------------------------
 

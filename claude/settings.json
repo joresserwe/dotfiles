@@ -71,7 +71,8 @@
       "Bash(mkdir:*)",
       "Bash(diff:*)",
       "Bash(playwright-cli:*)",
-      "Bash(playwright-win:*)"
+      "Bash(playwright-win:*)",
+      "Bash(codex-task:*)"
     ],
     "deny": [
       "Read(~/.config/git/config.local)",

@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+state_root="${XDG_STATE_HOME:-$HOME/.local/state}/codex-task"
+codex_home="${CODEX_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/codex}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  codex-task run [options] [PROMPT]     start a Codex task (prompt from arg, -f, or stdin)
+  codex-task resume RUN [options] [PROMPT]
+                                         send a follow-up turn to the same Codex thread
+  codex-task show RUN                    reprint the latest turn's report
+  codex-task log RUN [-v] [TURN]         list what Codex did (commands, file edits, messages)
+  codex-task diff RUN                    full patch of the worktree against its base
+  codex-task apply RUN                   apply that patch to the origin working tree
+  codex-task clean RUN|--all-done        remove the worktree and run state
+  codex-task list                        recent runs
+
+run options:
+  -m sol|astra    model (default sol; astra for complex work)
+  -w              write mode: edit in an isolated git worktree of the current tree
+  --inplace       with -w, edit the working directory directly instead
+  -C DIR          working directory (default: current)
+  -e EFFORT       reasoning effort override (low|medium|high|xhigh)
+  -f FILE         read the prompt from FILE
+  -t SECONDS      timeout (default 3600)
+  --schema FILE   JSON Schema for the final message
+
+resume options: -f FILE, -t SECONDS, -e EFFORT
+
+Run state: $XDG_STATE_HOME/codex-task/<RUN>/
+EOF
+}
+
+die() {
+  printf 'codex-task: %s\n' "$*" >&2
+  exit 1
+}
+
+need_run() {
+  [ -n "${1:-}" ] || die "missing RUN (see: codex-task list)"
+  run_dir="$state_root/$1"
+  [ -f "$run_dir/meta" ] || die "no such run: $1"
+  run="$1"
+  . "$run_dir/meta"
+}
+
+write_meta() {
+  {
+    printf 'model=%q\n' "$model"
+    printf 'mode=%q\n' "$mode"
+    printf 'workdir=%q\n' "$workdir"
+    printf 'origin=%q\n' "${origin:-}"
+    printf 'worktree=%q\n' "${worktree:-}"
+    printf 'base=%q\n' "${base:-}"
+    printf 'thread=%q\n' "${thread:-}"
+    printf 'turns=%q\n' "$turns"
+    printf 'created=%q\n' "$created"
+  } >"$run_dir/meta"
+}
+
+read_prompt() {
+  local out="$1" file="$2"
+  shift 2
+  if [ -n "$file" ]; then
+    cat -- "$file" >"$out"
+  elif [ $# -gt 0 ]; then
+    printf '%s\n' "$*" >"$out"
+  elif [ ! -t 0 ]; then
+    cat >"$out"
+  else
+    die "no prompt: pass it as an argument, with -f FILE, or on stdin"
+  fi
+  [ -s "$out" ] || die "empty prompt"
+}
+
+profile_value() {
+  sed -n "s/^$2 = \"\(.*\)\"\$/\1/p" "$codex_home/$1.config.toml" 2>/dev/null | head -n1
+}
+
+model_args() {
+  local resume="$1"
+  case "$model" in
+    astra) ;;
+    sol)
+      if [ "$resume" = 1 ]; then
+        local m e
+        m="$(profile_value sol model)"
+        e="$(profile_value sol model_reasoning_effort)"
+        [ -n "$m" ] || die "cannot read model from $codex_home/sol.config.toml"
+        codex_args+=(-m "$m")
+        [ -z "$e" ] || codex_args+=(-c "model_reasoning_effort=\"$e\"")
+      else
+        codex_args+=(-p sol)
+      fi
+      ;;
+    *) die "unknown model '$model' (sol|astra)" ;;
+  esac
+  [ -z "$effort" ] || codex_args+=(-c "model_reasoning_effort=\"$effort\"")
+}
+
+sandbox_mode() {
+  if [ "$mode" = read ]; then echo read-only; else echo workspace-write; fi
+}
+
+timeout_cmd() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_bin=(timeout -k 15 "$1")
+  elif command -v gtimeout >/dev/null 2>&1; then
+    timeout_bin=(gtimeout -k 15 "$1")
+  else
+    timeout_bin=()
+  fi
+}
+
+fmt_secs() {
+  local s="$1"
+  if [ "$s" -ge 60 ]; then printf '%dm%02ds' $((s / 60)) $((s % 60)); else printf '%ds' "$s"; fi
+}
+
+exec_codex() {
+  local n="$1" limit="$2"
+  local started rc
+  timeout_cmd "$limit"
+  started="$(date +%s)"
+  echo $$ >"$run_dir/pid"
+  set +e
+  (cd "$workdir" && "${timeout_bin[@]}" codex "${codex_args[@]}" \
+    --json -o "$run_dir/last.$n.md" - <"$run_dir/prompt.$n.md" \
+    >"$run_dir/events.$n.jsonl" 2>"$run_dir/stderr.$n.log")
+  rc=$?
+  set -e
+  rm -f "$run_dir/pid"
+  printf '%s %s\n' "$rc" "$(($(date +%s) - started))" >"$run_dir/status.$n"
+  if [ -z "${thread:-}" ]; then
+    thread="$(jq -r 'select(.type=="thread.started") | .thread_id' "$run_dir/events.$n.jsonl" 2>/dev/null | head -n1)"
+  fi
+  write_meta
+  report "$n"
+  return "$rc"
+}
+
+stage_worktree() {
+  git -C "$worktree" add -A
+}
+
+report() {
+  local n="$1" rc secs ev
+  ev="$run_dir/events.$n.jsonl"
+  read -r rc secs <"$run_dir/status.$n"
+  printf '== codex-task %s | %s | %s | turn %s | exit %s | %s\n' \
+    "$run" "$model" "$mode" "$n" "$rc" "$(fmt_secs "$secs")"
+  [ "$rc" = 124 ] && echo "(timed out)"
+  if [ -s "$ev" ]; then
+    local prev='{}'
+    if [ "$n" -gt 1 ] && [ -s "$run_dir/events.$((n - 1)).jsonl" ]; then
+      prev="$(jq -cs '[.[] | select(.type=="turn.completed") | .usage] | last // {}' "$run_dir/events.$((n - 1)).jsonl")"
+    fi
+    jq -rs --argjson p "$prev" '
+      [.[] | select(.type=="item.completed") | .item] as $items
+      | ([$items[] | select(.type=="command_execution")]) as $cmds
+      | ([$cmds[] | select(.exit_code != 0)] | length) as $failed
+      | ([$items[] | select(.type=="file_change") | .changes[]] | length) as $edits
+      | ([.[] | select(.type=="turn.completed") | .usage] | last // {}) as $u
+      | (($u.input_tokens // 0) - ($p.input_tokens // 0)) as $in
+      | (($u.cached_input_tokens // 0) - ($p.cached_input_tokens // 0)) as $cached
+      | (($u.output_tokens // 0) - ($p.output_tokens // 0)) as $out
+      | "activity: \($cmds | length) commands (\($failed) failed), \($edits) file edits, \($in / 1000 | floor)k in (\($cached / 1000 | floor)k cached) / \($out) out"
+    ' "$ev" 2>/dev/null || true
+    jq -r 'select(.type=="error" or .type=="turn.failed") | "error: \(.message // .error.message // tostring)"' "$ev" 2>/dev/null || true
+  fi
+  echo
+  if [ -s "$run_dir/last.$n.md" ]; then
+    cat "$run_dir/last.$n.md"
+    echo
+  else
+    echo "(no final message; stderr tail:)"
+    tail -n 20 "$run_dir/stderr.$n.log" 2>/dev/null || true
+  fi
+  if [ "$mode" = write ]; then
+    echo
+    if [ -n "$worktree" ]; then
+      printf -- '-- changes in %s (base %s)\n' "$worktree" "${base:0:12}"
+      stage_worktree
+      git -C "$worktree" diff --cached --stat "$base" | tail -n 40
+    elif git -C "$workdir" rev-parse --git-dir >/dev/null 2>&1; then
+      printf -- '-- working tree status in %s\n' "$workdir"
+      git -C "$workdir" status --short | head -n 40
+    fi
+  fi
+  echo
+  printf 'follow up: codex-task resume %s <<'"'"'EOF'"'"' ... EOF\n' "$run"
+  [ -z "$worktree" ] || printf 'review: codex-task diff %s | apply: codex-task apply %s | discard: codex-task clean %s\n' "$run" "$run" "$run"
+}
+
+cmd_run() {
+  model=sol mode=read inplace=0 dir="$PWD" effort="" file="" limit=3600 schema=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -m) model="$2"; shift 2 ;;
+      -w) mode=write; shift ;;
+      --inplace) inplace=1; shift ;;
+      -C) dir="$2"; shift 2 ;;
+      -e) effort="$2"; shift 2 ;;
+      -f) file="$2"; shift 2 ;;
+      -t) limit="$2"; shift 2 ;;
+      --schema) schema="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; shift 2 ;;
+      --) shift; break ;;
+      -h | --help) usage; exit 0 ;;
+      -*) die "unknown option: $1" ;;
+      *) break ;;
+    esac
+  done
+  [ "$inplace" = 0 ] || [ "$mode" = write ] || die "--inplace needs -w"
+  dir="$(cd "$dir" && pwd)"
+
+  mkdir -p "$state_root"
+  run_dir="$(mktemp -d "$state_root/XXXXXX")"
+  run="$(basename "$run_dir")"
+  created="$(date '+%Y-%m-%d %H:%M:%S')"
+  turns=1 origin="" worktree="" base="" thread=""
+  trap 'rm -rf "$run_dir"' EXIT
+  read_prompt "$run_dir/prompt.1.md" "$file" "$@"
+
+  workdir="$dir"
+  if [ "$mode" = write ] && [ "$inplace" = 0 ]; then
+    origin="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" ||
+      die "-w needs a git repository (or use -w --inplace)"
+    base="$(git -C "$origin" stash create 2>/dev/null || true)"
+    [ -n "$base" ] || base="$(git -C "$origin" rev-parse HEAD)"
+    worktree="$state_root/worktrees/$run"
+    mkdir -p "$state_root/worktrees"
+    git -C "$origin" worktree add -q --detach "$worktree" "$base"
+    workdir="$worktree${dir#"$origin"}"
+    untracked="$(git -C "$origin" ls-files --others --exclude-standard | wc -l | tr -d ' ')"
+    [ "$untracked" = 0 ] || printf 'note: %s untracked files in %s are not in the worktree\n' "$untracked" "$origin"
+  fi
+  write_meta
+  trap - EXIT
+
+  printf 'run %s started (%s, %s) in %s\n' "$run" "$model" "$mode" "$workdir"
+  codex_args=(exec -s "$(sandbox_mode)" -C "$workdir" --skip-git-repo-check
+    -c 'approval_policy="never"' -c 'agents.enabled=false')
+  model_args 0
+  [ -z "$schema" ] || codex_args+=(--output-schema "$schema")
+  exec_codex 1 "$limit"
+}
+
+cmd_resume() {
+  need_run "${1:-}"
+  shift
+  local file="" limit=3600
+  effort=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -f) file="$2"; shift 2 ;;
+      -t) limit="$2"; shift 2 ;;
+      -e) effort="$2"; shift 2 ;;
+      --) shift; break ;;
+      -*) die "unknown option: $1" ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$thread" ] || die "run $run has no Codex thread id (first turn failed to start)"
+  [ ! -f "$run_dir/pid" ] || ! kill -0 "$(cat "$run_dir/pid")" 2>/dev/null || die "run $run is still running"
+  [ -z "$worktree" ] || [ -d "$worktree" ] || die "worktree $worktree is gone"
+  local n=$((turns + 1))
+  read_prompt "$run_dir/prompt.$n.md" "$file" "$@"
+  turns="$n"
+  write_meta
+  printf 'run %s turn %s started\n' "$run" "$n"
+  codex_args=(exec resume "$thread" -c "sandbox_mode=\"$(sandbox_mode)\""
+    -c 'approval_policy="never"' -c 'agents.enabled=false' --skip-git-repo-check)
+  model_args 1
+  exec_codex "$n" "$limit"
+}
+
+cmd_show() {
+  need_run "${1:-}"
+  [ -f "$run_dir/status.$turns" ] || die "run $run turn $turns has not finished"
+  report "$turns"
+}
+
+cmd_log() {
+  need_run "${1:-}"
+  shift
+  local verbose=0 n
+  if [ "${1:-}" = -v ]; then verbose=1; shift; fi
+  n="${1:-$turns}"
+  [ -f "$run_dir/events.$n.jsonl" ] || die "no events for turn $n"
+  jq -r --argjson v "$verbose" '
+    select(.type=="item.completed") | .item
+    | if .type=="command_execution" then
+        "$ \(.command | sub("^\\S+ -lc "; ""))  [exit \(.exit_code)]"
+        + (if $v == 1 and (.aggregated_output // "") != "" then
+            "\n" + (.aggregated_output | split("\n") | .[:15] | map("    " + .) | join("\n"))
+          else "" end)
+      elif .type=="file_change" then (.changes[] | "~ \(.kind) \(.path)")
+      elif .type=="agent_message" then "> \(.text | split("\n") | .[0])"
+      elif .type=="reasoning" then empty
+      else "· \(.type)" end
+  ' "$run_dir/events.$n.jsonl"
+}
+
+cmd_diff() {
+  need_run "${1:-}"
+  [ -n "$worktree" ] || die "run $run has no worktree"
+  stage_worktree
+  git -C "$worktree" diff --cached --binary "$base"
+}
+
+cmd_apply() {
+  need_run "${1:-}"
+  [ -n "$worktree" ] || die "run $run has no worktree"
+  stage_worktree
+  local patch="$run_dir/apply.patch"
+  git -C "$worktree" diff --cached --binary "$base" >"$patch"
+  [ -s "$patch" ] || { echo "nothing to apply"; return 0; }
+  git -C "$origin" apply --whitespace=nowarn "$patch" ||
+    die "patch did not apply cleanly to $origin; inspect with: codex-task diff $run"
+  git -C "$origin" apply --stat "$patch" 2>/dev/null || git -C "$origin" status --short
+  printf 'applied to %s (worktree kept; codex-task clean %s when done)\n' "$origin" "$run"
+}
+
+remove_run() {
+  need_run "$1"
+  if [ -f "$run_dir/pid" ] && kill -0 "$(cat "$run_dir/pid")" 2>/dev/null; then
+    echo "skip $run: still running"
+    return 0
+  fi
+  if [ -n "$worktree" ] && [ -d "$worktree" ]; then
+    git -C "$origin" worktree remove --force "$worktree" 2>/dev/null || rm -rf "$worktree"
+    git -C "$origin" worktree prune 2>/dev/null || true
+  fi
+  rm -rf "$run_dir"
+  echo "removed $run"
+}
+
+cmd_clean() {
+  [ -n "${1:-}" ] || die "usage: codex-task clean RUN|--all-done"
+  if [ "$1" = --all-done ]; then
+    local d
+    for d in "$state_root"/*/; do
+      [ -f "$d/meta" ] || continue
+      (remove_run "$(basename "$d")")
+    done
+  else
+    remove_run "$1"
+  fi
+}
+
+cmd_list() {
+  local d st prompt
+  [ -d "$state_root" ] || return 0
+  for d in $(ls -1t "$state_root" 2>/dev/null); do
+    [ -f "$state_root/$d/meta" ] || continue
+    (
+      need_run "$d"
+      if [ -f "$run_dir/pid" ] && kill -0 "$(cat "$run_dir/pid")" 2>/dev/null; then
+        st=running
+      elif [ -f "$run_dir/status.$turns" ]; then
+        st="exit $(cut -d' ' -f1 "$run_dir/status.$turns")"
+      else
+        st=aborted
+      fi
+      prompt="$(head -n1 "$run_dir/prompt.1.md" | cut -c1-60)"
+      printf '%s  %-5s %-5s t%-2s %-8s %s  %s\n' "$run" "$model" "$mode" "$turns" "$st" "$created" "$prompt"
+    )
+  done
+}
+
+command -v codex >/dev/null 2>&1 || die "codex not found"
+command -v jq >/dev/null 2>&1 || die "jq not found"
+
+sub="${1:-}"
+[ $# -eq 0 ] || shift
+case "$sub" in
+  run) cmd_run "$@" ;;
+  resume) cmd_resume "$@" ;;
+  show) cmd_show "$@" ;;
+  log) cmd_log "$@" ;;
+  diff) cmd_diff "$@" ;;
+  apply) cmd_apply "$@" ;;
+  clean) cmd_clean "$@" ;;
+  list) cmd_list ;;
+  -h | --help | help | "") usage ;;
+  *) die "unknown command: $sub" ;;
+esac

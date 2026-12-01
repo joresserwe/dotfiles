@@ -391,6 +391,7 @@ create_link "$DOTFILES_PATH/bin/bwc" "$HOME/.local/bin/bwc"
 create_link "$DOTFILES_PATH/bin/bwg" "$HOME/.local/bin/bwg"
 create_link "$DOTFILES_PATH/bin/trust-proxy-ca" "$HOME/.local/bin/trust-proxy-ca"
 create_link "$DOTFILES_PATH/bin/tmux-rebuild-patched" "$HOME/.local/bin/tmux-rebuild-patched"
+create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
 
 # xdg-open and Kiro image clipboard bridge (WSL-only). WSLg is disabled on
 # this machine, so Kiro reads image/png from a dedicated headless X11 display.
