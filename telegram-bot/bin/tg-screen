@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() { printf 'tg-screen: %s\n' "$1" >&2; exit 1; }
+[ -n "${TG_ENV:-}" ] || die "only usable from the Telegram bot"
+mirror="$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/mirror-path" 2>/dev/null)" \
+  || die "dotfiles mirror not resolved"
+ahk="/mnt/c/Program Files/AutoHotkey/v2/AutoHotkey64.exe"
+geometry="$(jq -r .runtime <<<"$TG_ENV")/screen-geometry"
+int='^[0-9]+$'
+
+input() {
+  local out
+  out="$("$ahk" "$(wslpath -w "$mirror/telegram-bot/input.ahk")" "$@" </dev/null 2>&1)" || die "$out"
+}
+
+to_screen() {
+  local m="$1" x="$2" y="$3" line
+  [[ "$m" =~ $int && "$x" =~ $int && "$y" =~ $int ]] || die "monitor, x and y must be non-negative integers"
+  [ -s "$geometry" ] || die "take a shot first: tg-screen shot"
+  line="$(awk -v m="$m" '$1 == m' "$geometry")"
+  [ -n "$line" ] || die "monitor $m was not in the last shot"
+  read -r _ sx sy sw sh iw ih _ <<<"$line"
+  [ "$x" -lt "$iw" ] && [ "$y" -lt "$ih" ] || die "($x, $y) is outside the ${iw}x${ih} image of monitor $m"
+  printf '%d %d' $((sx + (x * sw + sw / 2) / iw)) $((sy + (y * sh + sh / 2) / ih))
+}
+
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  shot)
+    [ $# -le 1 ] || die "usage: tg-screen shot [monitor]"
+    only="${1:--1}"
+    out="$(powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+      -File "$(wslpath -w "$mirror/telegram-bot/screenshot.ps1")" -Only "$only" </dev/null 2>&1 | tr -d '\r')" \
+      || die "$out"
+    [ -n "$out" ] || die "no such monitor: $only"
+    [ "$only" != -1 ] && [ -s "$geometry" ] && grep -v "^$only " "$geometry" >"$geometry.new" || : >"$geometry.new"
+    while read -r i sx sy sw sh iw ih count win; do
+      [ -n "$i" ] || continue
+      printf '%s %s %s %s %s %s %s %s\n' "$i" "$sx" "$sy" "$sw" "$sh" "$iw" "$ih" "$count" >>"$geometry.new"
+      if [ "$i" = 0 ]; then side=leftmost; elif [ "$i" = $((count - 1)) ]; then side=rightmost; else side=middle; fi
+      printf 'monitor %s (%s, %sx%s): %s  image %sx%s\n' "$i" "$side" "$sw" "$sh" "$(wslpath -u "$win")" "$iw" "$ih"
+    done <<<"$out"
+    sort -n "$geometry.new" >"$geometry" && rm -f "$geometry.new"
+    ;;
+  click | dclick)
+    [ $# -eq 3 ] || die "usage: tg-screen $cmd <monitor> <x> <y>"
+    pos="$(to_screen "$1" "$2" "$3")"
+    read -r X Y <<<"$pos"
+    input "$cmd" "$X" "$Y"
+    echo "${cmd}ed monitor $1 at ($2, $3); take a new shot to verify"
+    ;;
+  scroll)
+    [ $# -ge 4 ] && [ $# -le 5 ] && [[ "$4" == up || "$4" == down ]] \
+      || die "usage: tg-screen scroll <monitor> <x> <y> up|down [notches]"
+    notches="${5:-3}"
+    [[ "$notches" =~ $int ]] || die "notches must be a number"
+    pos="$(to_screen "$1" "$2" "$3")"
+    read -r X Y <<<"$pos"
+    input scroll "$X" "$Y" "$4" "$notches"
+    echo "scrolled $4 $notches on monitor $1 at ($2, $3)"
+    ;;
+  key)
+    [ $# -eq 1 ] || die "usage: tg-screen key <name>"
+    input key "$1"
+    echo "sent key $1 to the focused window"
+    ;;
+  *) die "usage: tg-screen shot [monitor] | click|dclick <monitor> <x> <y> | scroll <monitor> <x> <y> up|down [notches] | key <name>" ;;
+esac
