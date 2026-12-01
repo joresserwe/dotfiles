@@ -240,6 +240,8 @@ create_link "$DOTFILES_PATH/yazi/plugins/win-paste.yazi/main.lua" "$XDG_CONFIG_H
 create_link "$DOTFILES_PATH/yazi/plugins/win-paste.yazi/paste.ps1" "$XDG_CONFIG_HOME/yazi/plugins/win-paste.yazi/paste.ps1"
 create_link "$DOTFILES_PATH/yazi/plugins/win-copy.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/win-copy.yazi/main.lua"
 create_link "$DOTFILES_PATH/yazi/plugins/win-copy.yazi/copy.ps1" "$XDG_CONFIG_HOME/yazi/plugins/win-copy.yazi/copy.ps1"
+create_link "$DOTFILES_PATH/yazi/plugins/win-trash.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/win-trash.yazi/main.lua"
+create_link "$DOTFILES_PATH/yazi/plugins/win-trash.yazi/recycle.ps1" "$XDG_CONFIG_HOME/yazi/plugins/win-trash.yazi/recycle.ps1"
 for pkg in \
 	boydaihungst/mediainfo \
 	ndtoan96/ouch \
