@@ -671,6 +671,8 @@ async def ask_claude(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prompt: str
             save_state(state)
     finally:
         typing.cancel()
+    if result.get("prompt_reset"):
+        await update.effective_message.reply_text("🆕 봇 기능이 바뀌어서 Claude 대화를 새로 시작했어요")
     await reply_long(update, result.get("result") or "")
     for f in result.get("files", []):
         await send_path(update, wsl_to_windows(f))

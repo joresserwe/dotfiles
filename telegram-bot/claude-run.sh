@@ -48,6 +48,15 @@ args=(
   --add-dir "$win_home"
   --append-system-prompt "$prompt"
 )
+# --resume keeps the system prompt the session was created with and ignores
+# --append-system-prompt, so a changed prompt needs a fresh session.
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/telegram-bot"
+prompt_hash="$(sha256sum <<<"$prompt" | cut -c1-16)"
+reset=false
+if [ "$session" != - ] && [ "$(cat "$state_dir/session-prompt" 2>/dev/null)" != "$session $prompt_hash" ]; then
+  session=-
+  reset=true
+fi
 [ "$session" = - ] || args+=(--resume "$session")
 [ "$model" = - ] || args+=(--model "$model")
 
@@ -55,7 +64,12 @@ cd "$HOME" || exit 1
 out="$(claude "${args[@]}")"
 rc=$?
 [ -n "$out" ] || exit "$rc"
-jq -c --rawfile files "$TG_OUTBOX" --rawfile actions "$TG_ACTIONS" '. + {
+new_session="$(jq -r '.session_id // empty' <<<"$out" 2>/dev/null)"
+if [ -n "$new_session" ]; then
+  mkdir -p "$state_dir" && printf '%s %s\n' "$new_session" "$prompt_hash" >"$state_dir/session-prompt"
+fi
+jq -c --rawfile files "$TG_OUTBOX" --rawfile actions "$TG_ACTIONS" --argjson reset "$reset" '. + {
+  prompt_reset: $reset,
   files: ($files | split("\n") | map(select(length > 0))),
   actions: ($actions | split("\n") | map(select(length > 0) | fromjson))
 }' <<<"$out"
