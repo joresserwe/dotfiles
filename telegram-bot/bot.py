@@ -51,6 +51,7 @@ STATE_FILE = APP_DIR / "state.json"
 MIRROR = Path(__file__).resolve().parent.parent
 AHK = Path(r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe")
 TYPE_SECRET = MIRROR / "winget" / "type-secret.ahk"
+VOLUME_SCRIPT = Path(__file__).resolve().parent / "volume.ahk"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 HOLD_SECONDS = 300
 CLAUDE_TIMEOUT = 900
@@ -369,6 +370,37 @@ async def cmd_screenoff(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text("🌑 화면을 꺼요 (마우스나 키보드를 쓰면 다시 켜져요)")
     await asyncio.sleep(1)
     ctypes.windll.user32.PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, MONITOR_OFF)
+
+
+async def set_volume(arg: str = "get") -> tuple[int, bool, str]:
+    rc, out, err = await run(str(AHK), str(VOLUME_SCRIPT), arg, timeout=10)
+    if rc != 0:
+        raise RuntimeError((err or out).decode("utf-8", "replace").strip() or f"exit {rc}")
+    level, muted, device = out.decode("utf-8", "replace").strip().split(" ", 2)
+    return int(level), muted == "1", device
+
+
+def volume_view(level: int, muted: bool, device: str):
+    head = f"🔇 <b>음소거</b> ({level}%)" if muted else f"🔊 <b>{level}%</b>"
+    text = f"{head}\n<pre>{bar(0 if muted else level)}</pre>\n<i>{html.escape(device)}</i>"
+    keys = InlineKeyboardMarkup([
+        [InlineKeyboardButton(label, callback_data=f"vol:{arg}") for label, arg in
+         (("−10", "-10"), ("−2", "-2"), ("+2", "+2"), ("+10", "+10"))],
+        [InlineKeyboardButton(f"{n}", callback_data=f"vol:{n}") for n in (0, 20, 40, 60, 80)],
+        [InlineKeyboardButton("🔊 음소거 해제" if muted else "🔇 음소거", callback_data="vol:toggle"),
+         InlineKeyboardButton("🔄", callback_data="vol:get")],
+    ])
+    return text, keys
+
+
+@owner_only
+async def cmd_volume(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    try:
+        text, keys = volume_view(*await set_volume(ctx.args[0] if ctx.args else "get"))
+    except RuntimeError as e:
+        await update.effective_message.reply_text(f"⚠️ {e}")
+        return
+    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keys)
 
 
 SESSION_STATES = {
@@ -692,6 +724,7 @@ COMMANDS = [
     ("clip", "PC 클립보드 받기"),
     ("get", "파일 받기 (/get ~/경로)"),
     ("v", "Hyper+V로 입력할 텍스트 (/v 텍스트)"),
+    ("volume", "볼륨 조절 (/volume 30, +10, mute)"),
     ("new", "Claude 대화 새로 시작"),
     ("model", "Claude 모델 선택"),
     ("btw", "실행 중인 Claude·Codex 세션 현황"),
@@ -707,7 +740,7 @@ COMMANDS = [
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     lines = "\n".join(f"/{c} — {d}" for c, d in COMMANDS)
     await update.effective_message.reply_text(
-        "그냥 보낸 텍스트는 Claude가 처리해요 (예: 다운로드 폴더에 있는 pdf 보내줘).\n"
+        "그냥 보낸 텍스트는 Claude가 처리해요 (예: 다운로드 폴더에 있는 pdf 보내줘, 볼륨 30으로 해줘).\n"
         "사진·파일은 Documents/telegram-inbox에 저장되고, 설명을 붙이면 Claude가 그 파일로 작업해요.\n\n"
         + lines
     )
@@ -727,6 +760,13 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await edit(query, await render_sessions(), parse_mode=ParseMode.HTML, reply_markup=SESSIONS_KEYS)
     elif data.startswith("power:"):
         await do_power(data.split(":", 1)[1], query)
+    elif data.startswith("vol:"):
+        try:
+            text, keys = volume_view(*await set_volume(data.split(":", 1)[1]))
+        except RuntimeError as e:
+            await edit(query, f"⚠️ {e}")
+            return
+        await edit(query, text, parse_mode=ParseMode.HTML, reply_markup=keys)
     elif data == "abort":
         rc, _, _ = await run("shutdown.exe", "/a", timeout=10)
         await edit(query, "✋ 멈췄어요" if rc == 0 else "⚠️ 이미 진행됐거나 멈출 수 없어요")
@@ -777,6 +817,7 @@ def main() -> int:
     app.add_handler(CommandHandler("clip", cmd_clip))
     app.add_handler(CommandHandler("get", cmd_get))
     app.add_handler(CommandHandler("v", cmd_v))
+    app.add_handler(CommandHandler(["volume", "vol"], cmd_volume))
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("lock", cmd_lock))

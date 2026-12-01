@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() { printf 'tg-volume: %s\n' "$1" >&2; exit 1; }
+ahk="/mnt/c/Program Files/AutoHotkey/v2/AutoHotkey64.exe"
+mirror="$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/mirror-path" 2>/dev/null)" \
+  || die "dotfiles mirror not resolved"
+[ -x "$ahk" ] || die "AutoHotkey v2 not found"
+
+out="$("$ahk" "$(wslpath -w "$mirror/telegram-bot/volume.ahk")" "${1:-get}" </dev/null 2>&1)" || die "$out"
+read -r level muted device <<<"$out"
+printf 'volume: %s%%, muted: %s, device: %s\n' "$level" "$([ "$muted" = 1 ] && echo yes || echo no)" "$device"
