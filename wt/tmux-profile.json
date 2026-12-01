@@ -7,7 +7,8 @@
         "colorScheme": "Catppuccin Mocha",
         "font": {
             "face": "0xProto Nerd Font, Sarasa Term K, codicon, Dotfiles Symbols",
-            "size": 12.5
+            "size": 12.5,
+            "cellHeight": "1.35"
         },
         "padding": "8",
         "scrollbarState": "hidden",
@@ -25,7 +26,8 @@
         },
         "font": {
             "face": "0xProto Nerd Font, Sarasa Term K, codicon, Dotfiles Symbols",
-            "size": 12.5
+            "size": 12.5,
+            "cellHeight": "1.35"
         }
     },
     "actions": [
