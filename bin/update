@@ -7,7 +7,7 @@ ZSH="${ZSH:-$XDG_CONFIG_HOME/zsh/oh-my-zsh}"
 # shellcheck source=../lib/common.sh
 source "$DOTFILES_PATH/lib/common.sh"
 
-DEFAULT_STEPS="os brew mise pnpm uv omz yazi tmux nvim gcloud codex codex-plugins kiro claude agy"
+DEFAULT_STEPS="os brew mise pnpm uv omz yazi tmux nvim fonts gcloud codex codex-plugins kiro claude agy"
 EXTRA_STEPS="winget"
 
 usage() {
@@ -109,6 +109,57 @@ step_tmux() {
 step_nvim() {
   have nvim || { log_skip "nvim not found"; return 0; }
   run nvim --headless "+Lazy! update" "+MasonToolsUpdateSync" +qa
+}
+
+step_fonts() {
+  [ "$(detect_os)" = linux ] && have cmd.exe || { log_skip "not WSL (macOS fonts come from brew casks)"; return 0; }
+  local key='HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts'
+  local lad dir regs current installed latest tmp f base value new rc=0
+  lad="$(cmd.exe /c 'echo %LOCALAPPDATA%' </dev/null 2>/dev/null | tr -d '\r')"
+  dir="$(wslpath -u "$lad" 2>/dev/null)/Microsoft/Windows/Fonts"
+  regs="$(reg.exe query "$key" </dev/null 2>/dev/null | tr -d '\r' \
+    | awk -F '    REG_SZ    ' '/0xProto/ { sub(/^ +/, "", $1); n = $2; sub(/.*\\/, "", n); print $1 "\t" $2 "\t" n }')"
+  current="$(awk -F '\t' '$1 == "0xProto Nerd Font (TrueType)" { print $2 }' <<<"$regs")"
+  [ -n "$current" ] && [ -f "$(wslpath -u "$current")" ] || { log_skip "0xProto Nerd Font not installed (bootstrap.windows.ps1)"; return 0; }
+
+  # Files stay locked while any process has them loaded, so unregistered
+  # leftovers are removed on whichever later run finds them released.
+  for f in "$dir"/0xProto*.ttf; do
+    [ -e "$f" ] || continue
+    cut -f3 <<<"$regs" | grep -qixF "${f##*/}" && continue
+    [ -n "$dry" ] || rm -f -- "$f" 2>/dev/null || :
+  done
+
+  installed="$(grep -aoE -m1 'Nerd Fonts [0-9.]+' "$(wslpath -u "$current")" | head -1)"
+  installed="${installed#Nerd Fonts }"
+  latest="$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/ryanoasis/nerd-fonts/releases/latest)" || return 1
+  latest="${latest##*/v}"
+  if [ "$installed" = "$latest" ]; then
+    log_skip "0xProto Nerd Font already at Nerd Fonts $latest"
+    return 0
+  fi
+
+  tmp="$(mktemp -d)"
+  run curl -fsSL -o "$tmp/0xProto.tar.xz" "https://github.com/ryanoasis/nerd-fonts/releases/download/v$latest/0xProto.tar.xz" \
+    && run tar -xJf "$tmp/0xProto.tar.xz" -C "$tmp" || { rm -rf "$tmp"; return 1; }
+  [ -z "$dry" ] || { rm -rf "$tmp"; return 0; }
+
+  # Overwriting a registered font file in place crashed Windows Terminal on
+  # launch until the font was re-registered under a different path, so every
+  # release gets its own filename.
+  for f in "$tmp"/*.ttf; do
+    base="${f##*/}"
+    base="${base%.ttf}"
+    value="$(awk -F '\t' -v b="${base,,}" '{ n = tolower($3) } n == b ".ttf" || index(n, b "-") == 1 { print $1; exit }' <<<"$regs")"
+    [ -n "$value" ] || value="$base (TrueType)"
+    new="$base-v$latest.ttf"
+    run cp "$f" "$dir/$new" \
+      && run reg.exe add "$key" /v "$value" /t REG_SZ /d "$lad\\Microsoft\\Windows\\Fonts\\$new" /f </dev/null >/dev/null \
+      || rc=1
+  done
+  rm -rf "$tmp"
+  [ "$rc" -eq 0 ] || return 1
+  log_manual "0xProto Nerd Font $installed → $latest registered — restart apps that use it (Windows Terminal, wezterm)"
 }
 
 step_gcloud() {
