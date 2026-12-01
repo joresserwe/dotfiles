@@ -23,6 +23,7 @@ win:AppData/Roaming/RustDesk
 win:AppData/Roaming/Bitwarden
 win:AppData/Local/Google/Chrome/User Data
 win:AppData/Local/Microsoft/Edge/User Data
+win:AppData/Local/Perplexity/Comet/User Data
 win:AppData/Roaming/Mozilla/Firefox/Profiles
 win:AppData/Local/Microsoft/Credentials
 win:AppData/Roaming/Microsoft/Credentials
