@@ -50,7 +50,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 STATE_FILE = APP_DIR / "state.json"
 MIRROR = Path(__file__).resolve().parent.parent
 AHK = Path(r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe")
-TYPE_SECRET = MIRROR / "winget" / "type-secret.ahk"
+SECRET_TYPE = MIRROR / "winget" / "secret-type.ahk"
 VOLUME_SCRIPT = Path(__file__).resolve().parent / "volume.ahk"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 HOLD_SECONDS = 300
@@ -557,7 +557,7 @@ async def cmd_get(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def hold_for_hyper_v(text: str) -> bool:
     proc = subprocess.Popen(
-        [str(AHK), "/ErrorStdOut", str(TYPE_SECRET), str(HOLD_SECONDS)],
+        [str(AHK), "/ErrorStdOut", str(SECRET_TYPE), str(HOLD_SECONDS)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,

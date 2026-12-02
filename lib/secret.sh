@@ -9,8 +9,8 @@ secret_type() {
 secret_type_wsl() {
   local value="$1" seconds="$2" line= mirror ahk="/mnt/c/Program Files/AutoHotkey/v2/AutoHotkey64.exe"
   mirror="$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/mirror-path" 2>/dev/null)" || return 1
-  [ -x "$ahk" ] && [ -f "$mirror/winget/type-secret.ahk" ] || return 1
-  exec 3< <(printf '%s\n' "$(printf '%s' "$value" | base64 -w0)" | setsid "$ahk" /ErrorStdOut "$(wslpath -w "$mirror/winget/type-secret.ahk")" "$seconds" 2>/dev/null)
+  [ -x "$ahk" ] && [ -f "$mirror/winget/secret-type.ahk" ] || return 1
+  exec 3< <(printf '%s\n' "$(printf '%s' "$value" | base64 -w0)" | setsid "$ahk" /ErrorStdOut "$(wslpath -w "$mirror/winget/secret-type.ahk")" "$seconds" 2>/dev/null)
   read -r -t 5 line <&3 || true
   exec 3<&-
   [[ "$line" == ready* ]]
@@ -29,7 +29,7 @@ secret_keys_released() {
 secret_type_darwin() {
   local value="$1" seconds="$2" dir fifo
   command -v osascript >/dev/null || return 1
-  dir="$(getconf DARWIN_USER_TEMP_DIR)" && dir="${dir%/}/bw-type" || return 1
+  dir="$(getconf DARWIN_USER_TEMP_DIR)" && dir="${dir%/}/secret-type" || return 1
   mkdir -p "$dir" && chmod 700 "$dir" || return 1
   rm -f "$dir"/fifo.*
   fifo="$dir/fifo.$$.$RANDOM"
