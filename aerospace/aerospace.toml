@@ -74,14 +74,6 @@ run = 'layout floating'
 if.app-name-regex-substring = '^OneDrive$'
 run = 'layout floating'
 
-[[on-window-detected]]
-if.app-name-regex-substring = '^IntelliJ IDEA$'
-run = 'layout floating'
-
-[[on-window-detected]]
-if.app-name-regex-substring = '^PyCharm$'
-run = 'layout floating'
-
 #####################################################################################################################
 #                                           Main Mode                                                               #
 #####################################################################################################################

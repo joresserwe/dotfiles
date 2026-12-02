@@ -20,7 +20,6 @@ Clement.bottom
 ShareX.ShareX
 
 dundee.gdu
-schollz.croc
 
 # Windows-side Node.js runtime — required by wsl/playwright-win.sh
 OpenJS.NodeJS.LTS

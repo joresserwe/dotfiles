@@ -103,7 +103,7 @@ export PNPM_HOME="${PNPM_HOME:-$XDG_DATA_HOME/pnpm}"
 # `install -g` when it's not in PATH.
 export PATH="$PNPM_HOME/bin:$PNPM_HOME:$PATH"
 
-for package in yarn npm-check-updates mcp-hub @playwright/cli; do
+for package in yarn npm-check-updates @playwright/cli; do
 	if pnpm list -g --depth=0 2>/dev/null | grep "$package" >/dev/null; then
 		echo "$package is already installed."
 	else
@@ -336,7 +336,6 @@ echo "Setting default browser..."
 open -a "Google Chrome" --args --make-default-browser
 
 open -a Karabiner-Elements
-open -a JetBrains\ Toolbox
 open -a AltTab
 open -a Google\ Chrome
 open -a Raycast

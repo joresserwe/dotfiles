@@ -168,7 +168,6 @@ window_rules:
         window_class: { equals: 'CabinetWClass' }
       - window_process: { equals: 'EXCEL' }
         window_class: { equals: 'bosa_sdm_XL9' }
-      - window_process: { regex: 'idea64|pycharm64' }
       # AutoHotkey error/info dialogs (e.g. winkey.ahk runtime errors) and
       # tacky-borders' "already running" warning MessageBox. Without this,
       # GlazeWM tiles them into whatever cell is next, which warps the dialog

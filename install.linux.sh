@@ -1345,7 +1345,7 @@ export PNPM_HOME="${PNPM_HOME:-$XDG_DATA_HOME/pnpm}"
 # `install -g` when it's not in PATH.
 export PATH="$PNPM_HOME/bin:$PNPM_HOME:$PATH"
 
-for pkg in yarn npm-check-updates mcp-hub @playwright/cli; do
+for pkg in yarn npm-check-updates @playwright/cli; do
   if pnpm list -g --depth=0 2>/dev/null | grep -q "$pkg"; then
     log_skip "pnpm global: $pkg"
   else

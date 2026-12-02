@@ -6,11 +6,6 @@ brew "bat"
 brew "bitwarden-cli"
 # Yet another cross-platform graphical process/system monitor
 brew "bottom"
-# Fix common misspellings in source code and text files
-brew "codespell"
-brew "croc"
-# Maintained ctags implementation
-brew "universal-ctags"
 # Get a file from an HTTP, HTTPS or FTP server
 brew "curl"
 # Syntax-highlighting pager for git and diff output
@@ -37,8 +32,6 @@ brew "glow"
 brew "gnu-sed"
 # Open source programming language to build simple/reliable/efficient software
 brew "go"
-# User-friendly cURL replacement (command-line HTTP client)
-brew "httpie"
 # Tools and libraries to manipulate images in many formats
 brew "imagemagick"
 # Lightweight and flexible command-line JSON processor
@@ -48,10 +41,6 @@ brew "librsvg"
 brew "libpq", link: true
 # Simple terminal UI for git commands
 brew "lazygit"
-# Tool for linting and static analysis of Lua code
-brew "luacheck"
-# Package manager for the Lua programming language
-brew "luarocks"
 # Unified display of technical and tag data for audio/video (yazi media preview)
 brew "media-info"
 # Media player (yazi "play" opener)
@@ -138,14 +127,10 @@ if OS.mac?
   cask "font-sf-pro"
   # Web browser
   cask "google-chrome"
-  # JetBrains tools manager
-  cask "jetbrains-toolbox"
   # Keyboard customiser
   cask "karabiner-elements"
   # Media player
   cask "movist-pro"
-  # App to write, plan, collaborate, and get organised
-  cask "notion"
   # Control your tools with a few keystrokes
   cask "raycast"
   # Tool to reverse the direction of scrolling
