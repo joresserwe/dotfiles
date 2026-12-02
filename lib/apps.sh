@@ -1,0 +1,382 @@
+DOTFILES_APPS_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/apps"
+DOTFILES_APPS=" "
+DOTFILES_SELECT=0
+
+apps_all() {
+  printf '%s\n' codex antigravity kiro telegram bitwarden
+  if [ -n "${WSL_DISTRO_NAME:-}" ]; then printf '%s\n' market; fi
+}
+
+apps_describe() {
+  case "$1" in
+    codex) echo "Codex CLI, config, web-guidance plugin, codex-task" ;;
+    antigravity) echo "Antigravity CLI (agy), settings, skills, plugin" ;;
+    kiro)
+      if [ -n "${WSL_DISTRO_NAME:-}" ]; then echo "Kiro CLI, image-paste X server (shared with agy)"
+      else echo "Kiro CLI"; fi ;;
+    telegram)
+      if [ -n "${WSL_DISTRO_NAME:-}" ]; then echo "Telegram Desktop, telegram-bot + boot-notify tasks, Windows uv"
+      else echo "Telegram"; fi ;;
+    bitwarden) echo "Bitwarden CLI, bwc / bwg" ;;
+    market) echo "market gauge for zebar (asks for its password)" ;;
+  esac
+}
+
+apps_usage() {
+  echo "  --select  pick optional apps again; switched on = installed, switched off = removed"
+  echo "            ($(apps_all | paste -sd' ' -))"
+}
+
+apps_parse_arg() {
+  case "$1" in
+    --select) DOTFILES_SELECT=1 ;;
+    *) return 1 ;;
+  esac
+}
+
+app_enabled() {
+  case "$DOTFILES_APPS" in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+apps_set() {
+  if [ "$2" = on ]; then
+    if ! app_enabled "$1"; then DOTFILES_APPS="$DOTFILES_APPS$1 "; fi
+  else
+    DOTFILES_APPS="${DOTFILES_APPS// $1 / }"
+  fi
+}
+
+_apps_words() { printf '%s' "$1" | tr ',' ' '; }
+
+_apps_pick() {
+  local i=0 n
+  for n in $(apps_all); do
+    i=$((i + 1))
+    if [ "$1" = "$i" ] || [ "$1" = "$n" ]; then
+      printf '%s\n' "$n"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_apps_known() {
+  case "$1" in [0-9]*) return 1 ;; esac
+  _apps_pick "$1" >/dev/null
+}
+
+_apps_win_home() {
+  local mirror
+  mirror="$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/mirror-path" 2>/dev/null)" || return 1
+  dirname "$mirror"
+}
+
+_apps_detect() {
+  local win
+  case "$1" in
+    codex) [ -x "$HOME/.local/bin/codex" ] ;;
+    antigravity) [ -x "$HOME/.local/bin/agy" ] ;;
+    kiro) [ -x "$HOME/.local/bin/kiro-cli" ] || [ -d "/Applications/Kiro CLI.app" ] ;;
+    telegram)
+      if [ -d /Applications/Telegram.app ]; then return 0; fi
+      win="$(_apps_win_home)" || return 1
+      [ -f "$win/AppData/Roaming/Telegram Desktop/Telegram.exe" ] || [ -f "$win/AppData/Local/telegram-bot/config.json" ] ;;
+    bitwarden) command -v bw >/dev/null 2>&1 ;;
+    market) [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+apps_load() {
+  local line n
+  DOTFILES_APPS=" "
+  if [ -f "$DOTFILES_APPS_FILE" ]; then
+    while IFS= read -r line; do
+      if _apps_known "$line"; then apps_set "$line" on; fi
+    done <"$DOTFILES_APPS_FILE"
+    return 0
+  fi
+  for n in $(apps_all); do
+    if _apps_detect "$n"; then apps_set "$n" on; fi
+  done
+  return 0
+}
+
+apps_save() {
+  local n
+  mkdir -p "$(dirname "$DOTFILES_APPS_FILE")"
+  for n in $(apps_all); do
+    if app_enabled "$n"; then printf '%s\n' "$n"; fi
+  done >"$DOTFILES_APPS_FILE"
+}
+
+apps_summary() {
+  local s
+  s="$(printf '%s' "$DOTFILES_APPS" | sed 's/^ *//; s/ *$//')"
+  printf '%s' "${s:-none}"
+}
+
+_apps_tty() { { : </dev/tty; } 2>/dev/null; }
+
+_apps_ask() {
+  local answer
+  printf '    %s [y/N] ' "$1" >/dev/tty
+  IFS= read -r answer </dev/tty || return 1
+  case "$answer" in [yY]* | ㅛ*) return 0 ;; esac
+  return 1
+}
+
+apps_prompt() {
+  local answer tok n i mark orig="$DOTFILES_APPS"
+  while :; do
+    printf '\n\033[1;34m==> Optional apps\033[0m (type numbers to toggle, e.g. "1 3"; Enter continues; Esc or q keeps the old choice)\n' >/dev/tty
+    i=0
+    for n in $(apps_all); do
+      i=$((i + 1))
+      if app_enabled "$n"; then mark=x; else mark=' '; fi
+      printf '    %d) [%s] %-12s %s\n' "$i" "$mark" "$n" "$(apps_describe "$n")" >/dev/tty
+    done
+    printf '    > ' >/dev/tty
+    IFS= read -r answer </dev/tty || answer=""
+    [ -n "$answer" ] || break
+    case "$answer" in
+      $'\e' | q | Q)
+        DOTFILES_APPS="$orig"
+        printf '    kept: %s\n' "$(apps_summary)" >/dev/tty
+        break ;;
+    esac
+    for tok in $(_apps_words "$answer"); do
+      if n="$(_apps_pick "$tok")"; then
+        if app_enabled "$n"; then apps_set "$n" off; else apps_set "$n" on; fi
+      else
+        printf '    unknown: %s (use 1-%d or a name)\n' "$(printf '%s' "$tok" | tr -cd '[:print:]')" "$i" >/dev/tty
+      fi
+    done
+  done
+}
+
+apps_setup() {
+  local before n removed=""
+  apps_load
+  before="$DOTFILES_APPS"
+  if { [ "$DOTFILES_SELECT" = 1 ] || [ ! -f "$DOTFILES_APPS_FILE" ]; } && _apps_tty; then
+    apps_prompt
+  fi
+  apps_save
+  export HOMEBREW_DOTFILES_APPS_FILE="$DOTFILES_APPS_FILE"
+  log_step "Optional apps: $(apps_summary) (change with --select)"
+  for n in $(apps_all); do
+    case "$before" in *" $n "*) if ! app_enabled "$n"; then removed="$removed $n"; fi ;; esac
+  done
+  if [ -n "$removed" ]; then
+    if _apps_tty && _apps_ask "Switched off:$removed. Also delete their data (logins, history, settings)?"; then
+      apps_remove 1 "$removed"
+    else
+      apps_remove 0 "$removed"
+    fi
+  fi
+  if app_enabled market; then apps_market_unlock; fi
+  return 0
+}
+
+apps_market_unlock() {
+  [ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key" ] || return 0
+  if ! _apps_tty; then
+    log_manual "market gauge: locked, run $DOTFILES_PATH/market-gauge/unlock.sh in a terminal"
+    return 0
+  fi
+  if ! command -v age >/dev/null 2>&1; then
+    sudo apt-get install -y age || { sudo apt-get update -y && sudo apt-get install -y age; } \
+      || { log_manual "market gauge: could not install age"; return 0; }
+  fi
+  log_step "market gauge: enter its password"
+  if ! bash "$DOTFILES_PATH/market-gauge/unlock.sh" </dev/tty; then
+    apps_set market off
+    apps_save
+    log_manual "market gauge: not unlocked, so it stays off (turn it on again with --select)"
+  fi
+}
+
+apps_remove() {
+  local purge="$1" n
+  for n in $(_apps_words "$2"); do
+    log_step "Uninstalling optional app: $n$([ "$purge" = 1 ] && printf ' (with data)')"
+    apps_set "$n" off
+    "_apps_remove_$n" "$purge"
+  done
+  _apps_clipboard_cleanup
+  return 0
+}
+
+apps_filter_list() {
+  awk -v on="$DOTFILES_APPS" '
+    /^[[:space:]]*(#|$)/ { next }
+    {
+      tag = ""; out = ""
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^@/) tag = substr($i, 2)
+        else out = out (out == "" ? "" : " ") $i
+      }
+      if (tag != "") {
+        keep = 0
+        n = split(tag, g, ",")
+        for (j = 1; j <= n; j++) if (index(on, " " g[j] " ")) keep = 1
+        if (!keep) next
+      }
+      print out
+    }' "$1"
+}
+
+_apps_orphans() {
+  awk -v want="$2" -v on="$DOTFILES_APPS" '
+    /^[[:space:]]*(#|$)/ { next }
+    {
+      for (i = 2; i <= NF; i++) if ($i ~ /^@/) {
+        n = split(substr($i, 2), g, ",")
+        hit = 0; used = 0
+        for (j = 1; j <= n; j++) {
+          if (g[j] == want) hit = 1
+          if (index(on, " " g[j] " ")) used = 1
+        }
+        if (hit && !used) print $1
+      }
+    }' "$1"
+}
+
+_apps_apt_remove() {
+  local pkgs="" p
+  command -v dpkg >/dev/null 2>&1 || return 0
+  for p in $(_apps_orphans "$DOTFILES_PATH/apt/packages.txt" "$1"); do
+    if dpkg -s "$p" >/dev/null 2>&1; then pkgs="$pkgs $p"; fi
+  done
+  [ -n "$pkgs" ] || return 0
+  sudo apt-get remove --autoremove -y $pkgs || log_manual "apt: could not remove$pkgs"
+}
+
+_apps_unlink_managed() {
+  [ -d "$1" ] || return 0
+  find "$1" -maxdepth 3 -type l -lname "$DOTFILES_PATH/*" -exec rm -f {} + 2>/dev/null || true
+}
+
+_apps_brew_bin() {
+  local b
+  for b in "$(command -v brew 2>/dev/null || true)" /opt/homebrew/bin/brew /home/linuxbrew/.linuxbrew/bin/brew; do
+    if [ -n "$b" ] && [ -x "$b" ]; then
+      printf '%s' "$b"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_apps_brew_remove() {
+  local kind="$1" pkg="$2" purge="$3" b
+  b="$(_apps_brew_bin)" || return 0
+  "$b" list "--$kind" "$pkg" >/dev/null 2>&1 || return 0
+  if [ "$kind" = cask ] && [ "$purge" = 1 ]; then
+    "$b" uninstall --cask --zap "$pkg" || log_manual "brew: could not uninstall $pkg"
+  else
+    "$b" uninstall "--$kind" "$pkg" || log_manual "brew: could not uninstall $pkg"
+  fi
+}
+
+_apps_win() {
+  [ -n "${WSL_DISTRO_NAME:-}" ] || return 0
+  command -v powershell.exe >/dev/null 2>&1 || return 1
+  powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+    -File "$(wslpath -w "$DOTFILES_PATH/winget/uninstall-app.ps1")" "$@" </dev/null 2>&1 \
+    | tr -d '\r' | sed 's/^/    /'
+}
+
+_apps_remove_codex() {
+  local home="${CODEX_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/codex}"
+  rm -f "$HOME/.local/bin/codex" "$HOME/.local/bin/codex-code-mode-host" "$HOME/.local/bin/codex-task"
+  if [ "$1" = 1 ]; then
+    rm -rf "$home"
+    log_done "codex removed with its data: $home"
+  else
+    rm -rf "$home/packages"
+    _apps_unlink_managed "$home"
+    log_done "codex removed (kept login, history and config.toml in $home)"
+  fi
+}
+
+_apps_remove_antigravity() {
+  local cfg="${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/config}"
+  if [ -d "$HOME/.local/bin" ]; then
+    find "$HOME/.local/bin" -maxdepth 1 \( -name agy -o -name 'agy.*.old' \) -exec rm -f {} +
+  fi
+  rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/antigravity"
+  if [ "$1" = 1 ]; then
+    rm -rf "$HOME/.gemini/antigravity-cli" "$cfg"
+    rmdir "$HOME/.gemini" 2>/dev/null || true
+    log_done "agy removed with its data (~/.gemini/antigravity-cli, $cfg)"
+  else
+    _apps_unlink_managed "$cfg"
+    log_done "agy removed (kept settings and history in ~/.gemini)"
+  fi
+}
+
+_apps_remove_kiro() {
+  if [ "$(detect_os)" = darwin ]; then
+    _apps_brew_remove cask kiro-cli "$1"
+  else
+    rm -f "$HOME/.local/bin/kiro-cli" "$HOME/.local/bin/kiro-cli-chat" "$HOME/.local/bin/kiro-cli-term"
+    if [ "$1" = 1 ]; then rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/kiro-cli"; fi
+  fi
+  log_done "kiro-cli removed"
+}
+
+_apps_remove_telegram() {
+  local ids data=""
+  if [ "$(detect_os)" = darwin ]; then
+    _apps_brew_remove cask telegram "$1"
+    log_done "Telegram removed"
+    return 0
+  fi
+  [ -n "${WSL_DISTRO_NAME:-}" ] || return 0
+  ids="$(_apps_orphans "$DOTFILES_PATH/winget/packages.txt" telegram | paste -sd, -)"
+  if [ "$1" = 1 ]; then
+    data='%LOCALAPPDATA%\telegram-bot,%APPDATA%\Telegram Desktop'
+    rm -rf "${XDG_RUNTIME_DIR:-/tmp}/telegram-bot"
+  fi
+  if _apps_win -Tasks 'telegram-bot,telegram-boot-notify' \
+      -KillCommandLine 'telegram-bot\\(bot\.py|launch\.ps1)' -KillName Telegram \
+      -Packages "$ids" -Remove "$data"; then
+    log_done "telegram removed (tasks, bot, $ids)"
+  else
+    log_manual "telegram: some Windows parts were not removed (see above); re-run from an elevated terminal"
+  fi
+}
+
+_apps_remove_bitwarden() {
+  rm -f "$HOME/.local/bin/bwc" "$HOME/.local/bin/bwg"
+  _apps_brew_remove formula bitwarden-cli "$1"
+  if [ "$1" = 1 ]; then
+    rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/Bitwarden CLI" "$HOME/Library/Application Support/Bitwarden CLI"
+  fi
+  log_done "bitwarden-cli removed"
+}
+
+_apps_remove_market() {
+  if [ -f "$DOTFILES_PATH/market-gauge/disable.sh" ]; then
+    bash "$DOTFILES_PATH/market-gauge/disable.sh" --yes </dev/null \
+      || log_manual "market gauge: disable.sh failed (see above)"
+  fi
+  rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/market-gauge" "${XDG_STATE_HOME:-$HOME/.local/state}/market-gauge"
+  _apps_apt_remove market
+  log_done "market gauge removed"
+}
+
+_apps_clipboard_cleanup() {
+  [ -n "${WSL_DISTRO_NAME:-}" ] || return 0
+  if app_enabled kiro || app_enabled antigravity; then return 0; fi
+  if [ -d /run/systemd/system ]; then
+    systemctl --user disable --now kiro-clipboard-xvfb.service >/dev/null 2>&1 || true
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/kiro-clipboard-xvfb.service"
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
+  _apps_apt_remove kiro
+  return 0
+}

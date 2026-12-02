@@ -38,7 +38,7 @@ if [ -d "$DOTFILES_PATH/.git" ]; then
 	# byte offsets in the new content.
 	if [ "$before_head" != "$after_head" ] && [ -z "${DOTFILES_REEXEC:-}" ]; then
 		echo "dotfiles updated — re-executing installer..."
-		DOTFILES_REEXEC=1 exec zsh "$DOTFILES_PATH/install.sh"
+		DOTFILES_REEXEC=1 exec zsh "$DOTFILES_PATH/install.sh" "$@"
 	fi
 else
 	mkdir -p "$XDG_CONFIG_HOME"
@@ -46,6 +46,15 @@ else
 fi
 
 source "$DOTFILES_PATH/lib/common.sh"
+source "$DOTFILES_PATH/lib/apps.sh"
+for arg in "$@"; do
+	if ! apps_parse_arg "$arg"; then
+		echo "Usage: install.sh [--select]" >&2
+		apps_usage >&2
+		exit 1
+	fi
+done
+apps_setup
 
 # -----------------------------------------------------------------------------------------------
 
@@ -69,7 +78,6 @@ ensure_dir \
 	"$XDG_RUNTIME_DIR" \
 	"$XDG_STATE_HOME/atuin/logs" \
 	"$XDG_STATE_HOME/zsh" \
-	"$XDG_DATA_HOME/codex" \
 	"$XDG_DATA_HOME/gnupg"
 chmod 700 "$XDG_RUNTIME_DIR" # XDG basedir spec requires mode 700 on the runtime dir
 chmod 700 "$XDG_DATA_HOME/gnupg"
@@ -276,25 +284,32 @@ create_link "$DOTFILES_PATH/bin/update" "$HOME/.local/bin/update"
 create_link "$DOTFILES_PATH/bin/duckdb" "$HOME/.local/bin/duckdb"
 create_link "$DOTFILES_PATH/bin/jshell" "$HOME/.local/bin/jshell"
 create_link "$DOTFILES_PATH/bin/playwright-cli" "$HOME/.local/bin/playwright-cli"
-create_link "$DOTFILES_PATH/bin/bwc" "$HOME/.local/bin/bwc"
-create_link "$DOTFILES_PATH/bin/bwg" "$HOME/.local/bin/bwg"
+if app_enabled bitwarden; then
+	create_link "$DOTFILES_PATH/bin/bwc" "$HOME/.local/bin/bwc"
+	create_link "$DOTFILES_PATH/bin/bwg" "$HOME/.local/bin/bwg"
+fi
 rm -f "$HOME/.local/bin/bw-type"
 create_link "$DOTFILES_PATH/bin/secret-type" "$HOME/.local/bin/secret-type"
-create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
+if app_enabled codex; then
+	create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
+fi
 
 # -----------------------------------------------------------------------------------------------
 
-echo "Installing / updating Codex CLI (standalone)..."
-curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
-if pnpm list -g --depth=0 2>/dev/null | grep -Fq '@openai/codex@'; then
-	echo "Removing legacy pnpm Codex installation..."
-	pnpm remove -g @openai/codex
-fi
+if app_enabled codex; then
+	echo "Installing / updating Codex CLI (standalone)..."
+	ensure_dir "$XDG_DATA_HOME/codex"
+	curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
+	if pnpm list -g --depth=0 2>/dev/null | grep -Fq '@openai/codex@'; then
+		echo "Removing legacy pnpm Codex installation..."
+		pnpm remove -g @openai/codex
+	fi
 
-echo "Configuring Codex..."
-bash "$DOTFILES_PATH/codex/install.sh"
-install_codex_web_guidance \
-	|| log_manual "codex: modern-web-guidance plugin NOT installed — run 'codex login', then re-run this script"
+	echo "Configuring Codex..."
+	bash "$DOTFILES_PATH/codex/install.sh"
+	install_codex_web_guidance \
+		|| log_manual "codex: modern-web-guidance plugin NOT installed — run 'codex login', then re-run this script"
+fi
 
 # -----------------------------------------------------------------------------------------------
 
@@ -323,9 +338,11 @@ fi
 
 # -----------------------------------------------------------------------------------------------
 
-echo "Configuring Antigravity CLI (agy)..."
-install_antigravity \
-	|| log_manual "agy: install or settings merge failed — re-run this script"
+if app_enabled antigravity; then
+	echo "Configuring Antigravity CLI (agy)..."
+	install_antigravity \
+		|| log_manual "agy: install or settings merge failed — re-run this script"
+fi
 
 # -----------------------------------------------------------------------------------------------
 

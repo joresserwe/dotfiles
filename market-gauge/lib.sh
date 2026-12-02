@@ -4,7 +4,7 @@ key="${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key"
 marks="${XDG_STATE_HOME:-$HOME/.local/state}/market-gauge"
 
 need_age() {
-  command -v age >/dev/null || { echo "market gauge: age is not installed (brew install age)" >&2; exit 1; }
+  command -v age >/dev/null || { echo "market gauge: age is not installed (sudo apt-get install age)" >&2; exit 1; }
 }
 
 confirm() {
@@ -15,6 +15,7 @@ confirm() {
     case "$answer" in
       [yY]* | ㅛ*) return 0 ;;
       [nN]* | ㅜ*) return 1 ;;
+      $'\e'*) return 1 ;;
     esac
   done
 }

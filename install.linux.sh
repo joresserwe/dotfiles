@@ -36,6 +36,8 @@ if [ ! -f "$DOTFILES_PATH/lib/common.sh" ]; then
 fi
 # shellcheck source=lib/common.sh
 source "$DOTFILES_PATH/lib/common.sh"
+# shellcheck source=lib/apps.sh
+source "$DOTFILES_PATH/lib/apps.sh"
 
 DOTFILES_PROFILE_FILE="$XDG_STATE_HOME/dotfiles/profile"
 DOTFILES_PROFILE_ARG=""
@@ -44,9 +46,11 @@ for arg in "$@"; do
     --light) DOTFILES_PROFILE_ARG="light" ;;
     --full)  DOTFILES_PROFILE_ARG="full" ;;
     *)
-      echo "Usage: install.linux.sh [--light|--full]" >&2
+      apps_parse_arg "$arg" && continue
+      echo "Usage: install.linux.sh [--light|--full] [--select]" >&2
       echo "  --light  lightweight no-GPU profile: reduced zebar/WT effects and CLI animations off" >&2
       echo "  --full   full profile: full zebar effects and CLI animations on (default on first run)" >&2
+      apps_usage >&2
       echo "Without a flag, the profile persisted in $DOTFILES_PROFILE_FILE is reused." >&2
       exit 1
       ;;
@@ -61,6 +65,7 @@ export DOTFILES_PROFILE="${DOTFILES_PROFILE_ARG:-${DOTFILES_PROFILE_PREV:-full}}
 mkdir -p "${DOTFILES_PROFILE_FILE%/*}"
 printf '%s' "$DOTFILES_PROFILE" > "$DOTFILES_PROFILE_FILE"
 log_step "Install profile: $DOTFILES_PROFILE (persisted in $DOTFILES_PROFILE_FILE)"
+apps_setup
 
 # ============================================================================
 # Phase 0 — Bootstrap (XDG dirs, apt packages, Homebrew on Linux)
@@ -84,14 +89,13 @@ ensure_dir \
   "$XDG_STATE_HOME/sqlite" \
   "$XDG_CACHE_HOME/wget" \
   "$XDG_DATA_HOME/duckdb" \
-  "$XDG_DATA_HOME/codex" \
   "$XDG_DATA_HOME/gnupg"
 chmod 700 "$XDG_DATA_HOME/gnupg"
 
 log_step "apt: install base packages from apt/packages.txt"
 sudo apt-get update -y
 # shellcheck disable=SC2046
-sudo apt-get install -y $(grep -vE '^\s*#|^\s*$' "$DOTFILES_PATH/apt/packages.txt")
+sudo apt-get install -y $(apps_filter_list "$DOTFILES_PATH/apt/packages.txt")
 
 log_step "locale: ensure en_US.UTF-8"
 if command -v locale-gen >/dev/null 2>&1; then
@@ -387,11 +391,15 @@ create_link "$DOTFILES_PATH/bin/update" "$HOME/.local/bin/update"
 create_link "$DOTFILES_PATH/bin/duckdb" "$HOME/.local/bin/duckdb"
 create_link "$DOTFILES_PATH/bin/jshell" "$HOME/.local/bin/jshell"
 create_link "$DOTFILES_PATH/bin/playwright-cli" "$HOME/.local/bin/playwright-cli"
-create_link "$DOTFILES_PATH/bin/bwc" "$HOME/.local/bin/bwc"
-create_link "$DOTFILES_PATH/bin/bwg" "$HOME/.local/bin/bwg"
+if app_enabled bitwarden; then
+  create_link "$DOTFILES_PATH/bin/bwc" "$HOME/.local/bin/bwc"
+  create_link "$DOTFILES_PATH/bin/bwg" "$HOME/.local/bin/bwg"
+fi
 create_link "$DOTFILES_PATH/bin/trust-proxy-ca" "$HOME/.local/bin/trust-proxy-ca"
 create_link "$DOTFILES_PATH/bin/tmux-rebuild-patched" "$HOME/.local/bin/tmux-rebuild-patched"
-create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
+if app_enabled codex; then
+  create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
+fi
 
 # xdg-open and Kiro image clipboard bridge (WSL-only). WSLg is disabled on
 # this machine, so Kiro reads image/png from a dedicated headless X11 display.
@@ -408,16 +416,21 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
     ensure_dir "$XDG_CONFIG_HOME/systemd/user" "$XDG_CONFIG_HOME/user-tmpfiles.d"
     create_link "$DOTFILES_PATH/wsl/user-tmpfiles.d/playwright.conf" \
       "$XDG_CONFIG_HOME/user-tmpfiles.d/playwright.conf"
-    create_link "$DOTFILES_PATH/wsl/kiro-clipboard-xvfb.service" \
-      "$XDG_CONFIG_HOME/systemd/user/kiro-clipboard-xvfb.service"
     systemctl --user daemon-reload || true
     systemctl --user enable --now systemd-tmpfiles-clean.timer >/dev/null 2>&1 || true
-    systemctl --user enable kiro-clipboard-xvfb.service >/dev/null 2>&1 || true
-    if systemctl --user restart kiro-clipboard-xvfb.service >/dev/null 2>&1; then
-      log_done "Kiro image clipboard: authenticated headless X11 enabled on :99"
+    if app_enabled kiro || app_enabled antigravity; then
+      create_link "$DOTFILES_PATH/wsl/kiro-clipboard-xvfb.service" \
+        "$XDG_CONFIG_HOME/systemd/user/kiro-clipboard-xvfb.service"
+      systemctl --user daemon-reload || true
+      systemctl --user enable kiro-clipboard-xvfb.service >/dev/null 2>&1 || true
+      if systemctl --user restart kiro-clipboard-xvfb.service >/dev/null 2>&1; then
+        log_done "Kiro image clipboard: authenticated headless X11 enabled on :99"
+      else
+        echo "ERROR: Kiro image clipboard service failed to restart." >&2
+        exit 1
+      fi
     else
-      echo "ERROR: Kiro image clipboard service failed to restart." >&2
-      exit 1
+      log_skip "Kiro image clipboard: kiro and antigravity are off"
     fi
   else
     log_skip "Kiro image clipboard: systemd not running"
@@ -557,7 +570,7 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
         log_skip "winget: $pkg (exit $? — already installed or no applicable version)"
       fi
     fi
-  done < "$DOTFILES_PATH/winget/packages.txt"
+  done < <(apps_filter_list "$DOTFILES_PATH/winget/packages.txt")
 
   win_localappdata_raw="$(cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r')"
   if [[ -n "$win_localappdata_raw" ]]; then
@@ -668,7 +681,7 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
       log_manual "mirror watcher: systemd not running (set systemd=true in /etc/wsl.conf)"
     fi
 
-    if [[ -f "$XDG_CONFIG_HOME/market-gauge/key" ]]; then
+    if app_enabled market && [[ -f "$XDG_CONFIG_HOME/market-gauge/key" ]]; then
       bash "$DOTFILES_PATH/market-gauge/unlock.sh" </dev/null \
         || log_manual "market gauge: update failed (retry with $DOTFILES_PATH/market-gauge/unlock.sh)"
     fi
@@ -1093,32 +1106,37 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
       log_manual "Scheduled Task 'wsl-keepalive' NOT registered: $REGISTER_TASK_ERROR"
     fi
 
-    telegram_launch_win="${dotfiles_win}\\telegram-bot\\launch.ps1"
-    if register_task 'telegram-bot' "
-      \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"$run_hidden_win\" \"$telegram_launch_win\"'
-      \$trg = New-ScheduledTaskTrigger -AtLogOn -User \$env:USERNAME
-      \$trg.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Days 3650)).Repetition
-      \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
-      \$prn = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Highest
-      Register-ScheduledTask -TaskName 'telegram-bot' -Action \$act -Trigger \$trg -Settings \$set -Principal \$prn -Force | Out-Null
-    "; then
-      log_done "Scheduled Task 'telegram-bot' registered (logon + every 10 min -> $telegram_launch_win; configure with telegram-bot/setup.sh)"
-    else
-      log_manual "Scheduled Task 'telegram-bot' NOT registered: $REGISTER_TASK_ERROR"
-    fi
+    if app_enabled telegram; then
+      telegram_launch_win="${dotfiles_win}\\telegram-bot\\launch.ps1"
+      if register_task 'telegram-bot' "
+        \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"$run_hidden_win\" \"$telegram_launch_win\"'
+        \$trg = New-ScheduledTaskTrigger -AtLogOn -User \$env:USERNAME
+        \$trg.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Days 3650)).Repetition
+        \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
+        \$prn = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Highest
+        Register-ScheduledTask -TaskName 'telegram-bot' -Action \$act -Trigger \$trg -Settings \$set -Principal \$prn -Force | Out-Null
+      "; then
+        log_done "Scheduled Task 'telegram-bot' registered (logon + every 10 min -> $telegram_launch_win; configure with telegram-bot/setup.sh)"
+      else
+        log_manual "Scheduled Task 'telegram-bot' NOT registered: $REGISTER_TASK_ERROR"
+      fi
 
-    telegram_notify_win="${dotfiles_win}\\telegram-bot\\boot-notify.ps1"
-    if register_task 'telegram-boot-notify' "
-      \$cfg = Join-Path \$env:LOCALAPPDATA 'telegram-bot\\config.json'
-      \$act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"$telegram_notify_win\" -Config \"{0}\"' -f \$cfg)
-      \$trg = New-ScheduledTaskTrigger -AtStartup
-      \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
-      \$prn = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-      Register-ScheduledTask -TaskName 'telegram-boot-notify' -Action \$act -Trigger \$trg -Settings \$set -Principal \$prn -Force | Out-Null
-    "; then
-      log_done "Scheduled Task 'telegram-boot-notify' registered (at startup, before logon -> $telegram_notify_win)"
-    else
-      log_manual "Scheduled Task 'telegram-boot-notify' NOT registered: $REGISTER_TASK_ERROR"
+      telegram_notify_win="${dotfiles_win}\\telegram-bot\\boot-notify.ps1"
+      if register_task 'telegram-boot-notify' "
+        \$cfg = Join-Path \$env:LOCALAPPDATA 'telegram-bot\\config.json'
+        \$act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"$telegram_notify_win\" -Config \"{0}\"' -f \$cfg)
+        \$trg = New-ScheduledTaskTrigger -AtStartup
+        \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+        \$prn = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        Register-ScheduledTask -TaskName 'telegram-boot-notify' -Action \$act -Trigger \$trg -Settings \$set -Principal \$prn -Force | Out-Null
+      "; then
+        log_done "Scheduled Task 'telegram-boot-notify' registered (at startup, before logon -> $telegram_notify_win)"
+      else
+        log_manual "Scheduled Task 'telegram-boot-notify' NOT registered: $REGISTER_TASK_ERROR"
+      fi
+      if win_home="$(_apps_win_home)" && [[ ! -f "$win_home/AppData/Local/telegram-bot/config.json" ]]; then
+        log_manual "telegram-bot: not connected yet, run $DOTFILES_PATH/telegram-bot/setup.sh"
+      fi
     fi
 
     watchdog_local_win="${dotfiles_win}\\winget\\wslhost-watchdog.ps1"
@@ -1397,23 +1415,28 @@ fi
 log_done "Phase 4 complete (run 'nvim --headless \"+Lazy! sync\" +qa' to pre-install plugins)"
 
 # ============================================================================
-# Phase 5 — Codex + Claude Code + Antigravity
+# Phase 5 — Codex + Claude Code + Antigravity + Kiro
 # ============================================================================
-log_step "Phase 5: Codex + Claude Code + Antigravity"
+log_step "Phase 5: Codex + Claude Code + Antigravity + Kiro"
 
-log_step "Installing/updating Codex CLI (standalone installer)"
-export CODEX_HOME="$XDG_DATA_HOME/codex"
-curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
-log_done "codex CLI installed: $HOME/.local/bin/codex"
+if app_enabled codex; then
+  log_step "Installing/updating Codex CLI (standalone installer)"
+  export CODEX_HOME="$XDG_DATA_HOME/codex"
+  ensure_dir "$CODEX_HOME"
+  curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
+  log_done "codex CLI installed: $HOME/.local/bin/codex"
 
-if pnpm list -g --depth=0 2>/dev/null | grep -Fq '@openai/codex@'; then
-  pnpm remove -g @openai/codex
-  log_done "removed legacy pnpm Codex installation"
+  if pnpm list -g --depth=0 2>/dev/null | grep -Fq '@openai/codex@'; then
+    pnpm remove -g @openai/codex
+    log_done "removed legacy pnpm Codex installation"
+  fi
+
+  bash "$DOTFILES_PATH/codex/install.sh"
+  install_codex_web_guidance \
+    || log_manual "codex: modern-web-guidance plugin NOT installed — run 'codex login', then re-run this script"
+else
+  log_skip "codex: optional app is off"
 fi
-
-bash "$DOTFILES_PATH/codex/install.sh"
-install_codex_web_guidance \
-  || log_manual "codex: modern-web-guidance plugin NOT installed — run 'codex login', then re-run this script"
 
 # Claude Code CLI — native installer, lands in ~/.local/bin/claude (same
 # convention as win32yank; .zshenv already puts ~/.local/bin on PATH) and
@@ -1454,9 +1477,25 @@ else
   log_skip "$XDG_DATA_HOME/claude/skills exists and is not a symlink — leaving alone"
 fi
 
-log_step "Antigravity CLI (agy)"
-install_antigravity \
-  || log_manual "agy: install or settings merge failed — re-run this script"
+if app_enabled antigravity; then
+  log_step "Antigravity CLI (agy)"
+  install_antigravity \
+    || log_manual "agy: install or settings merge failed — re-run this script"
+else
+  log_skip "agy: optional app is off"
+fi
+
+if app_enabled kiro; then
+  if [ -x "$HOME/.local/bin/kiro-cli" ]; then
+    log_skip "kiro-cli already installed (bin/update keeps it current)"
+  elif curl -fsSL https://cli.kiro.dev/install | bash -s -- --no-modify-path; then
+    log_done "kiro-cli installed: $HOME/.local/bin/kiro-cli"
+  else
+    log_manual "kiro-cli: install failed — re-run this script"
+  fi
+else
+  log_skip "kiro-cli: optional app is off"
+fi
 
 log_done "Phase 5 complete"
 

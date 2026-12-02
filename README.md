@@ -33,7 +33,7 @@
 | **Files** | `yazi` &mdash; smart-enter, archive extract/compress, WSL `winopen` openers |
 | **Window manager** | macOS: `aerospace` &middot; WinOS: `glazewm` + `zebar` + `tacky-borders` |
 | **Keyboard** | macOS: `karabiner` (Right Option &rarr; Hyper, Caps Lock &rarr; Ctrl) &middot; WinOS: `AutoHotkey` (`winkey.ahk`: Hyper layer, window jump) |
-| **Dev** | `git` `lazygit` `mise` `pnpm` `claude code` `codex` `antigravity cli` |
+| **Dev** | `git` `lazygit` `mise` `pnpm` `claude code` &middot; optional: `codex` `antigravity cli` `kiro cli` `bitwarden cli` |
 | **Utility** | macOS: `raycast` `wallpaperkiller` &middot; WinOS: `Flow Launcher` `ShareX` |
 | **Browser** | `surfingkeys` |
 
@@ -66,7 +66,7 @@ Creates XDG directories, installs Homebrew and the `Brewfile`, sets up Node (mis
 
 ```bash
 git clone https://github.com/joresserwe/dotfiles ~/.config/.dotfiles
-~/.config/.dotfiles/install.linux.sh            # --full (default) or --light
+~/.config/.dotfiles/install.linux.sh            # --full (default) or --light, --select
 ```
 
 Reproduces the macOS CLI environment with **apt + Homebrew on Linux**; macOS-only entries are skipped by `if OS.mac?` guards in the shared `Brewfile`. Every phase is idempotent.
@@ -78,9 +78,11 @@ Reproduces the macOS CLI environment with **apt + Homebrew on Linux**; macOS-onl
 | **2** | `brew bundle` (Linux subset) + tmux / git / atuin / yazi configs |
 | **3** | mise + Node LTS + global pnpm packages |
 | **4** | AstroNvim |
-| **5** | Codex, Claude Code, Antigravity CLI (`agy`) settings, rules, hooks, and skills |
+| **5** | Claude Code, plus Codex, Antigravity CLI (`agy`) and Kiro CLI when selected: settings, rules, hooks, and skills |
 
 **Profiles** &mdash; `--full` keeps hardware-rendered Zebar effects and CLI animations. `--light` is for GPU-less PCs, VMs, and RDP hosts: reduced Zebar / Windows Terminal effects, no tacky-borders, and animations off in `agy`, `codex`, and `claude`. The choice is stored in `$XDG_STATE_HOME/dotfiles/profile` and reused on flagless runs.
+
+**Optional apps** &mdash; `codex`, `antigravity`, `kiro`, `telegram` (app + WSL bot), `bitwarden`, and on WSL `market`. Both installers ask once on the first run (apps already on the PC start checked, the rest off) and store the answer in `$XDG_STATE_HOME/dotfiles/apps`. Re-run with `--select` to change it: an app switched on is installed in that run, one switched off is uninstalled (you are asked whether its logins/history go too). `market` asks for its password right after the menu. Package lists tag optional entries with `@app` (`apt/packages.txt`, `winget/packages.txt`); the `Brewfile` reads the same file.
 
 ### Windows host
 
@@ -123,7 +125,7 @@ Shared skills live in `skills/<name>/`. Each tool's `skills/<name>` is a relativ
 <details>
 <summary><b>Market gauge</b> &mdash; encrypted stock widget for the zebar bar</summary>
 
-The app is stored encrypted in `market-gauge/app.tar.age`. Run `market-gauge/unlock.sh` once per PC to unpack it to `$XDG_DATA_HOME/market-gauge/app` and enable its systemd user timers. `install.linux.sh` updates PCs that are already set up and prints the command on the rest.
+The app is stored encrypted in `market-gauge/app.tar.age`. Run `market-gauge/unlock.sh` once per PC to unpack it to `$XDG_DATA_HOME/market-gauge/app` and enable its systemd user timers. It is the `market` optional app: switching it on in the installer menu asks for the password right there, and `install.linux.sh` keeps unlocked PCs up to date. Switching it off runs `disable.sh` and deletes the unpacked app.
 
 | Task | Command |
 |:--|:--|
@@ -145,7 +147,7 @@ WSLg is disabled here: its `weston` process crash-looped and filled the system d
 Windows clipboard → PowerShell (STA) → PNG → xclip / Xvfb :99 → Kiro / agy
 ```
 
-- `kiro-clipboard-xvfb.service` owns an authenticated display on `:99`. The `kiro-cli` and `agy` wrappers scope `DISPLAY=:99` and its Xauthority cookie to those two programs; Claude and Codex never see it.
+- Installed while the `kiro` or `antigravity` optional app is on. `kiro-clipboard-xvfb.service` owns an authenticated display on `:99`. The `kiro-cli` and `agy` wrappers scope `DISPLAY=:99` and its Xauthority cookie to those two programs; Claude and Codex never see it.
 - In a Kiro or agy pane, `Alt+V` publishes the clipboard image as `image/png` and sends the program's paste key, or does a bracketed text paste when the clipboard holds text. The selection owner exits 2 s later, so screenshots are not retained. Other panes get `Alt+V` unchanged.
 - Restart Kiro (`kiro`, `kirod`, `kiro-cli`) and `agy` through their wrappers after the first install; running processes keep their old environment.
 

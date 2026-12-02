@@ -1,9 +1,15 @@
+dotfiles_apps = begin
+  File.readlines(ENV.fetch("HOMEBREW_DOTFILES_APPS_FILE", File.join(Dir.home, ".local/state/dotfiles/apps")), chomp: true)
+rescue SystemCallError
+  []
+end
+
 # ====== Cross-platform CLI ======
 # Improved shell history, stored in SQLite and syncable across machines
 brew "atuin"
 # Clone of cat(1) with syntax highlighting and Git integration
 brew "bat"
-brew "bitwarden-cli"
+brew "bitwarden-cli" if dotfiles_apps.include?("bitwarden")
 # Yet another cross-platform graphical process/system monitor
 brew "bottom"
 # Get a file from an HTTP, HTTPS or FTP server
@@ -69,7 +75,6 @@ brew "gping"
 # TCP connect to the given IP/port combo
 brew "tcping"
 if OS.linux?
-  brew "age"
   # Terminal multiplexer
   brew "tmux"
   # Plugin manager for tmux
@@ -138,6 +143,8 @@ if OS.mac?
   # Tool that provides consistent, highly configurable symbols for apps
   cask "sf-symbols"
   cask "keyclu"
+  cask "telegram" if dotfiles_apps.include?("telegram")
+  cask "kiro-cli" if dotfiles_apps.include?("kiro")
 
   mas "Hidden Bar", id: 1452453066
   mas "Microsoft PowerPoint", id: 462062816

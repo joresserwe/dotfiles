@@ -13,9 +13,9 @@ inotify-tools
 libicu-dev
 procps
 # Headless X11 clipboard used by Kiro image paste while WSLg is disabled.
-xauth
-xclip
-xvfb
+xauth @kiro,antigravity
+xclip @kiro,antigravity
+xvfb @kiro,antigravity
 locales
 # rsync: install.linux.sh mirrors Windows-consumed subtrees to %USERPROFILE%\.dotfiles
 rsync
@@ -29,4 +29,5 @@ unzip
 # wslu dropped: removed from Ubuntu 26.04 (resolute) archives, and nothing
 # in this repo uses wslview — clipboard/browser interop goes through clip.exe.
 zsh
+age @market
 xdg-user-dirs

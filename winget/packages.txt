@@ -1,6 +1,6 @@
 # Windows-side packages installed via winget.
-# One entry per line: `<package-id> [source]`. Comments (#) and blank lines ignored.
-# Source defaults to winget. Use `msstore` for Microsoft Store-only packages.
+# One entry per line: `<package-id> [source] [@app,...]`. Comments (#) and blank lines ignored.
+# Source defaults to winget. `@app` entries install only while that optional app (lib/apps.sh) is on. Use `msstore` for Microsoft Store-only packages.
 # Find IDs with `winget search <name>`.
 
 # Tiling window manager (installer bundles Zebar)
@@ -24,4 +24,5 @@ dundee.gdu
 # Windows-side Node.js runtime — required by wsl/playwright-win.sh
 OpenJS.NodeJS.LTS
 
-astral-sh.uv
+Telegram.TelegramDesktop @telegram
+astral-sh.uv @telegram
