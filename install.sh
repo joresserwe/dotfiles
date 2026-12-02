@@ -181,6 +181,7 @@ elif [ -d "$NVIM_DIR" ]; then
 else
 	git clone "$NVIM_REPO" "$NVIM_DIR"
 fi
+git -C "$NVIM_DIR" config --local core.hooksPath "$DOTFILES_PATH/git/hooks"
 
 # -----------------------------------------------------------------------------------------------
 

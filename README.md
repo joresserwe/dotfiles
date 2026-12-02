@@ -107,6 +107,7 @@ Still manual: set the Windows Terminal default profile to `wsl.exe -d Ubuntu`. T
 ## Layout
 
 - **One repo for both OSes.** Differences are inline branches (`case $OSTYPE`, `if OS.mac?`), not `darwin/` / `linux/` folders.
+- **Git hooks.** `git/hooks` is `core.hooksPath` for this repo and the nvim config: `pre-commit` runs gitleaks, `commit-msg` enforces the one-line verb convention in `skills/commit/SKILL.md` (`--no-verify` skips both).
 - **Links are owned by the installers.** Every symlink is a `create_link` call in `install.sh` / `install.linux.sh`; `lib/common.sh` (sourced, mode 644) holds the shared helpers.
 - **Windows-local mirror.** Windows-side consumers (glazewm, zebar, tacky-borders, `winkey.ahk`) read `%USERPROFILE%\.dotfiles` (`DOTFILES_WIN`), never `\\wsl.localhost`, because WSL is not up at logon. A systemd user watcher (`wsl/mirror-watch.sh` &rarr; `wsl/sync-mirror.sh`, manual: `dsync`) keeps it current; `winget/sync-windows.ps1` (first step of Hyper+C) and `install.linux.sh` also refresh it. Runtime state such as `tacky-borders/config.yaml` is excluded from sync.
 

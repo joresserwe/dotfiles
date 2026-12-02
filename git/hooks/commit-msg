@@ -1,0 +1,27 @@
+#!/bin/sh
+verbs="Fix Update Prevent Use Add Remove Rename Move Set Refactor Make"
+
+msg="$(grep -v '^#' "$1" | sed -e '/./,$!d' | sed -e ':a' -e '/^\n*$/{$d;N;ba' -e '}')"
+first="$(printf '%s\n' "$msg" | head -n 1)"
+
+case "$first" in
+  "Merge "* | "Revert "* | "fixup! "* | "squash! "* | "amend! "*) exit 0 ;;
+esac
+
+fail() {
+  printf 'commit-msg: %s\n' "$1" >&2
+  printf '  message: %s\n' "$first" >&2
+  printf '  format:  one English line under 72 chars, starting with one of: %s\n' "$verbs" >&2
+  printf '  (see skills/commit/SKILL.md; bypass with --no-verify)\n' >&2
+  exit 1
+}
+
+[ -n "$first" ] || fail "empty message"
+[ "$(printf '%s\n' "$msg" | wc -l)" -eq 1 ] || fail "body or trailers are not allowed"
+[ "${#first}" -lt 72 ] || fail "subject is ${#first} chars"
+
+verb="${first%% *}"
+case " $verbs " in
+  *" $verb "*) ;;
+  *) fail "'$verb' is not an allowed verb" ;;
+esac
