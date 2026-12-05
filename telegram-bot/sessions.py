@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -37,6 +38,20 @@ def tail_lines(path: Path, size: int = TAIL_BYTES):
 def clip(text: str, limit: int = TEXT_LIMIT) -> str:
     text = re.sub(r"\s+", " ", text or "").strip()
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def live_claude(info: dict) -> bool:
+    pid = info.get("pid", 0)
+    if sys.platform == "darwin":
+        import psutil
+        try:
+            proc = psutil.Process(pid)
+            started = info.get("startedAt", 0) / 1000
+            return (proc.uids().real == os.getuid() and "claude" in proc.name().lower()
+                    and abs(proc.create_time() - started) <= 60)
+        except (psutil.Error, ValueError):
+            return False
+    return proc_start(pid) == str(info.get("procStart"))
 
 
 def proc_start(pid: int) -> str | None:
@@ -117,7 +132,7 @@ def claude_sessions() -> list[dict]:
             continue
         if info.get("kind") != "interactive" or info.get("entrypoint", "cli") != "cli":
             continue
-        if proc_start(info.get("pid", 0)) != str(info.get("procStart")):
+        if not live_claude(info):
             continue
         out.append(claude_session(info))
     return out
@@ -182,11 +197,14 @@ def thread_names() -> dict:
     return names
 
 
-def codex_session(pid: int, rollout: Path | None) -> dict:
-    cwd = os.readlink(f"/proc/{pid}/cwd") if Path(f"/proc/{pid}/cwd").exists() else ""
+def codex_session(pid: int, rollout: Path | None, *, cwd=None, started=None) -> dict:
+    if cwd is None:
+        cwd = os.readlink(f"/proc/{pid}/cwd") if Path(f"/proc/{pid}/cwd").exists() else ""
+    if started is None:
+        started = proc_start_epoch(pid) or 0
     s = {
         "tool": "codex", "name": "", "cwd": display_path(cwd), "status": "idle",
-        "since": proc_start_epoch(pid) or 0, "started": proc_start_epoch(pid) or 0,
+        "since": started, "started": started,
         "model": "", "prompt": "", "reply": "", "activity": "",
     }
     if rollout is None:
@@ -226,7 +244,48 @@ def codex_session(pid: int, rollout: Path | None) -> dict:
     return s
 
 
+def mac_codex_sessions() -> list[dict]:
+    import psutil
+    sessions = []
+    for proc in psutil.process_iter(["name", "uids"]):
+        if proc.info["name"] != "codex" or not proc.info["uids"] or proc.info["uids"].real != os.getuid():
+            continue
+        try:
+            argv = proc.cmdline()[1:]
+            if not proc.terminal() or any(a in ("exec", "e", "app-server", "mcp", "mcp-server", "proto") for a in argv):
+                continue
+            cwd, started = proc.cwd(), proc.create_time()
+            try:
+                files = proc.open_files()
+            except psutil.AccessDenied:
+                files = []
+            rollout = next((Path(f.path) for f in files if Path(f.path).is_relative_to(CODEX_DIR / "sessions")
+                            and Path(f.path).match("rollout-*.jsonl")), None)
+            if rollout is None:
+                dbfile = CODEX_DIR / "state_5.sqlite"
+                try:
+                    db = sqlite3.connect(f"{dbfile.as_uri()}?mode=ro", uri=True)
+                    try:
+                        rows = db.execute("SELECT rollout_path FROM threads WHERE cwd=? AND source='cli' "
+                                          "AND created_at BETWEEN ? AND ?", (cwd, int(started)-1, int(started)+5)).fetchall()
+                    finally:
+                        db.close()
+                    if len(rows) == 1 and "resume" not in argv and "fork" not in argv:
+                        rollout = Path(rows[0][0])
+                except sqlite3.Error:
+                    pass
+            session = codex_session(proc.pid, rollout, cwd=cwd, started=started)
+            if rollout is None:
+                session.update(name=f"PID {proc.pid}", status="running")
+            sessions.append(session)
+        except (psutil.Error, OSError):
+            continue
+    return sessions
+
+
 def codex_sessions() -> list[dict]:
+    if sys.platform == "darwin":
+        return mac_codex_sessions()
     pids = codex_pids()
     if not pids:
         return []

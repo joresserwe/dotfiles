@@ -5,6 +5,7 @@
 #   "psutil>=6",
 #   "mss>=10",
 #   "pillow>=11",
+#   "pyobjc-framework-Cocoa; sys_platform == 'darwin'",
 # ]
 # ///
 import asyncio
@@ -29,6 +30,7 @@ from pathlib import Path
 import psutil
 from telegram import (
     BotCommand,
+    BotCommandScopeChat,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
@@ -45,14 +47,20 @@ from telegram.ext import (
     filters,
 )
 
-APP_DIR = Path(os.environ["LOCALAPPDATA"]) / "telegram-bot"
-CONFIG_FILE = APP_DIR / "config.json"
+MAC = sys.platform == "darwin"
+if MAC:
+    import macos
+    APP_DIR = macos.STATE
+    CONFIG_FILE = macos.CONFIG
+else:
+    APP_DIR = Path(os.environ["LOCALAPPDATA"]) / "telegram-bot"
+    CONFIG_FILE = APP_DIR / "config.json"
 STATE_FILE = APP_DIR / "state.json"
 MIRROR = Path(__file__).resolve().parent.parent
 AHK = Path(r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe")
 SECRET_TYPE = MIRROR / "winget" / "secret-type.ahk"
 VOLUME_SCRIPT = Path(__file__).resolve().parent / "volume.ahk"
-NO_WINDOW = subprocess.CREATE_NO_WINDOW
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HOLD_SECONDS = 300
 CLAUDE_TIMEOUT = 900
 DOWNLOAD_LIMIT = 20 * 1024 * 1024
@@ -190,6 +198,8 @@ def owner_only(handler):
         user = update.effective_user
         if not user or user.id != CFG["user_id"]:
             return
+        if MAC and (not update.effective_chat or update.effective_chat.id != user.id):
+            return
         return await handler(update, ctx)
 
     return wrapper
@@ -255,6 +265,8 @@ def collect_status() -> dict:
         except OSError:
             continue
         disks.append((part.mountpoint.rstrip("\\"), usage))
+    if MAC:
+        disks = [("/", psutil.disk_usage("/"))]
     return {
         "cpu": psutil.cpu_percent(interval=0.7),
         "mem": psutil.virtual_memory(),
@@ -280,7 +292,7 @@ async def collect_gpu() -> list[tuple[str, ...]]:
 
 async def render_status() -> str:
     s = await asyncio.to_thread(collect_status)
-    gpus = await collect_gpu()
+    gpus = [] if MAC else await collect_gpu()
     gb = 1024**3
     rows = [
         f"CPU   {bar(s['cpu'])} {s['cpu']:3.0f}%",
@@ -292,7 +304,7 @@ async def render_status() -> str:
         rows.append(f"VRAM  {bar(mem_pct)} {mem_pct:3.0f}%  {float(used) / 1024:.1f}/{float(total) / 1024:.0f}G")
     for mount, usage in s["disks"]:
         rows.append(f"{mount:<5} {bar(usage.percent)} {usage.percent:3.0f}%  {usage.free / gb:.0f}G 남음")
-    host = html.escape(os.environ.get("COMPUTERNAME", "PC"))
+    host = html.escape(os.uname().nodename if MAC else os.environ.get("COMPUTERNAME", "PC"))
     return (
         f"🖥 <b>{host}</b> · 켜진 지 {human_duration(s['uptime'])}\n"
         f"<pre>{html.escape(chr(10).join(rows))}</pre>\n"
@@ -310,7 +322,7 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
 
 
-POWER = {
+POWER = macos.POWER if MAC else {
     "off": ("끌까요", "⏻ 10초 후 꺼져요", ["shutdown.exe", "/s", "/t", "10"]),
     "restart": ("재시작할까요", "🔁 10초 후 재시작해요", ["shutdown.exe", "/r", "/t", "10"]),
     "sleep": ("절전 모드로 보낼까요", "🌙 절전 모드로 들어가요", None),
@@ -323,7 +335,8 @@ def power_prompt(action: str):
         InlineKeyboardButton("확인", callback_data=f"power:{action}"),
         InlineKeyboardButton("취소", callback_data="cancel"),
     ]])
-    return f"PC를 {question}?", keys
+    host = "Mac을" if MAC else "PC를"
+    return f"{host} {question}?", keys
 
 
 def power_command(action: str):
@@ -337,6 +350,10 @@ def power_command(action: str):
 
 async def do_power(action: str, query) -> None:
     _, done, argv = POWER[action]
+    if MAC:
+        await edit(query, done)
+        await macos.checked(run, *argv, timeout=60)
+        return
     if argv:
         rc, out, err = await run(*argv, timeout=15)
         if rc != 0:
@@ -355,7 +372,11 @@ async def do_power(action: str, query) -> None:
 
 @owner_only
 async def cmd_lock(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await run("rundll32.exe", "user32.dll,LockWorkStation", timeout=10)
+    if MAC:
+        await macos.checked(run, "/usr/bin/osascript", "-e",
+                            'tell application "System Events" to keystroke "q" using {control down, command down}')
+    else:
+        await run("rundll32.exe", "user32.dll,LockWorkStation", timeout=10)
     await update.effective_message.reply_text("🔒 화면을 잠갔어요")
 
 
@@ -369,10 +390,15 @@ MONITOR_OFF = 2
 async def cmd_screenoff(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text("🌑 화면을 꺼요 (마우스나 키보드를 쓰면 다시 켜져요)")
     await asyncio.sleep(1)
+    if MAC:
+        await macos.checked(run, "/usr/bin/pmset", "displaysleepnow")
+        return
     ctypes.windll.user32.PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, MONITOR_OFF)
 
 
 async def set_volume(arg: str = "get") -> tuple[int, bool, str]:
+    if MAC:
+        return await macos.volume(run, arg)
     rc, out, err = await run(str(AHK), str(VOLUME_SCRIPT), arg, timeout=10)
     if rc != 0:
         raise RuntimeError((err or out).decode("utf-8", "replace").strip() or f"exit {rc}")
@@ -408,6 +434,7 @@ SESSION_STATES = {
     "waiting": (1, "🟠", "응답 필요"),
     "idle": (2, "💤", "대기"),
     "shell": (3, "⌨️", "셸"),
+    "running": (3, "🟢", "실행 중"),
 }
 SESSIONS_KEYS = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 새로고침", callback_data="btw")]])
 
@@ -435,7 +462,8 @@ def render_session(s: dict) -> str:
 
 
 async def render_sessions() -> str:
-    rc, out, err = await run(*wsl_script("sessions.py"), timeout=60)
+    argv = [sys.executable, str(MIRROR / "telegram-bot/sessions.py")] if MAC else wsl_script("sessions.py")
+    rc, out, err = await run(*argv, timeout=60)
     if rc != 0:
         return f"⚠️ 세션 정보를 못 읽었어요\n{html.escape((err or out).decode('utf-8', 'replace').strip()[-1000:])}"
     sessions = json.loads(out.decode("utf-8").strip().splitlines()[-1])
@@ -478,6 +506,8 @@ def grab_screens() -> list[bytes]:
 @owner_only
 async def cmd_screenshot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await ctx.bot.send_chat_action(update.effective_chat.id, ChatAction.UPLOAD_PHOTO)
+    if MAC:
+        macos.check_screen_access()
     shots = await asyncio.to_thread(grab_screens)
     if len(shots) == 1:
         await update.effective_message.reply_photo(shots[0])
@@ -502,6 +532,19 @@ if ($c::ContainsFileDropList()) {
 
 @owner_only
 async def cmd_clip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if MAC:
+        if not await macos.confirm_sharing(run, "현재 클립보드 내용을 Telegram의 내 개인 대화로 보낼까요?"):
+            await update.effective_message.reply_text("Mac에서 클립보드 공유가 승인되지 않았어요")
+            return
+        kind, content = macos.clipboard()
+        if kind == "FILES":
+            for path in content:
+                await send_path(update, path)
+        elif kind == "IMAGE":
+            await update.effective_message.reply_document(content, filename="clipboard.png")
+        else:
+            await reply_long(update, content or "클립보드가 비어 있어요")
+        return
     rc, out = await powershell(CLIP_SCRIPT)
     if rc != 0:
         await update.effective_message.reply_text(f"⚠️ 클립보드를 못 읽었어요: {out}")
@@ -521,12 +564,16 @@ async def cmd_clip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def send_path(update: Update, path: Path) -> None:
     msg = update.effective_message
-    await wsl_env()
-    shown = windows_to_display(path)
-    if is_blocked(path):
-        log.warning("blocked send: %s", path)
-        await msg.reply_text(f"🚫 {shown}: 보호된 경로라 보낼 수 없어요")
-        return
+    if MAC:
+        path = await macos.share_path(run, path)
+        shown = str(path)
+    else:
+        await wsl_env()
+        shown = windows_to_display(path)
+        if is_blocked(path):
+            log.warning("blocked send: %s", path)
+            await msg.reply_text(f"🚫 {shown}: 보호된 경로라 보낼 수 없어요")
+            return
     try:
         if path.is_dir():
             entries = sorted(path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
@@ -548,11 +595,16 @@ async def send_path(update: Update, path: Path) -> None:
 @owner_only
 async def cmd_get(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not ctx.args:
-        await update.effective_message.reply_text("사용법: /get ~/경로  또는  /get C:\\경로")
+        usage = "/get ~/Documents/파일" if MAC else "/get ~/경로  또는  /get C:\\경로"
+        await update.effective_message.reply_text(f"사용법: {usage}")
         return
     await ctx.bot.send_chat_action(update.effective_chat.id, ChatAction.UPLOAD_DOCUMENT)
-    await wsl_env()
-    await send_path(update, resolve_user_path(" ".join(ctx.args)))
+    raw = " ".join(ctx.args)
+    if MAC:
+        await send_path(update, macos.INBOX / Path(raw).expanduser())
+    else:
+        await wsl_env()
+        await send_path(update, resolve_user_path(raw))
 
 
 async def hold_for_hyper_v(text: str) -> bool:
@@ -575,6 +627,12 @@ async def hold_for_hyper_v(text: str) -> bool:
 
 
 async def offer_hyper_v(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str) -> bool:
+    if MAC:
+        if not await macos.stage_text(run, text, HOLD_SECONDS):
+            await ctx.bot.send_message(chat_id, "⚠️ Hyper+V 입력 슬롯을 열지 못했어요")
+            return False
+        await ctx.bot.send_message(chat_id, f"⌨️ {HOLD_SECONDS // 60}분 안에 Mac에서 Hyper+V를 누르세요")
+        return True
     if not await hold_for_hyper_v(text):
         await ctx.bot.send_message(chat_id, "⚠️ Hyper+V 슬롯을 못 열었어요 (AutoHotkey 확인)")
         return False
@@ -627,6 +685,14 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if media.file_size and media.file_size > DOWNLOAD_LIMIT:
         await msg.reply_text("⚠️ 봇은 20MB 넘는 파일을 받을 수 없어요. 큰 파일은 저장한 메시지나 다른 방법을 써주세요.")
         return
+    if MAC:
+        dest = macos.INBOX / f"{stamp:%Y-%m-%d}" / f"{msg.message_id}_{safe_name(name)}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.resolve().parent != (macos.INBOX / f"{stamp:%Y-%m-%d}") or dest.is_symlink():
+            raise ValueError("수신 폴더에 심볼릭 링크가 있어요")
+        await (await media.get_file()).download_to_drive(dest)
+        await msg.reply_text(f"📥 {dest}")
+        return
     env = await wsl_env()
     wsl_path = f"{env['inbox']}/{stamp:%Y-%m-%d}/{stamp:%H%M%S}_{safe_name(name)}"
     dest = wsl_to_windows(wsl_path)
@@ -645,7 +711,7 @@ async def ask_claude(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prompt: str
         async with claude_lock:
             state = load_json(STATE_FILE)
             session = state.get("claude_session", "")
-            argv = wsl_script(
+            argv = macos.claude_command(session, state.get("claude_model")) if MAC else wsl_script(
                 "claude-run.sh", uuid.uuid4().hex, session or "-", state.get("claude_model") or "-"
             )
             try:
@@ -674,6 +740,8 @@ async def ask_claude(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prompt: str
     if result.get("prompt_reset"):
         await update.effective_message.reply_text("🆕 봇 기능이 바뀌어서 Claude 대화를 새로 시작했어요")
     await reply_long(update, result.get("result") or "")
+    if MAC:
+        return
     for f in result.get("files", []):
         await send_path(update, wsl_to_windows(f))
     for action in result.get("actions", []):
@@ -720,10 +788,14 @@ def model_menu(state: dict):
 
 @owner_only
 async def cmd_model(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    try:
-        await wsl_env()
-    except RuntimeError:
-        pass
+    if MAC:
+        config_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+        WSL["claude_default"] = load_json(config_dir / "settings.json").get("model")
+    else:
+        try:
+            await wsl_env()
+        except RuntimeError:
+            pass
     text, keys = model_menu(load_json(STATE_FILE))
     await update.effective_message.reply_text(text, reply_markup=keys)
 
@@ -766,9 +838,21 @@ COMMANDS = [
 ]
 
 
+if MAC:
+    COMMANDS = [(c, d.replace("PC", "Mac")) for c, d in COMMANDS]
+    COMMANDS.extend([("start", "시작 안내"), ("help", "명령 목록"), ("vol", "볼륨 조절")])
+
+
 @owner_only
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     lines = "\n".join(f"/{c} — {d}" for c, d in COMMANDS)
+    if MAC:
+        await update.effective_message.reply_text(
+            "Mac 명령 목록\n\n" + lines +
+            "\n\n일반 메시지는 Claude와 대화해요. 받은 파일은 ~/Documents/telegram-inbox에 저장해요. "
+            "/get 파일명은 이 폴더를 기준으로 찾아요. 다른 홈 폴더의 파일과 클립보드 공유는 Mac에서 승인하세요."
+        )
+        return
     await update.effective_message.reply_text(
         "그냥 보낸 텍스트는 Claude가 처리해요 (예: 다운로드 폴더에 있는 pdf 보내줘, 볼륨 30으로 해줘).\n"
         "아래 명령도 말로 시켜도 돼요 (예: 화면 잠가줘, 스크린샷 찍어줘).\n"
@@ -798,7 +882,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await edit(query, f"⚠️ {e}")
             return
         await edit(query, text, parse_mode=ParseMode.HTML, reply_markup=keys)
-    elif data == "abort":
+    elif data == "abort" and not MAC:
         rc, _, _ = await run("shutdown.exe", "/a", timeout=10)
         await edit(query, "✋ 멈췄어요" if rc == 0 else "⚠️ 이미 진행됐거나 멈출 수 없어요")
     elif data.startswith("model:"):
@@ -817,11 +901,17 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
     log.error("handler failed", exc_info=ctx.error)
     if isinstance(update, Update) and update.effective_message and update.effective_user \
-            and update.effective_user.id == CFG.get("user_id"):
+            and update.effective_user.id == CFG.get("user_id") \
+            and (not MAC or update.effective_chat and update.effective_chat.id == update.effective_user.id):
         await update.effective_message.reply_text(f"⚠️ 오류: {ctx.error}")
 
 
 async def post_init(app: Application) -> None:
+    if MAC:
+        await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS],
+                                      scope=BotCommandScopeChat(CFG["user_id"]))
+        log.info("Mac command menu registered")
+        return
     try:
         await wsl_env()
     except RuntimeError as e:
@@ -832,16 +922,7 @@ async def post_init(app: Application) -> None:
     )
 
 
-def main() -> int:
-    APP_DIR.mkdir(parents=True, exist_ok=True)
-    handler = RotatingFileHandler(APP_DIR / "bot.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
-    logging.basicConfig(level=logging.INFO, handlers=[handler], format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    if not {"token", "user_id", "wsl_distro", "wsl_dotfiles"} <= CFG.keys():
-        log.error("config missing or incomplete: %s (run telegram-bot/setup.sh)", CONFIG_FILE)
-        return EXIT_NO_CONFIG
-
-    app = Application.builder().token(CFG["token"]).concurrent_updates(True).post_init(post_init).build()
+def register_handlers(app: Application) -> None:
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("screenshot", cmd_screenshot))
@@ -863,6 +944,20 @@ def main() -> int:
     ))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
+
+
+def main() -> int:
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(APP_DIR / "bot.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    logging.basicConfig(level=logging.INFO, handlers=[handler], format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    required = {"token", "user_id"} if MAC else {"token", "user_id", "wsl_distro", "wsl_dotfiles"}
+    if not required <= CFG.keys():
+        log.error("config missing or incomplete: %s (run telegram-bot/setup.sh)", CONFIG_FILE)
+        return EXIT_NO_CONFIG
+
+    app = Application.builder().token(CFG["token"]).concurrent_updates(not MAC).post_init(post_init).build()
+    register_handlers(app)
     log.info("starting")
     app.run_polling(allowed_updates=["message", "callback_query"])
     return 0
