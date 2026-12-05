@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""defaults-diff — find which macOS `defaults` keys a settings change touched.
+
+Usage:
+  defaults-diff start     snapshot every defaults domain (user + currentHost)
+  defaults-diff           show what changed since the snapshot, as ready-to-paste
+                          `defaults write` / `defaults delete` lines
+  defaults-diff -h        this help
+
+Workflow: run `defaults-diff start`, change settings in System Settings (or any
+app), then run `defaults-diff`. The snapshot is kept, so later runs show every
+change since `start`. The latest result is also saved to
+$XDG_STATE_HOME/dotfiles/defaults-diff/last.txt so it can be read without
+copy-pasting the terminal.
+
+Runs on the stock /usr/bin/python3 (3.9), so it works before Homebrew.
+"""
+
+import base64
+import datetime as dt
+import json
+import os
+import plistlib
+import re
+import subprocess
+import sys
+
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+    "dotfiles",
+    "defaults-diff",
+)
+SNAPSHOT = os.path.join(STATE_DIR, "snapshot.json")
+LAST = os.path.join(STATE_DIR, "last.txt")
+
+# Domains that churn on their own (caches, usage counters, sync state) and
+# never hold a setting worth scripting. Matched as regexes against the domain.
+IGNORED_DOMAINS = [
+    r"^com\.apple\.xpc\.activity2$",
+    r"^com\.apple\.knowledge-agent$",
+    r"^com\.apple\.cseventlistener$",
+    r"^com\.apple\.CallHistorySyncHelper$",
+    r"^com\.apple\.commerce",
+    r"^com\.apple\.appstored$",
+    r"^com\.apple\.spotlight\.SyndicatedContent",
+    r"^com\.apple\.tipsd$",
+    r"^com\.apple\.suggestions",
+    r"^com\.apple\.proactive",
+    r"^com\.apple\.duetexpertd",
+    r"^com\.apple\.routined",
+    r"^com\.apple\.biomesyncd",
+    r"^com\.apple\.ScreenTimeAgent",
+    r"^com\.apple\.cloudd",
+    r"^com\.apple\.bird$",
+    r"^com\.apple\.iCal$",
+    r"^com\.apple\.remindd",
+    r"^ContextStoreAgent$",
+    r"^com\.apple\.DuetExpertCenter",
+    r"^com\.apple\.ServicesMenu\.Services$",
+    r"^com\.apple\.TelephonyUtilities",
+    r"^com\.apple\.assistant",
+    r"^com\.apple\.siri",
+    r"^com\.apple\.calaccessd$",
+    r"^com\.apple\.corespotlightui$",
+    r"^com\.apple\.sharingd$",
+    r"^com\.apple\.spaces$",
+    r"^com\.apple\.CloudKit",
+    r"^com\.apple\.CommCenter",
+    r"^com\.apple\.SpotlightKnowledge",
+    r"^com\.apple\.amsengagementd",
+    r"^com\.apple\.inputAnalytics",
+    r"^com\.apple\.network\.ServiceDiscovery",
+    r"^com\.apple\.ReportCrashService",
+    r"^com\.apple\.(iTunes|AMP|Music|TV)",
+    r"^com\.apple\.(nsurlsessiond|cfnetwork|networkserviceproxy)",
+    r"^com\.apple\.(SoftwareUpdate|appleseed|PerfPowerServices|identityservicesd)",
+]
+# Keys that are UI state rather than settings (window frames, column widths...).
+IGNORED_KEYS = [
+    r"^NSWindow Frame",
+    r"^NSSplitView",
+    r"^NSTableView",
+    r"^NSToolbar",
+    r"^NSNavPanel",
+    r"^NSOutlineView",
+    r"^MSAppCenter",
+    r"(?i)(timestamp|lastupdate|lastcheck|lastlaunch|lastrun|lastsync|launchcount)",
+    r"(?i)(historytoken|analytics|salt|crash|^window_saver|^ATX)",
+    r"Count$",  # CamelCase usage counters (but not dock "mode-count", a setting)
+    r"^mod-count$",
+    r"^recent-apps$",
+    # input source currently in use flips with every 한/영 toggle; the enabled
+    # list (AppleEnabledInputSources) is the setting and is kept
+    r"^Apple(CurrentKeyboardLayoutInputSourceID|InputSourceHistory|SelectedInputSources|SavedCurrentInputSource)$",
+]
+_ign_dom = [re.compile(p) for p in IGNORED_DOMAINS]
+_ign_key = [re.compile(p) for p in IGNORED_KEYS]
+
+
+def ignored_domain(d):
+    return any(p.search(d) for p in _ign_dom)
+
+
+def ignored_key(k):
+    return any(p.search(k) for p in _ign_key)
+
+
+def run(args):
+    return subprocess.run(args, capture_output=True, check=False).stdout
+
+
+def domains(current_host):
+    flag = ["-currentHost"] if current_host else []
+    raw = run(["defaults"] + flag + ["domains"]).decode("utf-8", "replace")
+    names = [d.strip() for d in raw.split(",") if d.strip()]
+    if not current_host:
+        names.append("NSGlobalDomain")
+    return [d for d in names if not ignored_domain(d)]
+
+
+def to_jsonable(value):
+    """Plist values -> JSON, tagging the types JSON cannot tell apart."""
+    if isinstance(value, bool):
+        return {"bool": value}
+    if isinstance(value, int):
+        return {"int": value}
+    if isinstance(value, float):
+        return {"float": value}
+    if isinstance(value, str):
+        return {"string": value}
+    if isinstance(value, bytes):
+        return {"data": base64.b64encode(value).decode()}
+    if isinstance(value, dt.datetime):
+        return {"date": value.isoformat()}
+    if isinstance(value, list):
+        return {"array": [to_jsonable(v) for v in value]}
+    if isinstance(value, dict):
+        return {"dict": {k: to_jsonable(v) for k, v in value.items()}}
+    return {"unknown": repr(value)}
+
+
+def export(domain, current_host):
+    flag = ["-currentHost"] if current_host else []
+    raw = run(["defaults"] + flag + ["export", domain, "-"])
+    if not raw:
+        return {}
+    try:
+        data = plistlib.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: to_jsonable(v) for k, v in data.items() if not ignored_key(k)}
+
+
+def snapshot():
+    snap = {}
+    for current_host in (False, True):
+        scope = "currentHost" if current_host else "user"
+        snap[scope] = {d: export(d, current_host) for d in domains(current_host)}
+    return snap
+
+
+def untag(v):
+    """Tagged JSON -> plain values, for display."""
+    (kind, val), = v.items()
+    if kind == "array":
+        return [untag(x) for x in val]
+    if kind == "dict":
+        return {k: untag(x) for k, x in val.items()}
+    return val
+
+
+def sh_quote(s):
+    if re.fullmatch(r"[A-Za-z0-9_./:@%+-]+", s):
+        return s
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def write_cmd(scope, domain, key, v):
+    host = "-currentHost " if scope == "currentHost" else ""
+    dom = "-g" if domain == "NSGlobalDomain" else sh_quote(domain)
+    prefix = "defaults {}write {} {}".format(host, dom, sh_quote(key))
+    (kind, val), = v.items()
+    if kind == "bool":
+        return "{} -bool {}".format(prefix, "true" if val else "false")
+    if kind == "int":
+        return "{} -int {}".format(prefix, val)
+    if kind == "float":
+        return "{} -float {}".format(prefix, val)
+    if kind == "string":
+        return "{} -string {}".format(prefix, sh_quote(val))
+    # arrays/dicts/data: no one-line form that round-trips reliably — show it.
+    return "# {} (complex {}): {}".format(prefix, kind, json.dumps(untag(v), ensure_ascii=False)[:600])
+
+
+def delete_cmd(scope, domain, key):
+    host = "-currentHost " if scope == "currentHost" else ""
+    dom = "-g" if domain == "NSGlobalDomain" else sh_quote(domain)
+    return "defaults {}delete {} {}".format(host, dom, sh_quote(key))
+
+
+def diff(old, new):
+    lines = []
+    for scope in ("user", "currentHost"):
+        o_scope, n_scope = old.get(scope, {}), new.get(scope, {})
+        for domain in sorted(set(o_scope) | set(n_scope)):
+            # filter both sides, so a snapshot taken before a filter was added
+            # does not report the newly ignored keys as deleted
+            if ignored_domain(domain):
+                continue
+            o = {k: v for k, v in o_scope.get(domain, {}).items() if not ignored_key(k)}
+            n = {k: v for k, v in n_scope.get(domain, {}).items() if not ignored_key(k)}
+            out = []
+            for key in sorted(set(o) | set(n)):
+                if o.get(key) == n.get(key):
+                    continue
+                if key in n and ("date" in n[key] or "data" in n[key]):
+                    continue  # timestamps and opaque blobs (sync tokens) change on their own
+                if key not in n:
+                    out.append(delete_cmd(scope, domain, key))
+                else:
+                    was = "" if key not in o else "  # was: " + json.dumps(untag(o[key]), ensure_ascii=False)[:120]
+                    out.append(write_cmd(scope, domain, key, n[key]) + was)
+            if out:
+                lines.append("# {}{}".format(domain, " (currentHost)" if scope == "currentHost" else ""))
+                lines.extend(out)
+                lines.append("")
+    return lines
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if args and args[0] == "start":
+        with open(SNAPSHOT, "w") as f:
+            json.dump(snapshot(), f)
+        print("Snapshot saved. Change your settings, then run: defaults-diff")
+        return 0
+    if args:
+        print("unknown argument: {} (see defaults-diff -h)".format(args[0]), file=sys.stderr)
+        return 2
+    if not os.path.exists(SNAPSHOT):
+        print("No snapshot yet. Run: defaults-diff start", file=sys.stderr)
+        return 1
+    with open(SNAPSHOT) as f:
+        old = json.load(f)
+    lines = diff(old, snapshot())
+    started = dt.datetime.fromtimestamp(os.path.getmtime(SNAPSHOT)).strftime("%Y-%m-%d %H:%M")
+    header = "# defaults changed since snapshot at {}".format(started)
+    text = "\n".join([header, ""] + (lines or ["# (no changes)"])) + "\n"
+    with open(LAST, "w") as f:
+        f.write(text)
+    sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

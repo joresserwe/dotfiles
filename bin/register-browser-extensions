@@ -1,0 +1,28 @@
+#!/bin/zsh
+
+if [[ $OSTYPE != darwin* ]]; then
+	print -u2 "Browser extension registration requires macOS."
+	exit 1
+fi
+
+repo_dir=${0:A:h:h}
+source "$repo_dir/lib/common.sh" || exit 1
+source "$repo_dir/lib/apps.sh" || exit 1
+apps_load
+
+browser_extensions=(gfbliohnnapiefjpjlpjnehglfpaknnc)
+app_enabled bitwarden && browser_extensions+=(nngceckbapebfimnlniiiahkandclblb)
+failed=0
+for browser in Comet Google/Chrome; do
+	extension_dir="$HOME/Library/Application Support/$browser/External Extensions"
+	if ! mkdir -p "$extension_dir"; then
+		failed=1
+		continue
+	fi
+	for ext in "${browser_extensions[@]}"; do
+		extension_file="$extension_dir/$ext.json"
+		[[ -e "$extension_file" || -L "$extension_file" ]] && continue
+		( set -C; print -r -- '{"external_update_url": "https://clients2.google.com/service/update2/crx"}' >"$extension_file" ) || failed=1
+	done
+done
+exit "$failed"

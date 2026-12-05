@@ -1,0 +1,45 @@
+#!/bin/bash
+# settings-remind — macOS only. At most once every REMIND_DAYS days, check
+# whether macOS settings changed since the defaults-diff baseline and, if they
+# did, send a Telegram reminder to have Claude fold them into install.sh.
+#
+# Run by the launchd agent com.dotfiles.settings-remind at login and every few
+# hours after, so a Mac that is only switched on now and then still gets it.
+# A failed send leaves the timestamp alone, so the next run tries again.
+# `settings-remind --force` skips the interval check (for testing).
+set -uo pipefail
+
+REMIND_DAYS="${REMIND_DAYS:-30}"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/defaults-diff"
+stamp="$state_dir/last-remind"
+bin_dir="$(cd "$(dirname "$(readlink "$0" || echo "$0")")" && pwd)"
+
+[ "$(uname -s)" = Darwin ] || exit 0
+[ -e "$state_dir/snapshot.json" ] || exit 0 # no baseline yet
+
+now="$(date +%s)"
+if [ "${1:-}" != --force ] && [ -e "$stamp" ]; then
+	last="$(cat "$stamp" 2>/dev/null || echo 0)"
+	[ $((now - last)) -ge $((REMIND_DAYS * 86400)) ] || exit 0
+fi
+
+"$bin_dir/defaults-diff" >/dev/null || exit 1
+changes="$(grep -cE '^(# )?defaults ' "$state_dir/last.txt" || true)"
+if [ "${changes:-0}" -eq 0 ]; then
+	echo "$now" >"$stamp" # nothing to report: check again next interval
+	exit 0
+fi
+
+host="$(scutil --get ComputerName 2>/dev/null || hostname)"
+msg="⚙️ ${host}: 마지막 반영 이후 macOS 설정 ${changes}개가 바뀌었어요.
+Claude에게 \"설정 반영해\"라고 하면 dotfiles에 넣어줘요."
+
+# Wait out a not-yet-connected network right after login.
+for _ in 1 2 3 4 5 6; do
+	if "$bin_dir/tg-notify" "$msg" 2>/dev/null; then
+		echo "$now" >"$stamp"
+		exit 0
+	fi
+	sleep 20
+done
+exit 1

@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+DOTFILES_PATH="${DOTFILES_PATH:-$XDG_CONFIG_HOME/.dotfiles}"
+# shellcheck source=../lib/common.sh
+source "$DOTFILES_PATH/lib/common.sh"
+
+KNOCKKNOCK=/Applications/KnockKnock.app/Contents/MacOS/KnockKnock
+REPORT_DIR="$XDG_STATE_HOME/mac-care"
+
+usage() {
+  cat <<'EOF'
+Usage: mac-care [COMMAND] [ARGS...]
+
+Cleanup and malware checks in one place (Mole, XProtect, KnockKnock,
+BlockBlock, Malwarebytes).
+
+  status            XProtect state and which tools are installed (default)
+  scan              update XProtect, list non-Apple startup items with
+                    KnockKnock (+ marks items new since the last scan),
+                    then open Malwarebytes for an on-demand scan
+  clean [--dry-run] delete caches, logs and leftovers (mo clean)
+  uninstall [APP...] [--dry-run]
+                    remove apps with their leftovers (mo uninstall), after
+                    resetting the privacy permissions (Screen Recording,
+                    Accessibility, ...) of each app and its helpers; with no
+                    APP, pick them in fzf
+  disk              explore disk usage (mo analyze)
+  optimize          refresh caches and services (mo optimize)
+  -h, --help        this help
+
+BlockBlock needs no command: it runs in the background and asks before
+anything new installs itself to start automatically.
+EOF
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+need_mo() {
+  have mo && return 0
+  echo "mac-care: mole is not installed; turn on maccare with install.sh --select" >&2
+  exit 1
+}
+
+tool_line() {
+  local label="$1" kind="$2" pkg="$3" v
+  if v="$(brew list "--$kind" --versions "$pkg" 2>/dev/null)" && [ -n "$v" ]; then
+    log_done "$label ${v#"$pkg" }"
+  else
+    log_skip "$label not installed"
+  fi
+}
+
+cmd_status() {
+  log_step "XProtect"
+  xprotect status 2>&1 | sed 's/^/    /'
+  xprotect version 2>&1 | sed 's/^/    /'
+  log_step "Tools"
+  tool_line "Mole (mo)" formula mole
+  tool_line "Malwarebytes" cask malwarebytes
+  tool_line "KnockKnock" cask knockknock
+  tool_line "BlockBlock" cask blockblock
+  if [ -f "$REPORT_DIR/knockknock.json" ]; then
+    log_skip "last startup-item scan: $(date -r "$REPORT_DIR/knockknock.json" '+%Y-%m-%d %H:%M')"
+  fi
+}
+
+scan_knockknock() {
+  local new="$REPORT_DIR/knockknock.json" prev="$REPORT_DIR/knockknock.prev.json" tmp
+  log_step "KnockKnock: non-Apple startup items"
+  if [ ! -x "$KNOCKKNOCK" ]; then
+    log_skip "KnockKnock not installed"
+    return 0
+  fi
+  mkdir -p "$REPORT_DIR"
+  tmp="$(mktemp)"
+  if ! "$KNOCKKNOCK" -whosthere -skipVT >"$tmp" 2>"$tmp.err" || ! jq -e 'type == "object"' "$tmp" >/dev/null 2>&1; then
+    cat "$tmp.err" "$tmp" | sed 's/^/    /'
+    rm -f "$tmp" "$tmp.err"
+    log_manual "KnockKnock: give this terminal Full Disk Access, or scan in the app (opening it)"
+    open -a KnockKnock
+    return 0
+  fi
+  sed 's/^/    /' "$tmp.err"
+  rm -f "$tmp.err"
+  if [ -f "$new" ]; then mv "$new" "$prev"; fi
+  mv "$tmp" "$new"
+  jq -r --slurpfile prev <(cat "$prev" 2>/dev/null || echo '{}') '
+    ([$prev[0][]?[]? | .path // .name] | map({(.): true}) | add // {}) as $seen
+    | ($prev[0] | length > 0) as $had
+    | to_entries[] | select(.value | length > 0)
+    | "    \(.key)",
+      (.value[] | (.path // .name) as $id
+        | "      \(if $had and ($seen[$id] | not) then "+" else " " end) \(.name // "?")  \(.path // "")")
+  ' "$new"
+  log_skip "full report: $new"
+}
+
+cmd_scan() {
+  log_step "XProtect: update definitions"
+  sudo xprotect update 2>&1 | sed 's/^/    /'
+  scan_knockknock
+  log_step "Malwarebytes"
+  if [ -d /Applications/Malwarebytes.app ]; then
+    open -a Malwarebytes
+    log_manual "Malwarebytes: press Scan in the window that opened"
+  else
+    log_skip "Malwarebytes not installed"
+  fi
+  print_manual_steps
+}
+
+app_entries() {
+  mo uninstall --list 2>/dev/null \
+    | jq -r '.[] | [.uninstall_name, .name, .bundle_id, .path, .source, .size] | @tsv'
+}
+
+bundle_ids() {
+  {
+    printf '%s\n' "$1"
+    if [ -d "$2/Contents" ]; then
+      find "$2/Contents" -maxdepth 6 -path '*/Contents/Info.plist' -print0 2>/dev/null \
+        | xargs -0 -n1 /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' 2>/dev/null
+    fi
+  } | grep -v '^$' | sort -u
+}
+
+ask() {
+  local answer
+  printf '%s [y/N] ' "$1"
+  IFS= read -r answer </dev/tty || return 1
+  case "$answer" in [yY]* | ㅛ*) return 0 ;; esac
+  return 1
+}
+
+cmd_uninstall() {
+  local a dry=0 entries picked match ids id
+  local flags=() names=() resets=() targets=()
+  for a in "$@"; do
+    case "$a" in
+      --list) exec mo uninstall --list ;;
+      --dry-run) dry=1; flags+=("$a") ;;
+      -*) flags+=("$a") ;;
+      *) names+=("$a") ;;
+    esac
+  done
+  entries="$(app_entries)"
+  if [ ${#names[@]} -eq 0 ]; then
+    if ! have fzf; then
+      log_skip "fzf not found: picking in mo, so permissions are not reset"
+      exec mo uninstall ${flags[@]+"${flags[@]}"}
+    fi
+    picked="$(printf '%s\n' "$entries" \
+      | awk -F'\t' -v OFS='\t' '{ print $1, sprintf("%-32s %-9s %9s", $2, $5, $6), $2, $3, $4, $5, $6 }' \
+      | fzf --multi --delimiter=$'\t' --with-nth=2 \
+        --height=100% --layout=reverse --border \
+        --border-label " Tab:select | enter:uninstall | C-y:copy | C-p:preview " \
+        --preview "$(printf '%q' "$0") _preview {3} {4} {5} {6} {7}" \
+        --preview-window=right:50%:wrap \
+        --bind "ctrl-f:half-page-down,ctrl-b:half-page-up" \
+        --bind "ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up" \
+        --bind "ctrl-p:toggle-preview" \
+        --bind "ctrl-y:execute-silent(printf %s {4} | pbcopy)+abort" \
+      | cut -f1)" || exit 0
+    [ -n "$picked" ] || exit 0
+    while IFS= read -r a; do names+=("$a"); done <<<"$picked"
+  fi
+
+  log_step "Privacy permissions to reset"
+  for a in "${names[@]}"; do
+    match="$(printf '%s\n' "$entries" | awk -F'\t' -v n="$a" \
+      'tolower($1) == tolower(n) || tolower($2) == tolower(n) { print; exit }')"
+    if [ -z "$match" ]; then
+      log_skip "$a: not in mo uninstall --list, permissions not reset"
+      targets+=("$a")
+      continue
+    fi
+    targets+=("$(cut -f1 <<<"$match")")
+    ids="$(bundle_ids "$(cut -f3 <<<"$match")" "$(cut -f4 <<<"$match")")"
+    printf '    %s: %s\n' "$(cut -f2 <<<"$match")" "$(paste -sd' ' - <<<"$ids")"
+    while IFS= read -r id; do resets+=("$id"); done <<<"$ids"
+  done
+
+  if [ "$dry" = 0 ] && [ ${#resets[@]} -gt 0 ]; then
+    ask "    Reset these permissions, then uninstall?" || exit 0
+    for id in "${resets[@]}"; do
+      tccutil reset All "$id" >/dev/null 2>&1 || log_skip "tccutil: could not reset $id"
+    done
+    log_done "permissions reset"
+  fi
+  exec mo uninstall ${flags[@]+"${flags[@]}"} "${targets[@]}"
+}
+
+preview_app() {
+  printf '%s\n\n' "$1"
+  printf 'source  %s\nsize    %s\npath    %s\n\n' "$4" "$5" "$3"
+  printf 'permissions to reset:\n'
+  bundle_ids "$2" "$3" | sed 's/^/  /'
+}
+
+cmd="${1:-status}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  status) cmd_status ;;
+  scan) cmd_scan ;;
+  clean) need_mo; exec mo clean "$@" ;;
+  uninstall) need_mo; cmd_uninstall "$@" ;;
+  disk) need_mo; exec mo analyze "$@" ;;
+  optimize) need_mo; exec mo optimize "$@" ;;
+  _preview) preview_app "$@" ;;
+  -h | --help | help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac
