@@ -299,6 +299,7 @@ i {
   transition: background 120ms, color 120ms;
 }
 .sess i { font-size: 11px; opacity: 0.75; }
+.sess .nf-md-monitor_share { transform: translateY(1px); }
 .sess-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
 .sess.current { background: rgb(var(--accent-rgb) / 0.2); color: var(--fg); }
 .sess.current i { color: var(--accent); opacity: 1; }
