@@ -176,35 +176,44 @@ ReviveZebar() {
 ; that virtual code. Shift is kept OUT of hyper so `hyper+<k>` and
 ; `hyper+shift+<k>` are distinct bindings. F13 instead of LWin keeps the
 ; hyper chord Win-free (glazewm binds ctrl+alt+f13+<k>).
-*VK19::(MarkHotkey("VK19"), Send("{Blind}{LCtrl down}{LAlt down}{F13 down}"))
-*VK19 Up::Send("{Blind}{LCtrl up}{LAlt up}{F13 up}")
+global hanjaHeld := false
+*VK19:: {
+    global hanjaHeld
+    hanjaHeld := true
+    MarkHotkey("VK19")
+    Send("{Blind}{LCtrl down}{LAlt down}{F13 down}")
+}
+*VK19 Up:: {
+    global hanjaHeld
+    hanjaHeld := false
+    Send("{Blind}{LCtrl up}{LAlt up}{F13 up}")
+    SessionTriggerUp("VK19")
+}
 
 SESSION_KEYS := "asdfghjkl"
-global sessPicking := false, sessForward := false, sessF13Latch := false, sessSel := 1
+global sessPicking := false, sessForward := false, sessTrigger := "", sessSel := 1
 global sessCur := 0, sessPrev := 0, sessLastLocal := 0, sessStateLast := ""
 global sessOverlays := []
 sessionStateFile := A_ScriptDir "\..\zebar\mac-bar\session-state.txt"
+global macOptionHeld := false, macCommandHeld := false
 
-#HotIf !sessForward
-~F13 & Tab::SessionTab()
+#HotIf sessPicking || (!sessForward && (hanjaHeld || (GetKeyState("Ctrl") && GetKeyState("Alt") && GetKeyState("F13"))))
+*Tab::SessionTab()
 #HotIf
 
-; These variants must be created before the ~F13 & <letter> window-jump
-; combos further down: AHK fires the earliest-created eligible variant.
 #HotIf sessPicking || sessForward
-~F13 & a::
-~F13 & s::
-~F13 & d::
-~F13 & f::
-~F13 & g::
-~F13 & h::
-~F13 & j::
-~F13 & k::
-~F13 & l::
-~F13 & Space::SessionKey(ThisHotkey)
+*^!a::
+*^!s::
+*^!d::
+*^!f::
+*^!g::
+*^!h::
+*^!j::
+*^!k::
+*^!l::
+*^!Space::SessionKey(SubStr(ThisHotkey, 4))
 #HotIf
 #HotIf sessPicking
-*Tab::SessionTab()
 *Esc::SessionCancel()
 #HotIf
 
@@ -239,6 +248,26 @@ IsSession(hwnd) {
         return true
     try return WinGetProcessName(hwnd) = "rustdesk.exe" && InStr(WinGetTitle(hwnd), " - Remote Desktop")
     return false
+}
+
+MacRustDeskActive() {
+    static lastPeer := "", lastRead := 0, isMac := false
+    if !(hwnd := WinActive("ahk_exe rustdesk.exe"))
+        return false
+    try title := WinGetTitle(hwnd)
+    catch
+        return false
+    if !RegExMatch(title, "^(\d+)@.+ - Remote Desktop\b", &peer)
+        return false
+    if peer[1] != lastPeer || A_TickCount - lastRead >= 2000 {
+        lastPeer := peer[1], lastRead := A_TickCount, isMac := false
+        try {
+            config := FileRead(A_AppData "\RustDesk\config\peers\" lastPeer ".toml", "UTF-8")
+            if RegExMatch(config, "ms)^\[info\]\h*\R(.*?)(?:^\[|\z)", &info)
+                isMac := RegExMatch(info[1], "m)^platform\h*=\h*(['`"])Mac OS\1\h*\r?$")
+        }
+    }
+    return isMac
 }
 
 SessionName(hwnd) {
@@ -319,19 +348,20 @@ SessionTrack(hwnd) {
 }
 
 SessionTab() {
-    global sessPicking, sessF13Latch, sessSel, vmWinHeld
+    global sessPicking, sessTrigger, sessSel, vmWinHeld
     Critical
     MarkHotkey("Session")
     entries := SessionEntries()
     if entries.Length < 2
         return
     if !sessPicking {
+        ReleaseMacModifiers()
         if vmWinHeld {
             vmWinHeld := false
             Send("{Blind}{LCtrl}{LWin up}")
         }
         sessPicking := true
-        sessF13Latch := true
+        sessTrigger := hanjaHeld ? "VK19" : "F13"
         sessSel := SessionIndex(entries, sessCur)
     }
     step := GetKeyState("Shift", "P") ? -1 : 1
@@ -365,9 +395,8 @@ SessionCommit() {
         SessionFocus(entries[sel].hwnd)
 }
 
-SessionKey(hotkey) {
+SessionKey(key) {
     global sessForward
-    key := RegExReplace(hotkey, ".*& ")
     if sessForward
         return Send("{Blind}{" key "}")
     MarkHotkey("SessionPick")
@@ -380,9 +409,11 @@ SessionKey(hotkey) {
     SessionCancel()
     if !target || !SessionFocus(target.hwnd) || !deeper || !target.hwnd
         return
-    sessForward := true
     Sleep(150)
-    Send("{F13 down}{Tab}")
+    if sessTrigger && WinActive(target.hwnd) {
+        sessForward := true
+        Send("{LCtrl down}{LAlt down}{F13 down}{Tab}")
+    }
 }
 
 SessionFocus(hwnd) {
@@ -730,7 +761,7 @@ FloatKey(dir, dx, dy) {
 ; closed the last MANAGED window in the background. WinClose targets the
 ; real foreground window — polite WM_CLOSE, same net effect as Alt+F4.
 ; League/Riot are excluded: Alt+Q/W/E/R level abilities in-game.
-#HotIf !WinActive("ahk_exe League of Legends.exe") && !WinActive("ahk_exe LeagueClientUx.exe") && !WinActive("ahk_exe RiotClientUx.exe") && !WinActive("ahk_exe AccordD64.exe")
+#HotIf !WinActive("ahk_exe League of Legends.exe") && !WinActive("ahk_exe LeagueClientUx.exe") && !WinActive("ahk_exe RiotClientUx.exe") && !WinActive("ahk_exe AccordD64.exe") && !MacRustDeskActive()
 !q::(MarkHotkey("AltQ"), WinClose("A"))
 #HotIf
 
@@ -849,7 +880,45 @@ HyperHeld() => GetKeyState("Ctrl") || GetKeyState("Alt")
 try FileDelete(A_Temp "\vm-raw-f13.flag")
 
 global vmWinHeld := false
-#HotIf VmActive() && !RawF13() && !sessPicking && !sessF13Latch && !sessForward
+#HotIf !sessPicking && !sessTrigger && !sessForward && MacRustDeskActive()
+*F13:: {
+    global macOptionHeld
+    if !macOptionHeld {
+        macOptionHeld := true
+        SendEvent("{Blind}{LAlt down}")
+    }
+}
+*LAlt:: {
+    global macCommandHeld
+    if !macCommandHeld {
+        macCommandHeld := true
+        SendEvent("{Blind}{LWin down}")
+    }
+}
+*RAlt::
+*vk15::SendEvent("{Blind}{F18}")
+*RAlt up::return
+
+#HotIf macOptionHeld
+*F13 up::ReleaseMacModifiers(true, false)
+#HotIf macCommandHeld
+*LAlt up::ReleaseMacModifiers(false, true)
+#HotIf
+
+ReleaseMacModifiers(option := true, command := true) {
+    global macOptionHeld, macCommandHeld
+    if option && macOptionHeld {
+        macOptionHeld := false
+        SendEvent("{Blind}{LAlt up}")
+    }
+    if command && macCommandHeld {
+        macCommandHeld := false
+        SendEvent("{Blind}{vkE8}{LWin up}")
+    }
+}
+OnExit((*) => ReleaseMacModifiers())
+
+#HotIf VmActive() && !RawF13() && !sessPicking && !sessTrigger && !sessForward
 *F13:: {
     global vmWinHeld
     MarkHotkey("VmWin")
@@ -858,18 +927,26 @@ global vmWinHeld := false
 }
 #HotIf
 ~*F13 up:: {
-    global vmWinHeld, sessF13Latch, sessForward
-    sessF13Latch := false
-    if sessForward {
-        sessForward := false
-        Send("{F13 up}")
-    }
-    if sessPicking
-        SessionCommit()
+    global vmWinHeld
+    SessionTriggerUp("F13")
     if vmWinHeld {
         vmWinHeld := false
         Send("{Blind}{LWin up}")
     }
+}
+
+SessionTriggerUp(key) {
+    global sessTrigger, sessForward
+    if key != sessTrigger
+        return
+    sessTrigger := ""
+    if sessForward {
+        sessForward := false
+        if key = "F13"
+            Send("{Blind}{F13 up}{LAlt up}{LCtrl up}")
+    }
+    if sessPicking
+        SessionCommit()
 }
 
 #HotIf VmActive()
@@ -949,6 +1026,8 @@ MonitorImeState() {
     ; (e.g. mid-Win+U cycle) when no window has "A" yet, and v2's WinGetID
     ; throws TargetError in that case while WinExist returns 0 cleanly.
     hwnd := WinExist("A")
+    if (macOptionHeld || macCommandHeld) && !MacRustDeskActive()
+        ReleaseMacModifiers()
     if !hwnd
         return
     ; Keep previous-window history for ~F13 & z even when the foreground game skips IME queries.
