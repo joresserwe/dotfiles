@@ -215,13 +215,13 @@
                         ]
                     },
                     {
-                        "description": "Open WezTerm with Ctrl+T globally",
+                        "description": "Open kitty with Ctrl+T globally",
                         "manipulators": [
                             {
                                 "conditions": [
                                     {
                                         "bundle_identifiers": [
-                                            "^com\\.github\\.wez\\.wezterm$"
+                                            "^net\\.kovidgoyal\\.kitty$"
                                         ],
                                         "type": "frontmost_application_unless"
                                     }
@@ -236,7 +236,7 @@
                                 },
                                 "to": [
                                     {
-                                        "shell_command": "open -a WezTerm"
+                                        "shell_command": "open -a kitty"
                                     }
                                 ],
                                 "type": "basic"

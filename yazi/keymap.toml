@@ -9,6 +9,7 @@ prepend_keymap = [
 	{ on = "<C-s>",              run = "plugin smart-filter",                desc = "Smart filter" },
 	{ on = "o",                  run = "plugin smart-enter",                 desc = "Enter directory or open file" },
 	{ on = "<Enter>",            run = "plugin smart-enter",                 desc = "Enter directory or open file" },
+	{ on = "<C-o>",              run = "open --hovered",                     desc = "Open hovered item or confirm picker selection" },
 
 	{ on = [ "g", "." ],        run = "cd $DOTFILES_PATH", desc = "Go dotfiles" },
 

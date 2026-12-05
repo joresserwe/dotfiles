@@ -179,34 +179,37 @@ fz() {
 }
 
 
-# fh: fuzzy history (atuin). Opens a stats side pane in the detected terminal
-# backend (tmux/wezterm); plain search when neither is present.
+# fh: search Atuin history with fzf
 fh() {
   local stats_cmd='ATUIN_SESSION= atuin stats; printf "\e[?25l"; cat > /dev/null'
+  local stats_pane='' stats_window=''
 
   if [ -n "$TMUX" ]; then
-    local stats_pane
     stats_pane=$(tmux split-window -h -d -l 30% -P -F '#{pane_id}' \
       bash -c "PATH='$PATH' $stats_cmd")
-    atuin search -i "$@"
-    tmux kill-pane -t "$stats_pane" 2>/dev/null
-    return
+  elif [ "$(uname -s)" = "Darwin" ] && [ -n "${KITTY_WINDOW_ID:-}" ] && command -v kitten >/dev/null 2>&1; then
+    stats_window=$(kitten @ launch --location=vsplit --bias 30 --keep-focus \
+      --match "window_id:$KITTY_WINDOW_ID" --source-window "id:$KITTY_WINDOW_ID" --next-to "id:$KITTY_WINDOW_ID" \
+      --env "PATH=$PATH" bash -c "$stats_cmd")
   fi
 
-  if [ "$TERM_PROGRAM" = "WezTerm" ] && command -v wezterm >/dev/null 2>&1; then
-    local stats_pane current_pane
-    current_pane=${WEZTERM_PANE:-$(wezterm cli list --format json 2>/dev/null | jq -r '.[] | select(.is_active) | .pane_id')}
-    stats_pane=$(wezterm cli split-pane --right --percent 30 -- bash -c "PATH='$PATH' $stats_cmd")
-    wezterm cli activate-pane --pane-id "$current_pane" 2>/dev/null
-    wezterm cli activate-pane --pane-id "$current_pane" 2>/dev/null
-    atuin search -i "$@"
-    wezterm cli kill-pane --pane-id "$stats_pane" 2>/dev/null
-    return
-  fi
-
-  # kitty: add a backend branch here before the plain fallback
-
-  atuin search -i "$@"
+  {
+    if [[ -n $stats_window ]]; then
+      kitten @ set-user-vars --match "id:$KITTY_WINDOW_ID" IS_FH=1
+    fi
+    fzf --read0 --scheme=history --query "$*" \
+      --height=100% --layout=reverse --border \
+      --border-label " enter:select | history " \
+      --bind "ctrl-f:half-page-down,ctrl-b:half-page-up" \
+      < <(atuin search --author '$all-user' --cmd-only --print0)
+  } always {
+    if [[ -n $stats_pane ]]; then
+      tmux kill-pane -t "$stats_pane" 2>/dev/null
+    elif [[ -n $stats_window ]]; then
+      kitten @ set-user-vars --match "id:$KITTY_WINDOW_ID" IS_FH
+      kitten @ close-window --match "id:$stats_window" 2>/dev/null
+    fi
+  }
 }
 
 # legacy
@@ -214,7 +217,7 @@ alias edot='nvim $(fd --type f . "$DOTFILES_PATH" | fzf --preview "bat --color=a
 alias dsync='"$DOTFILES_PATH/wsl/sync-mirror.sh"'
 # fa: find alias/function and execute
 fa() {
-  local out key cmd
+  local out key cmd name
   out=$(fzf \
     --height=100% --layout=reverse --border \
     --border-label " enter:execute | C-y:copy | C-e:edit | C-p:preview " \
@@ -225,7 +228,17 @@ fa() {
     --bind "ctrl-p:toggle-preview" \
     --bind "ctrl-y:execute-silent(echo -n {} | _dotfiles_copy)+abort" \
     --expect=ctrl-e \
-    < <({ grep -E '^alias ' "$XDG_CONFIG_HOME/zsh/.aliases" | sed 's/^alias //'; grep -E '^[a-z].*\(\)' "$XDG_CONFIG_HOME/zsh/.aliases" | sed 's/() {.*/ (function)/' }))
+    < <(
+      sed -nE 's/^[[:blank:]]*alias ([[:alnum:]_-]+)=.*/\1/p
+        s@^[[:blank:]]*(function )?([a-z][[:alnum:]_/-]*)\(\) *\{.*@\2@p' "$XDG_CONFIG_HOME/zsh/.aliases" |
+        sort -u | while IFS= read -r name; do
+          if (( ${+aliases[$name]} )); then
+            alias "$name"
+          elif (( ${+functions[$name]} )); then
+            print -r -- "$name (function)"
+          fi
+        done
+    ))
   key=$(echo "$out" | head -1)
   cmd=$(echo "$out" | tail -1 | cut -d'=' -f1 | sed 's/ (function)//')
   [ -z "$cmd" ] && return
@@ -246,14 +259,37 @@ function y() {
 
 if [[ -n "$WSL_DISTRO_NAME" || -n "$WSL_INTEROP" ]]; then
   alias winhosts='nvim /mnt/c/Windows/System32/drivers/etc/hosts'
+fi
 
+if [[ $OSTYPE == darwin* ]]; then
+  alias mac-care=${(q)DOTFILES_PATH}/bin/mac-care
+  _mac_care() {
+    if (( CURRENT == 2 )); then
+      compadd -- status scan clean uninstall disk optimize help -h --help
+    else
+      shift words
+      (( CURRENT-- ))
+      case $words[1] in
+        clean) _arguments '--dry-run[preview cleanup]' ;;
+        uninstall) _arguments '--dry-run[preview removal]' '--list[list installed apps]' '*:app:_files' ;;
+      esac
+    fi
+  }
+  (( $+functions[compdef] )) && compdef _mac_care mac-care
+fi
+
+if [[ $OSTYPE == darwin* || -n "$WSL_DISTRO_NAME" || -n "$WSL_INTEROP" ]]; then
   note() {
     local sock="${XDG_CACHE_HOME:-$HOME/.cache}/nvim/memo.sock" f where
     local -a files=()
     for f in "$@"; do files+=("${f:a}"); done
 
     if ! nvim --server "$sock" --remote-expr 1 >/dev/null 2>&1; then
-      MEMO_TARGET_ENV=1 memo-run "${files[@]}"
+      if [[ $OSTYPE == darwin* ]]; then
+        MEMO_TARGET_ENV=1 "$DOTFILES_PATH/wt/memo-run" "${files[@]}"
+      else
+        MEMO_TARGET_ENV=1 memo-run "${files[@]}"
+      fi
       return
     fi
 
@@ -261,6 +297,11 @@ if [[ -n "$WSL_DISTRO_NAME" || -n "$WSL_INTEROP" ]]; then
     where="$(nvim --headless --server "$sock" --remote-expr '$TMUX . "|" . $TMUX_PANE')"
     if [[ -n "${where#*|}" ]]; then
       tmux -S "${where%%,*}" switch-client -t "${where#*|}"
+    elif [[ $OSTYPE == darwin* ]]; then
+      where="$(nvim --server "$sock" --remote-expr '$KITTY_LISTEN_ON . "|" . $KITTY_WINDOW_ID')"
+      if [[ -n "${where%%|*}" && -n "${where#*|}" ]]; then
+        kitten @ --to "${where%%|*}" focus-window --match "id:${where#*|}"
+      fi
     else
       /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command \
         "(New-Object -ComObject WScript.Shell).AppActivate('memo-pad')" >/dev/null 2>&1

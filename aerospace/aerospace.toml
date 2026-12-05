@@ -43,6 +43,10 @@ if.app-name-regex-substring = '^(kakaoTalk|카카오톡)$'
 run = 'layout floating'
 
 [[on-window-detected]]
+if.app-name-regex-substring = '^Telegram$'
+run = 'layout floating'
+
+[[on-window-detected]]
 if.app-name-regex-substring = '^스티커$'
 run = 'layout floating'
 
@@ -51,7 +55,7 @@ if.app-name-regex-substring = '^Raycast$'
 run = 'layout floating'
 
 [[on-window-detected]]
-if.app-name-regex-substring = '^CleanMyMac$'
+if.app-name-regex-substring = '^(Malwarebytes|KnockKnock|BlockBlock)'
 run = 'layout floating'
 
 [[on-window-detected]]
@@ -74,6 +78,32 @@ run = 'layout floating'
 if.app-name-regex-substring = '^OneDrive$'
 run = 'layout floating'
 
+[[on-window-detected]]
+if.app-id = 'com.bitwarden.desktop'
+run = 'layout floating'
+
+[[on-window-detected]]
+if.app-id = 'com.apple.Preview'
+run = 'layout floating'
+
+[[on-window-detected]]
+if.window-title-regex-substring = '[Pp]icture.in.[Pp]icture|PIP 모드'
+run = 'layout floating'
+
+[[on-window-detected]]
+if.app-id = 'com.google.Chrome'
+if.window-title-regex-substring = '^(실시간 자막|Bitwarden)$'
+run = 'layout floating'
+
+[[on-window-detected]]
+if.app-id = 'ai.perplexity.comet'
+if.window-title-regex-substring = '^(실시간 자막|Bitwarden)$'
+run = 'layout floating'
+
+[[on-window-detected]]
+if.app-name-regex-substring = '^(Installer|설치 프로그램)$'
+run = 'layout floating'
+
 #####################################################################################################################
 #                                           Main Mode                                                               #
 #####################################################################################################################
@@ -93,7 +123,7 @@ alt-e = []
 alt-g = []
 alt-i = []
 alt-n = 'exec-and-forget cur=$(aerospace list-workspaces --focused) && next=$((cur + 1)) && [ $next -le 8 ] && aerospace workspace $next'
-alt-o = []
+alt-o = 'exec-and-forget "$HOME/.local/bin/yazi-pick"'
 alt-p = 'exec-and-forget cur=$(aerospace list-workspaces --focused) && prev=$((cur - 1)) && [ $prev -ge 1 ] && aerospace workspace $prev'
 ctrl-left = 'exec-and-forget cur=$(aerospace list-workspaces --focused) && prev=$((cur - 1)) && [ $prev -ge 1 ] && aerospace workspace $prev'
 ctrl-right = 'exec-and-forget cur=$(aerospace list-workspaces --focused) && next=$((cur + 1)) && [ $next -le 8 ] && aerospace workspace $next'
@@ -120,7 +150,6 @@ alt-shift-i = []
 alt-shift-o = []
 alt-shift-q = []
 alt-shift-r = []
-alt-shift-t = []
 alt-shift-v = []
 alt-shift-w = []
 alt-shift-x = []
@@ -155,8 +184,8 @@ alt-f = 'exec-and-forget open -a "$(aerospace list-windows --workspace focused -
 alt-z = 'workspace-back-and-forth'
 
 # Focus prev/next window in display (alt-u / alt-d)
-alt-u = 'focus --boundaries workspace --boundaries-action wrap-around-the-workspace dfs-prev'
-alt-d = 'focus --boundaries workspace --boundaries-action wrap-around-the-workspace dfs-next'
+alt-u = 'exec-and-forget "$HOME/.local/bin/aerospace-cycle" prev'
+alt-d = 'exec-and-forget "$HOME/.local/bin/aerospace-cycle" next'
 
 # Float / unfloat window (alt-space)
 alt-space = 'layout floating tiling'
@@ -167,7 +196,8 @@ alt-m = 'fullscreen'
 # mirrors Windows f13+shift+m). UNTESTED on a real mac yet.
 alt-shift-m = 'exec-and-forget "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/minimize.sh"'
 
-alt-shift-s = 'layout tiles horizontal vertical'
+alt-shift-s = 'exec-and-forget open macshot://capture'
+alt-shift-t = 'layout tiles horizontal vertical'
 
 # Focus monitor (alt-[ / alt-])
 alt-leftSquareBracket = 'focus-monitor left'

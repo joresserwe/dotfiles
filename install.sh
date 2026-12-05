@@ -11,6 +11,18 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/Runtime}"
 
 DOTFILES_PATH="${DOTFILES_PATH:-$XDG_CONFIG_HOME/.dotfiles}"
 
+# Log every run under XDG state, keeping the newest 5. The guard keeps the
+# self re-exec below writing to the same file instead of starting a new one.
+if [ -z "${DOTFILES_INSTALL_LOG:-}" ]; then
+	install_log_dir="$XDG_STATE_HOME/dotfiles/logs"
+	mkdir -p "$install_log_dir"
+	export DOTFILES_INSTALL_LOG="$install_log_dir/install-$(date +%Y%m%d-%H%M%S).log"
+	: >"$DOTFILES_INSTALL_LOG"
+	exec > >(tee -a "$DOTFILES_INSTALL_LOG") 2>&1
+	ls -1t "$install_log_dir"/install-*.log 2>/dev/null | tail -n +6 | while IFS= read -r old_log; do rm -f -- "$old_log"; done
+	echo "Logging to $DOTFILES_INSTALL_LOG"
+fi
+
 # -----------------------------------------------------------------------------------------------
 
 echo "Installing Homebrew..."
@@ -21,7 +33,17 @@ fi
 if command -v brew >/dev/null 2>&1; then
 	echo "Homebrew already installed."
 else
-	/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+	# Under `curl ... | zsh` stdin is the script itself, so the Homebrew installer
+	# would run non-interactively and fail its sudo check. Hand it the terminal.
+	if { : </dev/tty; } 2>/dev/null; then
+		/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/tty
+	else
+		/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+	fi
+fi
+if ! command -v brew >/dev/null 2>&1; then
+	echo "Homebrew install failed — fix that first, then re-run this script." >&2
+	exit 1
 fi
 brew analytics off
 
@@ -81,6 +103,9 @@ ensure_dir \
 	"$XDG_DATA_HOME/gnupg"
 chmod 700 "$XDG_RUNTIME_DIR" # XDG basedir spec requires mode 700 on the runtime dir
 chmod 700 "$XDG_DATA_HOME/gnupg"
+if [[ ! -e "$HOME/.atuin/data" && ! -L "$HOME/.atuin/data" ]]; then
+	mkdir -p -m 700 "$XDG_DATA_HOME/atuin"
+fi
 
 # -----------------------------------------------------------------------------------------------
 
@@ -91,9 +116,15 @@ source "$DOTFILES_PATH/zsh/.zshenv"
 
 echo "brew install..."
 # Homebrew >=6 requires explicit trust for non-official formulae before bundle
-# evaluates their taps. Trust only the two formulae this Brewfile installs.
+# evaluates their taps. Trust only the third-party entries this Brewfile installs.
 brew trust --formula arl/arl/gitmux 2>/dev/null || true
 brew trust --formula felixkratz/formulae/borders 2>/dev/null || true
+brew trust --cask nikitabobko/tap/aerospace 2>/dev/null || true
+launch_apps=(Karabiner-Elements AeroSpace AltTab Comet "Google Chrome" Raycast "Scroll Reverser" "Hidden Bar" RunCatNeo macshot RustDesk Bitwarden)
+new_apps=()
+for app in "${launch_apps[@]}"; do
+	[[ -d "/Applications/$app.app" ]] || new_apps+=("$app")
+done
 brew bundle install --verbose --file "$DOTFILES_PATH/brew/Brewfile"
 brew bundle cleanup --file "$DOTFILES_PATH/brew/Brewfile" </dev/null || true
 
@@ -191,6 +222,15 @@ defaults write -g InitialKeyRepeat -int 15
 defaults write -g KeyRepeat -int 2
 defaults write -g "com.apple.swipescrolldirection" -int 0
 defaults write -g "com.apple.trackpad.scaling" -int 2
+defaults write com.apple.symbolichotkeys AppleSymbolicHotKeys -dict-add 60 \
+	'<dict><key>enabled</key><true/><key>value</key><dict><key>parameters</key><array><integer>65535</integer><integer>79</integer><integer>8388608</integer></array><key>type</key><string>standard</string></dict></dict>'
+# id:ascii:keycode:modifier-mask (1179648 = cmd+shift, 1441792 = ctrl+cmd+shift)
+for hotkey in 28:51:20:1179648 29:51:20:1441792 30:52:21:1179648 31:52:21:1441792 184:53:23:1179648; do
+	IFS=: read -r id char code mods <<<"$hotkey"
+	defaults write com.apple.symbolichotkeys AppleSymbolicHotKeys -dict-add "$id" \
+		"<dict><key>enabled</key><false/><key>value</key><dict><key>parameters</key><array><integer>$char</integer><integer>$code</integer><integer>$mods</integer></array><key>type</key><string>standard</string></dict></dict>"
+done
+/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u
 
 defaults write com.apple.Accessibility ReduceMotionEnabled -int 1
 
@@ -204,15 +244,54 @@ defaults write com.apple.dock "wvous-br-corner" -int 4
 defaults write com.apple.dock "wvous-br-modifier" -int 0
 defaults write com.apple.dock "showAppExposeGestureEnabled" -int 1
 
+# First setup only: strip every pinned app and folder (Downloads) from the Dock
+# (Finder and Trash are built in and stay). The marker keeps later runs from
+# undoing items pinned since.
+dock_init_marker="$XDG_STATE_HOME/dotfiles/dock-initialized"
+if [ ! -e "$dock_init_marker" ]; then
+	defaults write com.apple.dock persistent-apps -array
+	defaults write com.apple.dock persistent-others -array
+	mkdir -p "$(dirname "$dock_init_marker")" && touch "$dock_init_marker"
+	echo "    ok cleared pinned Dock apps and folders (first setup)"
+fi
+killall Dock 2>/dev/null || true
+
 defaults write com.apple.desktopservices DSDontWriteNetworkStores true
 
 defaults write com.apple.finder AppleShowAllFiles -bool true
 
-defaults write com.dwarvesv.minimalbar isAutoStart -int 1
-defaults write com.dwarvesv.minimalbar isShowPreferences -int 0
-defaults write com.dwarvesv.minimalbar numberOfSecondForAutoHide -int 30
+if ! {
+	defaults write com.dwarvesv.minimalbar isAutoStart -int 1 &&
+		defaults write com.dwarvesv.minimalbar isShowPreferences -int 0 &&
+		defaults write com.dwarvesv.minimalbar numberOfSecondForAutoHide -int 30
+} 2>/dev/null && (( ${new_apps[(Ie)Hidden Bar]} )); then
+	add_manual "Hidden Bar: in Preferences, turn on launch at login and set auto-hide to 30s"
+fi
 
 defaults write com.pilotmoon.scroll-reverser InvertScrollingOn -int 1
+
+defaults write com.apple.Siri StatusMenuVisible -bool false
+defaults -currentHost write com.apple.Spotlight MenuItemHidden -bool true
+defaults -currentHost write com.apple.controlcenter Siri -int 8
+defaults -currentHost write com.apple.controlcenter Spotlight -int 8
+defaults -currentHost write com.apple.controlcenter Weather -int 8
+defaults write com.apple.menuextra.clock IsAnalog -bool false
+defaults write com.apple.menuextra.clock ShowAMPM -bool false
+defaults write com.lwouis.alt-tab-macos menubarIconShown -string false
+defaults write bobko.aerospace displayStyle -string squares
+# MenuBarAgent and ControlCenter keep showing hidden items until restarted.
+killall ControlCenter MenuBarAgent 2>/dev/null || true
+if (( ${new_apps[(Ie)RustDesk]} )); then
+	add_manual "RustDesk: System Settings > Menu Bar > turn off RustDesk under Allow in the Menu Bar"
+fi
+if app_enabled rustdesk-lid; then
+	if sh "$DOTFILES_PATH/rustdesk-lid/setup.sh" install; then
+		sh "$DOTFILES_PATH/rustdesk-lid/setup-displays.sh" install \
+			|| log_manual "RustDesk display agent: run sh \"$DOTFILES_PATH/rustdesk-lid/setup-displays.sh\" install"
+	else
+		log_manual "RustDesk lid service: installation failed; run sh \"$DOTFILES_PATH/rustdesk-lid/setup.sh\" install"
+	fi
+fi
 
 # -----------------------------------------------------------------------------------------------
 
@@ -239,8 +318,19 @@ create_link "$DOTFILES_PATH/playwright/cli.config.json" "$XDG_CONFIG_HOME/playwr
 # aerospace
 create_link "$DOTFILES_PATH/aerospace/aerospace.toml" "$XDG_CONFIG_HOME/aerospace/aerospace.toml"
 # yazi
-create_link "$DOTFILES_PATH/yazi/yazi.toml" "$XDG_CONFIG_HOME/yazi/yazi.toml"
 create_link "$DOTFILES_PATH/yazi/theme.toml" "$XDG_CONFIG_HOME/yazi/theme.toml"
+yazi_config="$XDG_CONFIG_HOME/yazi/yazi.toml"
+if yazi_tmp=$(mktemp "${yazi_config}.XXXXXX") &&
+	sed '/^\[preview\]$/,/^\[/ {
+		s/^max_width[[:space:]]*=.*/max_width       = 1920/
+		s/^max_height[[:space:]]*=.*/max_height      = 1440/
+	}' "$DOTFILES_PATH/yazi/yazi.toml" > "$yazi_tmp" &&
+	mv -f "$yazi_tmp" "$yazi_config"; then
+	log_done "yazi config: $yazi_config"
+else
+	[[ -z "$yazi_tmp" ]] || rm -f "$yazi_tmp"
+	log_manual "yazi config setup failed: $yazi_config"
+fi
 create_link "$DOTFILES_PATH/yazi/keymap.toml" "$XDG_CONFIG_HOME/yazi/keymap.toml"
 create_link "$DOTFILES_PATH/yazi/init.lua" "$XDG_CONFIG_HOME/yazi/init.lua"
 create_link "$DOTFILES_PATH/yazi/plugins/svg-code.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/svg-code.yazi/main.lua"
@@ -251,6 +341,7 @@ create_link "$DOTFILES_PATH/yazi/plugins/win-copy.yazi/main.lua" "$XDG_CONFIG_HO
 create_link "$DOTFILES_PATH/yazi/plugins/win-copy.yazi/copy.ps1" "$XDG_CONFIG_HOME/yazi/plugins/win-copy.yazi/copy.ps1"
 create_link "$DOTFILES_PATH/yazi/plugins/win-trash.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/win-trash.yazi/main.lua"
 create_link "$DOTFILES_PATH/yazi/plugins/win-trash.yazi/recycle.ps1" "$XDG_CONFIG_HOME/yazi/plugins/win-trash.yazi/recycle.ps1"
+ya_present=0
 for pkg in \
 	boydaihungst/mediainfo \
 	ndtoan96/ouch \
@@ -264,20 +355,52 @@ for pkg in \
 	Reledia/glow \
 	h-hg/yamb \
 	yazi-rs/flavors:catppuccin-mocha; do
-	ya pkg add "$pkg" || true # already-installed exits nonzero; keep going
+	if grep -qF "use = \"$pkg\"" "$XDG_CONFIG_HOME/yazi/package.toml" 2>/dev/null; then
+		ya_present=$((ya_present + 1))
+	elif ya pkg add "$pkg"; then
+		log_done "yazi package: $pkg"
+	else
+		log_manual "yazi package NOT installed: $pkg"
+	fi
 done
+log_skip "yazi packages: $ya_present already in package.toml"
 # atuin
 create_link "$DOTFILES_PATH/atuin/config.toml" "$XDG_CONFIG_HOME/atuin/config.toml"
 create_link "$DOTFILES_PATH/atuin/themes/catppuccin-mocha-mauve.toml" "$XDG_CONFIG_HOME/atuin/themes/catppuccin-mocha-mauve.toml"
 # mise
 create_link "$DOTFILES_PATH/mise/config.toml" "$XDG_CONFIG_HOME/mise/config.toml"
 create_link "$DOTFILES_PATH/wget/wgetrc" "$XDG_CONFIG_HOME/wget/wgetrc"
-# wezterm
-create_link "$DOTFILES_PATH/wezterm/wezterm.lua" "$XDG_CONFIG_HOME/wezterm/wezterm.lua"
-create_link "$DOTFILES_PATH/wezterm/smart-split" "$XDG_CONFIG_HOME/wezterm/smart-split"
+# kitty
+for kitty_file in "$DOTFILES_PATH"/kitty/*; do
+	[ -f "$kitty_file" ] || continue
+	create_link "$kitty_file" "$XDG_CONFIG_HOME/kitty/$(basename "$kitty_file")"
+done
+for helper in neighboring_window.py relative_resize.py split_window.py; do
+	create_link "$XDG_DATA_HOME/nvim/lazy/smart-splits.nvim/kitty/$helper" "$XDG_CONFIG_HOME/kitty/$helper"
+done
+kitty_sessions="$XDG_STATE_HOME/kitty/sessions"
+(umask 077; mkdir -p "$kitty_sessions")
+if [ ! -e "$XDG_CONFIG_HOME/kitty/sessions" ]; then
+	ln -s "$kitty_sessions" "$XDG_CONFIG_HOME/kitty/sessions"
+fi
+if [ ! -e "$XDG_CONFIG_HOME/kitty/sessions/default.kitty-session" ]; then
+	(umask 077; set -C; echo launch > "$XDG_CONFIG_HOME/kitty/sessions/default.kitty-session")
+fi
+for raycast_script in "$DOTFILES_PATH"/raycast/scripts/*.sh; do
+	create_link "$raycast_script" "$XDG_CONFIG_HOME/raycast/scripts/$(basename "$raycast_script")"
+done
+ensure_dir "$HOME/Pictures/MacShot/Recording"
+if (( ${new_apps[(Ie)macshot]} )); then
+	add_manual "macshot: Settings > General > Settings Backup > Import Settings: $DOTFILES_PATH/macshot/settings.json, then relaunch"
+	add_manual "macshot: allow Screen Recording, then in Settings turn on the macshot:// URL scheme"
+	add_manual "macshot: in Settings > Capture select $HOME/Pictures/MacShot as the save folder; in Settings > Recording select $HOME/Pictures/MacShot/Recording"
+	add_manual "Raycast: Settings > Extensions > Script Commands > Add Directory > $XDG_CONFIG_HOME/raycast/scripts"
+fi
 ensure_dir "$HOME/Library/Fonts"
 cp "$DOTFILES_PATH/fonts/DotfilesSymbols.ttf" "$HOME/Library/Fonts/"
 ensure_dir "$HOME/.local/bin"
+/usr/bin/swiftc "$DOTFILES_PATH/aerospace/cycle.swift" -o "$HOME/.local/bin/aerospace-cycle" || exit 1
+create_link "$DOTFILES_PATH/aerospace/yazi-pick/yazi-pick" "$HOME/.local/bin/yazi-pick"
 create_link "$DOTFILES_PATH/bin/term-spawn" "$HOME/.local/bin/term-spawn"
 create_link "$DOTFILES_PATH/bin/diskhogs" "$HOME/.local/bin/diskhogs"
 create_link "$DOTFILES_PATH/bin/memhogs" "$HOME/.local/bin/memhogs"
@@ -285,14 +408,62 @@ create_link "$DOTFILES_PATH/bin/update" "$HOME/.local/bin/update"
 create_link "$DOTFILES_PATH/bin/duckdb" "$HOME/.local/bin/duckdb"
 create_link "$DOTFILES_PATH/bin/jshell" "$HOME/.local/bin/jshell"
 create_link "$DOTFILES_PATH/bin/playwright-cli" "$HOME/.local/bin/playwright-cli"
+create_link "$DOTFILES_PATH/bin/defaults-diff" "$HOME/.local/bin/defaults-diff"
 if app_enabled bitwarden; then
 	create_link "$DOTFILES_PATH/bin/bwc" "$HOME/.local/bin/bwc"
 	create_link "$DOTFILES_PATH/bin/bwg" "$HOME/.local/bin/bwg"
+	if (( ${new_apps[(Ie)Bitwarden]} )); then
+		add_manual "Bitwarden: in the app's Settings turn on Touch ID and browser integration, then Unlock with biometrics in the browser extension"
+	fi
 fi
 rm -f "$HOME/.local/bin/bw-type"
 create_link "$DOTFILES_PATH/bin/secret-type" "$HOME/.local/bin/secret-type"
 if app_enabled codex; then
 	create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
+fi
+if app_enabled maccare; then
+	create_link "$DOTFILES_PATH/bin/mac-care" "$HOME/.local/bin/mac-care"
+fi
+
+# Telegram: the macOS command bot and a settings-sync reminder.
+if app_enabled telegram; then
+	create_link "$DOTFILES_PATH/bin/tg-notify" "$HOME/.local/bin/tg-notify"
+	create_link "$DOTFILES_PATH/bin/settings-remind" "$HOME/.local/bin/settings-remind"
+	remind_label=com.dotfiles.settings-remind
+	remind_plist="$HOME/Library/LaunchAgents/$remind_label.plist"
+	mkdir -p "$HOME/Library/LaunchAgents" "$XDG_STATE_HOME/dotfiles"
+	cat >"$remind_plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>$remind_label</string>
+	<key>ProgramArguments</key>
+	<array><string>$DOTFILES_PATH/bin/settings-remind</string></array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>XDG_CONFIG_HOME</key><string>$XDG_CONFIG_HOME</string>
+		<key>XDG_STATE_HOME</key><string>$XDG_STATE_HOME</string>
+	</dict>
+	<key>RunAtLoad</key><true/>
+	<key>StartInterval</key><integer>21600</integer>
+	<key>StandardOutPath</key><string>$XDG_STATE_HOME/dotfiles/settings-remind.log</string>
+	<key>StandardErrorPath</key><string>$XDG_STATE_HOME/dotfiles/settings-remind.log</string>
+</dict>
+</plist>
+PLIST
+	launchctl bootout "gui/$(id -u)/$remind_label" 2>/dev/null || true
+	launchctl bootstrap "gui/$(id -u)" "$remind_plist" \
+		&& echo "    ok loaded: $remind_label (monthly settings reminder)" \
+		|| log_manual "settings-remind: launchd agent failed to load — re-run this script"
+	if [ -f "$HOME/Library/LaunchAgents/com.dotfiles.telegram-bot.plist" ] ||
+		jq -e '.mac_command_bot == true' "$XDG_CONFIG_HOME/telegram-bot/config.json" >/dev/null 2>&1; then
+		python3 "$DOTFILES_PATH/telegram-bot/install-macos-agent.py" \
+			|| log_manual "telegram-bot: launchd agent failed to load — re-run $DOTFILES_PATH/telegram-bot/setup.sh"
+	else
+		add_manual "Telegram commands: run $DOTFILES_PATH/telegram-bot/setup.sh with a dedicated Mac bot token"
+	fi
 fi
 
 # -----------------------------------------------------------------------------------------------
@@ -347,21 +518,18 @@ fi
 
 # -----------------------------------------------------------------------------------------------
 
-echo "Sourcing zshrc..."
-source "$XDG_CONFIG_HOME/zsh/.zshrc"
-# -----------------------------------------------------------------------------------------------
+"$DOTFILES_PATH/bin/register-browser-extensions" \
+	|| log_manual "Allow your terminal to access browser data, then run $DOTFILES_PATH/bin/register-browser-extensions"
 
-echo "Setting default browser..."
-open -a "Google Chrome" --args --make-default-browser
-
-open -a Karabiner-Elements
-open -a AltTab
-open -a Google\ Chrome
-open -a Raycast
-open -a Scroll\ Reverser
-open -a Hidden\ Bar
-open -a RunCat
-open -a CleanMyMac
+for app in "${new_apps[@]}"; do
+	[[ -d "/Applications/$app.app" ]] || continue
+	echo "Launching $app..."
+	if [[ $app == Comet ]]; then
+		open -a "$app" --args --make-default-browser
+	else
+		open -a "$app"
+	fi
+done
 
 add_manual "Surfingkeys (once per browser): set 'Load settings from' to https://raw.githubusercontent.com/joresserwe/dotfiles/master/surfingkeys/config.js"
 

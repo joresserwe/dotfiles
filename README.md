@@ -28,13 +28,13 @@
 | Category | Tools |
 |:--|:--|
 | **Shell** | `zsh` `oh-my-zsh` `powerlevel10k` `fzf` `ripgrep` `fd` `zoxide` `atuin` `eza` `bat` |
-| **Terminal** | macOS: `wezterm` (workspaces, session resurrect, AI menu) &middot; WinOS: `Windows Terminal` + `tmux` |
+| **Terminal** | macOS: `kitty` (workspaces, splits, Git status bar) &middot; WinOS: `Windows Terminal` + `tmux` |
 | **Editor** | `neovim` (AstroNvim) &middot; `ideavim` |
 | **Files** | `yazi` &mdash; smart-enter, archive extract/compress, WSL `winopen` openers |
 | **Window manager** | macOS: `aerospace` &middot; WinOS: `glazewm` + `zebar` + `tacky-borders` |
 | **Keyboard** | macOS: `karabiner` (Right Option &rarr; Hyper, Caps Lock &rarr; Ctrl) &middot; WinOS: `AutoHotkey` (`winkey.ahk`: Hyper layer, window jump) |
-| **Dev** | `git` `lazygit` `mise` `pnpm` `claude code` &middot; optional: `codex` `antigravity cli` `kiro cli` `bitwarden cli` |
-| **Utility** | macOS: `raycast` `wallpaperkiller` &middot; WinOS: `Flow Launcher` `ShareX` |
+| **Dev** | `git` `lazygit` `mise` `pnpm` `claude code` &middot; optional: `codex` `antigravity cli` `kiro cli` `bitwarden cli` (+ app on macOS) |
+| **Utility** | macOS: `raycast` `macshot` (`Alt+Shift+S` region capture; built-in `Cmd+Shift+3/4/5` turned off) `wallpaperkiller` &middot; optional: `mac-care` (Mole, Malwarebytes, KnockKnock, BlockBlock) &middot; WinOS: `Flow Launcher` `ShareX` |
 | **Browser** | `surfingkeys` |
 
 <details>
@@ -48,8 +48,11 @@
 
 ### Highlights
 
+- **RustDesk closed-lid sessions on macOS** &mdash; Select `rustdesk-lid` in `zsh install.sh --select` to install the service. Deselect it in the same menu to remove it. While an incoming desktop session is active, the Mac can stay awake with the lid closed. The last disconnect restores normal sleep. Keep RustDesk’s incoming-session keep-awake setting enabled. If you already set `pmset disablesleep 1` manually, run `sh rustdesk-lid/setup.sh install --adopt` during a connection to hand that override to the service.
+- **RustDesk on a 16:9 monitor** &mdash; Enabling `rustdesk-lid` also installs [SimpleDisplay](https://github.com/SamuelRioTz/SimpleDisplay/releases) and a per-user display agent. If the lid service is already installed, run `sh rustdesk-lid/setup-displays.sh install`. Leave SimpleDisplay’s launch-at-login setting off. An incoming desktop session starts SimpleDisplay and sets `RustDesk 16x9` as the Mac’s primary display (1920×1080 workspace, 3840×2160 Retina pixels). Select only that screen in the client for 4K streaming. Raycast’s **Toggle RustDesk Second Display** turns a second matching display on or off during a session. The last disconnect releases active remote displays and restores the previous local main display when available. A disabled secondary preset can stay in SimpleDisplay without occupying desktop space. If the closed Mac sleeps first, cleanup resumes after wake.
+- **MacShot on macOS** &mdash; To update [the saved settings](macshot/settings.json), use Settings → General → Settings Backup → Export Settings and overwrite that file. On a new Mac, import it from the same panel and relaunch. Select `~/Pictures/MacShot` in Capture and `~/Pictures/MacShot/Recording` in Recording. The installer creates both folders.
+- **kitty on macOS** &mdash; `Ctrl+A ?` shows the keys, `Ctrl+A p` selects a workspace, and `Ctrl+A a` opens the Claude shortcuts.
 - **Fuzzy finders** &mdash; `ff` files &middot; `f/` grep &middot; `fz` dirs &middot; `fh` history &middot; `fa` aliases
-- **WezTerm AI menu** &mdash; `C-a a` launches, resumes, or picks a project for Claude Code
 - **Catppuccin Mocha** across terminal, editor, and tools
 
 ## Setup
@@ -82,7 +85,7 @@ Reproduces the macOS CLI environment with **apt + Homebrew on Linux**; macOS-onl
 
 **Profiles** &mdash; `--full` keeps hardware-rendered Zebar effects and CLI animations. `--light` is for GPU-less PCs, VMs, and RDP hosts: reduced Zebar / Windows Terminal effects, no tacky-borders, and animations off in `agy`, `codex`, and `claude`. The choice is stored in `$XDG_STATE_HOME/dotfiles/profile` and reused on flagless runs.
 
-**Optional apps** &mdash; `codex`, `antigravity`, `kiro`, `telegram` (app + WSL bot), `bitwarden`, and on WSL `market`. Both installers ask once on the first run (apps already on the PC start checked, the rest off) and store the answer in `$XDG_STATE_HOME/dotfiles/apps`. Re-run with `--select` to change it: an app switched on is installed in that run, one switched off is uninstalled (you are asked whether its logins/history go too). `market` asks for its password right after the menu. Package lists tag optional entries with `@app` (`apt/packages.txt`, `winget/packages.txt`); the `Brewfile` reads the same file.
+**Optional apps** &mdash; `codex`, `antigravity`, `kiro`, `telegram` (app + macOS command bot / WSL bot; use separate BotFather tokens), `bitwarden`, on macOS `maccare` and `rustdesk-lid`, and on WSL `market`. Both installers ask once on the first run (apps already on the PC start checked, the rest off) and store the answer in `$XDG_STATE_HOME/dotfiles/apps`. Re-run with `--select` to change it: an app switched on is installed in that run, one switched off is uninstalled (you are asked whether its logins/history go too). `market` asks for its password right after the menu. Package lists tag optional entries with `@app` (`apt/packages.txt`, `winget/packages.txt`); the `Brewfile` reads the same file.
 
 ### Windows host
 

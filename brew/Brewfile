@@ -99,6 +99,8 @@ brew "arl/arl/gitmux"
 # ====== macOS only ======
 if OS.mac?
   tap "felixkratz/formulae"
+  tap "laishulu/homebrew"
+  brew "laishulu/homebrew/macism"
   # User interface to the TELNET protocol
   brew "telnet"
   # Mac App Store command-line interface
@@ -114,26 +116,27 @@ if OS.mac?
   # brew "koekeishiya/formulae/skhd"
   # brew "koekeishiya/formulae/yabai"
 
-  # GPU-accelerated cross-platform terminal emulator
-  # [DEPRECATED] wezterm → wezterm@nightly (stable stalled at 2024-02)
-  # cask "wezterm"
-  cask "wezterm@nightly"
+  # GPU-accelerated terminal emulator
+  cask "kitty"
   # AeroSpace is an i3-like tiling window manager for macOS
-  cask "aerospace"
+  cask "nikitabobko/tap/aerospace"
   # Enable Windows-like alt-tab
   cask "alt-tab"
-  # Tool to remove unnecessary files and folders from disk
-  cask "cleanmymac"
   # Developer targeted fonts with a high number of glyphs
   cask "font-hack-nerd-font"
   # Nerd Font patched version of 0xProto
   cask "font-0xproto-nerd-font"
+  cask "font-sarasa-gothic"
+  cask "font-codicon"
   # Sans-serif variant of "San Francisco" by Apple
   cask "font-sf-pro"
   # Web browser
+  cask "comet"
   cask "google-chrome"
   # Keyboard customiser
   cask "karabiner-elements"
+  # Screenshot, OCR and screen recording
+  cask "macshot"
   # Media player
   cask "movist-pro"
   # Control your tools with a few keystrokes
@@ -143,13 +146,20 @@ if OS.mac?
   # Tool that provides consistent, highly configurable symbols for apps
   cask "sf-symbols"
   cask "keyclu"
+  cask "hiddenbar"
+  cask "rustdesk"
   cask "telegram" if dotfiles_apps.include?("telegram")
+  cask "bitwarden" if dotfiles_apps.include?("bitwarden")
   cask "kiro-cli" if dotfiles_apps.include?("kiro")
+  if dotfiles_apps.include?("maccare")
+    brew "mole"
+    cask "malwarebytes"
+    cask "knockknock"
+    cask "blockblock"
+  end
 
-  mas "Hidden Bar", id: 1452453066
   mas "Microsoft PowerPoint", id: 462062816
   mas "OneDrive", id: 823766827
-  mas "QuickFTP", id: 1451646819
-  mas "RunCat", id: 1429033973
+  mas "RunCat Neo", id: 6757801838
   mas "Vimari", id: 1480933944
 end

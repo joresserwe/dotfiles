@@ -159,7 +159,7 @@ step_fonts() {
   done
   rm -rf "$tmp"
   [ "$rc" -eq 0 ] || return 1
-  log_manual "0xProto Nerd Font $installed → $latest registered — restart apps that use it (Windows Terminal, wezterm)"
+  log_manual "0xProto Nerd Font $installed → $latest registered — restart apps that use it (Windows Terminal, kitty)"
 }
 
 step_gcloud() {

@@ -28,6 +28,9 @@ case "$OSTYPE" in
   darwin*)
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/Runtime}"
     export HOMEBREW_PREFIX="/opt/homebrew"
+    if [ -z "${ATUIN_HOME:-}" ] && [ ! -e "$HOME/.atuin/config.toml" ] && [ ! -e "$HOME/.atuin/server.toml" ]; then
+      export ATUIN_CONFIG_DIR="${ATUIN_CONFIG_DIR:-$XDG_CONFIG_HOME/atuin}"
+    fi
     ;;
   linux*)
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}"

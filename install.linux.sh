@@ -19,6 +19,18 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}"
 
 DOTFILES_PATH="${DOTFILES_PATH:-$XDG_CONFIG_HOME/.dotfiles}"
 
+# Log every run under XDG state, keeping the newest 5. The guard keeps the
+# self re-exec below writing to the same file instead of starting a new one.
+if [ -z "${DOTFILES_INSTALL_LOG:-}" ]; then
+  install_log_dir="$XDG_STATE_HOME/dotfiles/logs"
+  mkdir -p "$install_log_dir"
+  export DOTFILES_INSTALL_LOG="$install_log_dir/install-$(date +%Y%m%d-%H%M%S).log"
+  : >"$DOTFILES_INSTALL_LOG"
+  exec > >(tee -a "$DOTFILES_INSTALL_LOG") 2>&1
+  ls -1t "$install_log_dir"/install-*.log 2>/dev/null | tail -n +6 | while IFS= read -r old_log; do rm -f -- "$old_log"; done
+  echo "Logging to $DOTFILES_INSTALL_LOG"
+fi
+
 if [ -d "$DOTFILES_PATH/.git" ]; then
   before_head="$(git -C "$DOTFILES_PATH" rev-parse HEAD 2>/dev/null)"
   git -C "$DOTFILES_PATH" pull --ff-only || echo "dotfiles pull skipped (offline/dirty/diverged)"

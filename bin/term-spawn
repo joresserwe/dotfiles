@@ -8,10 +8,9 @@ dir="${1:-$PWD}"
 
 if [ -n "${TMUX:-}" ]; then
   exec tmux new-window -c "$dir"
-elif [ "${TERM_PROGRAM:-}" = "WezTerm" ]; then
-  exec wezterm cli spawn --cwd "$dir"
+elif [ "$(uname -s)" = "Darwin" ] && [ -n "${KITTY_WINDOW_ID:-}" ] && command -v kitten >/dev/null 2>&1; then
+  exec kitten @ launch --type=tab --cwd "$dir" \
+    --source-window "id:$KITTY_WINDOW_ID" --add-to-session .
 fi
-# kitty: add a branch here (e.g. gate on KITTY_WINDOW_ID, then
-# `kitten @ launch --type=os-window --cwd "$dir"`)
 
 exit 1

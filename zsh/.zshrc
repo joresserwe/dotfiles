@@ -6,6 +6,10 @@ fi
 # Restore XDG-compliant HISTFILE (macOS /etc/zshrc overrides .zshenv)
 export HISTFILE="$XDG_STATE_HOME/zsh/history"
 
+if [[ "$OSTYPE" == darwin* ]]; then
+  ZSH_CACHE_DIR="${ZSH_CACHE_DIR:-$XDG_CACHE_HOME/oh-my-zsh}"
+fi
+
 ZSH_THEME="powerlevel10k/powerlevel10k"
 
 plugins=(
@@ -62,22 +66,15 @@ eval "$(atuin init zsh --disable-ctrl-r --disable-up-arrow)"
 
 [ -f "$XDG_CONFIG_HOME/zsh/.aliases" ] && . "$XDG_CONFIG_HOME/zsh/.aliases"
 
-# wezterm shell integration (OSC 7/133/1337: cwd tracking, prompt zones, user vars)
-if [[ -f "$DOTFILES_PATH/wezterm/wezterm.sh" ]] \
-  && [[ "${TERM_PROGRAM:-}" == "WezTerm" ]]; then
-  . "$DOTFILES_PATH/wezterm/wezterm.sh"
-
-  # Feed the wezterm status bar git segment: gitmux state as a pane user var,
-  # refreshed on every prompt (~13ms). Empty outside a repo hides the segment.
-  # Not __wezterm_set_user_var: GNU base64 wraps at 76 cols, and the embedded
-  # newlines corrupt the OSC sequence for values this long.
-  __wezterm_git_status_precmd() {
-    local json b64
+if [[ "$OSTYPE" == darwin* && -n "${KITTY_WINDOW_ID:-}" && -z "${TMUX:-}" ]]; then
+  __kitty_git_status_precmd() {
+    local json
+    printf '\033]1337;SetUserVar=IS_NVIM\007'
     json="$(command gitmux -dbg -timeout 500ms "$PWD" 2>/dev/null)" || json=""
-    b64="$(printf %s "$json" | base64 | tr -d '\n')"
-    printf "\033]1337;SetUserVar=%s=%s\007" "git_status" "$b64"
+    printf '\033]1337;SetUserVar=git_status=%s\007' "$(printf %s "$json" | base64 | tr -d '\n')"
   }
-  precmd_functions+=(__wezterm_git_status_precmd)
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd __kitty_git_status_precmd
 fi
 
 if [[ -n "${WSL_DISTRO_NAME:-}" && -n "${TMUX:-}" ]]; then

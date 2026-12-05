@@ -5,6 +5,7 @@ DOTFILES_SELECT=0
 apps_all() {
   printf '%s\n' codex antigravity kiro telegram bitwarden
   if [ -n "${WSL_DISTRO_NAME:-}" ]; then printf '%s\n' market; fi
+  if [ "$(detect_os)" = darwin ]; then printf '%s\n' maccare rustdesk-lid; fi
 }
 
 apps_describe() {
@@ -16,9 +17,13 @@ apps_describe() {
       else echo "Kiro CLI"; fi ;;
     telegram)
       if [ -n "${WSL_DISTRO_NAME:-}" ]; then echo "Telegram Desktop, telegram-bot + boot-notify tasks, Windows uv"
-      else echo "Telegram"; fi ;;
-    bitwarden) echo "Bitwarden CLI, bwc / bwg" ;;
+      else echo "Telegram app, macOS command bot, monthly settings reminder"; fi ;;
+    bitwarden)
+      if [ "$(detect_os)" = darwin ]; then echo "Bitwarden app + CLI, bwc / bwg"
+      else echo "Bitwarden CLI, bwc / bwg"; fi ;;
     market) echo "market gauge for zebar (asks for its password)" ;;
+    maccare) echo "mac-care: Mole, Malwarebytes, KnockKnock, BlockBlock" ;;
+    rustdesk-lid) echo "Use a 4K virtual display and keep the MacBook awake during incoming RustDesk desktop sessions" ;;
   esac
 }
 
@@ -84,6 +89,8 @@ _apps_detect() {
       [ -f "$win/AppData/Roaming/Telegram Desktop/Telegram.exe" ] || [ -f "$win/AppData/Local/telegram-bot/config.json" ] ;;
     bitwarden) command -v bw >/dev/null 2>&1 ;;
     market) [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key" ] ;;
+    maccare) [ -L "$HOME/.local/bin/mac-care" ] || [ -d /Applications/KnockKnock.app ] ;;
+    rustdesk-lid) [ -f /Library/LaunchDaemons/com.dotfiles.rustdesk-lid.plist ] ;;
     *) return 1 ;;
   esac
 }
@@ -332,7 +339,14 @@ _apps_remove_telegram() {
   local ids data=""
   if [ "$(detect_os)" = darwin ]; then
     _apps_brew_remove cask telegram "$1"
-    log_done "Telegram removed"
+    launchctl bootout "gui/$(id -u)/com.dotfiles.telegram-bot" 2>/dev/null || true
+    launchctl bootout "gui/$(id -u)/com.dotfiles.settings-remind" 2>/dev/null || true
+    rm -f "$HOME/Library/LaunchAgents/com.dotfiles.telegram-bot.plist" \
+      "$HOME/Library/LaunchAgents/com.dotfiles.settings-remind.plist" \
+      "$HOME/.local/bin/tg-notify" "$HOME/.local/bin/settings-remind"
+    [ "$1" = 1 ] && rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/telegram-bot"
+    [ "$1" = 1 ] && rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/telegram-bot"
+    log_done "Telegram removed (app, macOS bot, settings reminder)"
     return 0
   fi
   [ -n "${WSL_DISTRO_NAME:-}" ] || return 0
@@ -353,10 +367,13 @@ _apps_remove_telegram() {
 _apps_remove_bitwarden() {
   rm -f "$HOME/.local/bin/bwc" "$HOME/.local/bin/bwg"
   _apps_brew_remove formula bitwarden-cli "$1"
+  if [ "$(detect_os)" = darwin ]; then
+    _apps_brew_remove cask bitwarden "$1"
+  fi
   if [ "$1" = 1 ]; then
     rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/Bitwarden CLI" "$HOME/Library/Application Support/Bitwarden CLI"
   fi
-  log_done "bitwarden-cli removed"
+  log_done "bitwarden removed"
 }
 
 _apps_remove_market() {
@@ -367,6 +384,24 @@ _apps_remove_market() {
   rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/market-gauge" "${XDG_STATE_HOME:-$HOME/.local/state}/market-gauge"
   _apps_apt_remove market
   log_done "market gauge removed"
+}
+
+_apps_remove_maccare() {
+  local c
+  rm -f "$HOME/.local/bin/mac-care"
+  _apps_brew_remove formula mole "$1"
+  for c in malwarebytes knockknock blockblock; do _apps_brew_remove cask "$c" "$1"; done
+  if [ "$1" = 1 ]; then
+    rm -rf "$HOME/.config/mole" "$HOME/.cache/mole" \
+      "$HOME/Library/Logs/mole" "${XDG_STATE_HOME:-$HOME/.local/state}/mac-care"
+  fi
+  log_done "mac-care removed (Mole, Malwarebytes, KnockKnock, BlockBlock)"
+}
+
+_apps_remove_rustdesk-lid() {
+  sh "$DOTFILES_PATH/rustdesk-lid/setup-displays.sh" uninstall || return 1
+  sh "$DOTFILES_PATH/rustdesk-lid/setup.sh" uninstall \
+    || log_manual "RustDesk lid service: removal failed; run sh \"$DOTFILES_PATH/rustdesk-lid/setup.sh\" uninstall"
 }
 
 _apps_clipboard_cleanup() {
