@@ -222,6 +222,9 @@ defaults write -g InitialKeyRepeat -int 15
 defaults write -g KeyRepeat -int 2
 defaults write -g "com.apple.swipescrolldirection" -int 0
 defaults write -g "com.apple.trackpad.scaling" -int 2
+defaults write -g AppleICUForce24HourTime -bool true
+defaults write com.apple.inputmethod.Korean DeleteBy -int 1
+defaults write com.apple.inputmethod.Korean InputFormat -int 3
 defaults write com.apple.symbolichotkeys AppleSymbolicHotKeys -dict-add 60 \
 	'<dict><key>enabled</key><true/><key>value</key><dict><key>parameters</key><array><integer>65535</integer><integer>79</integer><integer>8388608</integer></array><key>type</key><string>standard</string></dict></dict>'
 # id:ascii:keycode:modifier-mask (1179648 = cmd+shift, 1441792 = ctrl+cmd+shift)
@@ -232,9 +235,15 @@ for hotkey in 28:51:20:1179648 29:51:20:1441792 30:52:21:1179648 31:52:21:144179
 done
 /System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u
 
-defaults write com.apple.Accessibility ReduceMotionEnabled -int 1
+defaults write com.apple.Accessibility ReduceMotionEnabled -int 0
+defaults write com.apple.universalaccess cursorIsCustomized -bool true
+defaults write com.apple.universalaccess cursorFill \
+	'<dict><key>alpha</key><real>1</real><key>red</key><real>0.5818830132</real><key>green</key><real>0.2156915367</real><key>blue</key><real>1</real></dict>'
+defaults write com.apple.universalaccess cursorOutline \
+	'<dict><key>alpha</key><real>1</real><key>red</key><real>0.921431005</real><key>green</key><real>0.9214526415</real><key>blue</key><real>0.9214410186</real></dict>'
 
 defaults write com.apple.dock autohide -int 1
+defaults write com.apple.dock tilesize -int 53
 defaults write com.apple.dock mineffect -string "scale"
 defaults write com.apple.dock "minimize-to-application" -int 1
 defaults write com.apple.dock "mode-count" -int 36
@@ -259,6 +268,9 @@ killall Dock 2>/dev/null || true
 defaults write com.apple.desktopservices DSDontWriteNetworkStores true
 
 defaults write com.apple.finder AppleShowAllFiles -bool true
+defaults write com.apple.finder FXPreferredViewStyle -string clmv
+defaults write com.apple.WindowManager EnableTiledWindowMargins -bool false
+defaults write com.apple.WindowManager HideDesktop -bool true
 
 if ! {
 	defaults write com.dwarvesv.minimalbar isAutoStart -int 1 &&
@@ -282,11 +294,22 @@ defaults -currentHost write com.apple.controlcenter Weather -int 8
 defaults write com.apple.menuextra.clock IsAnalog -bool false
 defaults write com.apple.menuextra.clock ShowAMPM -bool false
 defaults write com.lwouis.alt-tab-macos menubarIconShown -string false
+defaults write com.lwouis.alt-tab-macos holdShortcut \
+	'<dict><key>secureData</key><data>YnBsaXN0MDDUAQIDBAUGBwpYJHZlcnNpb25ZJGFyY2hpdmVyVCR0b3BYJG9iamVjdHMSAAGGoF8QD05TS2V5ZWRBcmNoaXZlctEICVRyb290gAGlCwwZGhtVJG51bGzWDQ4PEBESExQVFBcUXW1vZGlmaWVyRmxhZ3NfEBtjaGFyYWN0ZXJzSWdub3JpbmdNb2RpZmllcnNWJGNsYXNzWmNoYXJhY3RlcnNXa2V5Q29kZVd2ZXJzaW9ugAOAAIAEgACAAoAAEf//EgAQAADSHB0eH1okY2xhc3NuYW1lWCRjbGFzc2VzWlNSU2hvcnRjdXSiHiBYTlNPYmplY3QIERokKTI3SUxRU1lfbHqYn6qyury+wMLExsnO097n8vUAAAAAAAABAQAAAAAAAAAhAAAAAAAAAAAAAAAAAAAA/g==</data><key>string</key><string>⌘</string></dict>'
 defaults write bobko.aerospace displayStyle -string squares
 # MenuBarAgent and ControlCenter keep showing hidden items until restarted.
 killall ControlCenter MenuBarAgent 2>/dev/null || true
 if (( ${new_apps[(Ie)RustDesk]} )); then
 	add_manual "RustDesk: System Settings > Menu Bar > turn off RustDesk under Allow in the Menu Bar"
+fi
+if pmset -g ps | grep -q InternalBattery; then
+	if ! pmset -g battlimit | grep -q 'chargeSocLimitSoc = 80;'; then
+		add_manual "Battery: System Settings > Battery > Charge Limit > 80%"
+	fi
+	if [[ "$(pmset -g custom | awk '/^Battery Power/ { b = 1 } /^AC Power/ { b = 0 } b && $1 == "displaysleep" { print $2 }')" != 10 ]]; then
+		sudo pmset -b displaysleep 10 \
+			|| add_manual "Battery: System Settings > Battery > Options > turn display off on battery after 10 minutes"
+	fi
 fi
 if app_enabled market && [[ -f "$XDG_CONFIG_HOME/market-gauge/key" ]]; then
 	bash "$DOTFILES_PATH/market-gauge/unlock.sh" </dev/null \
@@ -418,6 +441,13 @@ if (( ${new_apps[(Ie)macshot]} )); then
 fi
 ensure_dir "$HOME/Library/Fonts"
 cp "$DOTFILES_PATH/fonts/DotfilesSymbols.ttf" "$HOME/Library/Fonts/"
+if ! grep -qs '^auth.*pam_tid\.so' /etc/pam.d/sudo_local; then
+	if echo 'auth       sufficient     pam_tid.so' | sudo tee -a /etc/pam.d/sudo_local >/dev/null; then
+		echo "sudo: Touch ID enabled"
+	else
+		add_manual "sudo Touch ID: echo 'auth sufficient pam_tid.so' | sudo tee -a /etc/pam.d/sudo_local"
+	fi
+fi
 ensure_dir "$HOME/.local/bin"
 /usr/bin/swiftc "$DOTFILES_PATH/aerospace/cycle.swift" -o "$HOME/.local/bin/aerospace-cycle" || exit 1
 create_link "$DOTFILES_PATH/aerospace/yazi-pick/yazi-pick" "$HOME/.local/bin/yazi-pick"
