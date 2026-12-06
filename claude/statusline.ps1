@@ -47,9 +47,20 @@ $width  = 10
 $filled = [math]::Min([math]::Floor($pct * $width / 100), $width)
 $bar    = ('━' * $filled) + "$E[38;5;238m" + ('─' * ($width - $filled))
 
-$usedTok = [math]::Round(($d.context_window.total_input_tokens + 0) / 1000)
-$sizeTok = [math]::Round(($d.context_window.context_window_size + 0) / 1000)
-$line1 += $SEP + "$E[${barColor}m󰧑 $bar$R $E[1m$pct%$R $E[38;5;245m(${usedTok}k/${sizeTok}k)$R"
+$tok  = [long]($d.context_window.total_input_tokens + 0)
+$size = [long]($d.context_window.context_window_size + 0)
+$window = 0
+if ($pct -gt 0 -and $pct -lt 100 -and $tok -gt 0) {
+    $lo = [math]::Floor($tok * 200 / (2 * $pct + 1)); $hi = [math]::Floor($tok * 200 / (2 * $pct - 1))
+    if ($size -ge $lo -and $size -le $hi) { $window = $size }
+    else {
+        $first = [math]::Ceiling($lo / 100000); $last = [math]::Floor($hi / 100000)
+        if ($first -eq $last) { $window = $first * 100000 }
+    }
+}
+$tokens = "$([math]::Round($tok / 1000))k"
+if ($window) { $tokens += "/$($window / 1000)k" }
+$line1 += $SEP + "$E[${barColor}m󰧑 $bar$R $E[1m$pct%$R $E[38;5;245m(${tokens})$R"
 
 $cost = $d.cost.total_cost_usd + 0
 $line1 += $SEP + "$E[38;5;221m`$$('{0:N2}' -f $cost)$R"

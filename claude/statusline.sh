@@ -50,9 +50,20 @@ for ((i = 0; i < filled; i++)); do bar+='━'; done
 bar+="${E}[38;5;238m"
 for ((i = filled; i < width; i++)); do bar+='─'; done
 
-used_tok="$(j '((.context_window.total_input_tokens // 0) / 1000) | round')"
-size_tok="$(j '((.context_window.context_window_size // 0) / 1000) | round')"
-line+="${SEP}${E}[${barColor}m󰧑 ${bar}${R} ${E}[1m${pct}%${R} ${E}[38;5;245m(${used_tok}k/${size_tok}k)${R}"
+tok="$(j '.context_window.total_input_tokens // 0')"
+size="$(j '.context_window.context_window_size // 0')"
+window=0
+if (( pct > 0 && pct < 100 && tok > 0 )); then
+  lo=$(( tok * 200 / (2 * pct + 1) )); hi=$(( tok * 200 / (2 * pct - 1) ))
+  if (( size >= lo && size <= hi )); then window=$size
+  else
+    first=$(( (lo + 99999) / 100000 )); last=$(( hi / 100000 ))
+    (( first == last )) && window=$(( first * 100000 ))
+  fi
+fi
+tokens="$(( (tok + 500) / 1000 ))k"
+(( window )) && tokens+="/$(( window / 1000 ))k"
+line+="${SEP}${E}[${barColor}m󰧑 ${bar}${R} ${E}[1m${pct}%${R} ${E}[38;5;245m(${tokens})${R}"
 
 cost="$(j '.cost.total_cost_usd // 0')"
 line+="${SEP}${E}[38;5;221m\$$(printf '%.2f' "$cost")${R}"
