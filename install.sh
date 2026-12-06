@@ -120,7 +120,7 @@ echo "brew install..."
 brew trust --formula arl/arl/gitmux 2>/dev/null || true
 brew trust --formula felixkratz/formulae/borders 2>/dev/null || true
 brew trust --cask nikitabobko/tap/aerospace 2>/dev/null || true
-launch_apps=(Karabiner-Elements AeroSpace AltTab Comet "Google Chrome" Raycast "Scroll Reverser" "Hidden Bar" RunCatNeo macshot RustDesk Bitwarden)
+launch_apps=(Karabiner-Elements AeroSpace AltTab Comet "Google Chrome" Raycast "Scroll Reverser" "Hidden Bar" RunCatNeo Stats macshot RustDesk Bitwarden)
 new_apps=()
 for app in "${launch_apps[@]}"; do
 	[[ -d "/Applications/$app.app" ]] || new_apps+=("$app")
@@ -269,6 +269,10 @@ if ! {
 fi
 
 defaults write com.pilotmoon.scroll-reverser InvertScrollingOn -int 1
+
+if [[ -d /Applications/Stats.app ]]; then
+	sh "$DOTFILES_PATH/stats/configure.sh"
+fi
 
 defaults write com.apple.Siri StatusMenuVisible -bool false
 defaults -currentHost write com.apple.Spotlight MenuItemHidden -bool true

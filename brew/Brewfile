@@ -147,6 +147,7 @@ if OS.mac?
   cask "sf-symbols"
   cask "keyclu"
   cask "hiddenbar"
+  cask "stats"
   cask "rustdesk"
   cask "telegram" if dotfiles_apps.include?("telegram")
   cask "bitwarden" if dotfiles_apps.include?("bitwarden")
