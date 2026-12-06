@@ -3,7 +3,7 @@ import SwiftUI
 
 struct TerminalTab: Decodable {
     let id: Int
-    let workspace, title, program, directory: String
+    let workspace, title, program, directory, claude: String
     let preview: [String]
 
     var appName: String {
@@ -12,20 +12,48 @@ struct TerminalTab: Decodable {
     }
 }
 
+struct Folder: Decodable {
+    let path, display: String
+}
+
 struct Snapshot: Decodable {
     let current: String
-    let names: [String]
+    let names, saved: [String]
     let tabs: [TerminalTab]
+    let folders: [Folder]?
     let windowID: CGWindowID
+    let page: String?
+    let index: Int?
 }
 
 struct Item: Identifiable {
     let id, title, subtitle, badge, symbol, workspace: String
     let tab: TerminalTab?
+    var saved = false
+    var path = ""
+    var create = false
+
+    var isSession: Bool { path.isEmpty && !create }
 }
 
+func folded(_ text: String) -> String {
+    text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+}
+
+func fuzzyMatch(_ needle: String, _ haystack: String) -> Bool {
+    var chars = folded(haystack).makeIterator()
+    return folded(needle).allSatisfy { wanted in
+        while let next = chars.next() { if next == wanted { return true } }
+        return false
+    }
+}
+
+let claudeStates: [String: (label: String, color: Color)] = [
+    "attention": ("Needs input", .red), "working": ("Working", .blue), "done": ("Done", .green),
+]
+
 enum Page: String, CaseIterable {
-    case workspaces = "Workspaces"
+    case workspaces = "Sessions"
     case tabs = "Tabs"
 }
 
@@ -50,14 +78,49 @@ final class Picker: ObservableObject {
     @Published var page = Page.workspaces
     @Published var searching = false
     @Published var query = "" { didSet { index = 0 } }
-    @Published var index = 0
+    @Published var index = 0 {
+        didSet {
+            pendingClose = nil
+            previewTop = selected?.tab != nil ? lastPreviewTop : 0
+        }
+    }
+    @Published var pendingClose: String?
+    @Published var previewTop = 0
     @Published var editing: EditMode?
     @Published var name = ""
     @Published var source = ""
-    @Published var preview = false
+    @Published var preview = UserDefaults.standard.bool(forKey: "preview") {
+        didSet { UserDefaults.standard.set(preview, forKey: "preview") }
+    }
     @Published var error = ""
 
-    init(_ snapshot: Snapshot) { self.snapshot = snapshot }
+    init(_ snapshot: Snapshot) {
+        self.snapshot = snapshot
+        page = Page(rawValue: snapshot.page ?? "") ?? .workspaces
+        index = max(0, min(snapshot.index ?? 0, items.count - 1))
+    }
+
+    var validNewName: String? {
+        let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, ![".", ".."].contains(value), !value.contains("/"),
+              value.rangeOfCharacter(from: .controlCharacters) == nil,
+              !(snapshot.names + snapshot.saved).contains(value) else { return nil }
+        return value
+    }
+
+    var folderItems: [Item] {
+        guard !query.isEmpty else { return [] }
+        let folders = snapshot.folders ?? []
+        let byName = folders.filter { fuzzyMatch(query, ($0.path as NSString).lastPathComponent) }
+        let byPath = folders.filter { folder in
+            !byName.contains { $0.path == folder.path } && fuzzyMatch(query, folder.display)
+        }
+        return (byName + byPath).prefix(20).map { folder in
+            let name = (folder.path as NSString).lastPathComponent
+            return Item(id: "folder:" + folder.path, title: name, subtitle: folder.display, badge: "folder",
+                        symbol: "folder", workspace: name, tab: nil, path: folder.path)
+        }
+    }
 
     var items: [Item] {
         let all: [Item]
@@ -68,6 +131,9 @@ final class Picker: ObservableObject {
                 let programs = tabs.map(\.appName).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
                 return Item(id: ws, title: ws, subtitle: programs.joined(separator: "  ·  "),
                             badge: "\(tabs.count) \(tabs.count == 1 ? "tab" : "tabs")", symbol: "square.stack.3d.up", workspace: ws, tab: nil)
+            } + snapshot.saved.map { ws in
+                Item(id: "saved:" + ws, title: ws, subtitle: "Saved, not open", badge: "saved",
+                     symbol: "clock.arrow.circlepath", workspace: ws, tab: nil, saved: true)
             }
         case .tabs:
             all = snapshot.tabs.map { tab in
@@ -78,24 +144,51 @@ final class Picker: ObservableObject {
                             workspace: tab.workspace, tab: tab)
             }
         }
-        let needle = query.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-        return all.filter { row in
-            var chars = [row.title, row.subtitle, row.badge].joined(separator: " ").folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).makeIterator()
-            return needle.allSatisfy { wanted in
-                while let next = chars.next() { if next == wanted { return true } }
-                return false
-            }
+        let matches = all.filter { fuzzyMatch(query, [$0.title, $0.subtitle, $0.badge].joined(separator: " ")) }
+        guard page == .workspaces else { return matches }
+        var create: [Item] = []
+        if let name = validNewName {
+            create = [Item(id: "create", title: "New session “\(name)”", subtitle: "Start in the current folder",
+                           badge: "new", symbol: "plus", workspace: name, tab: nil, create: true)]
         }
+        return matches + folderItems + create
+    }
+
+    var previewLines: [String] {
+        guard let row = selected else { return [] }
+        if let tab = row.tab { return tab.preview }
+        if row.create { return [] }
+        if !row.path.isEmpty {
+            let entries = (try? FileManager.default.contentsOfDirectory(atPath: row.path)) ?? []
+            return entries.filter { !$0.hasPrefix(".") }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                .prefix(80).map { entry in
+                    var isDirectory: ObjCBool = false
+                    FileManager.default.fileExists(atPath: (row.path as NSString).appendingPathComponent(entry), isDirectory: &isDirectory)
+                    return isDirectory.boolValue ? entry + "/" : entry
+                }
+        }
+        if row.saved { return ["Saved session, not open.", "↩ restores it."] }
+        return snapshot.tabs.filter { $0.workspace == row.workspace }.flatMap { tab in
+            let title = tab.title.isEmpty ? tab.appName : tab.title
+            return ["▸ \(title)  ·  \(tab.directory)"] + tab.preview.suffix(4).map { "    " + $0 } + [""]
+        }
+    }
+
+    var lastPreviewTop: Int { max(0, previewLines.count - 12) }
+
+    func scrollPreview(_ lines: Int) {
+        previewTop = max(0, min(lastPreviewTop, previewTop + lines))
     }
 
     var selected: Item? { items.indices.contains(index) ? items[index] : nil }
     var height: CGFloat {
         if editing != nil { return error.isEmpty ? 174 : 198 }
-        return 125 + CGFloat(max(1, min(items.count, 5))) * 58 + (showPreview ? 116 : 0)
+        return 125 + CGFloat(max(1, min(items.count, 5))) * 58 + (showPreview ? 181 : 0)
     }
-    var showPreview: Bool { preview && page == .tabs && selected?.tab != nil }
+    var showPreview: Bool { preview && !previewLines.isEmpty }
 
     func setPage(_ value: Page) {
+        pendingClose = nil
         editing = nil
         searching = false
         page = value
@@ -110,7 +203,7 @@ final class Picker: ObservableObject {
     }
 
     func edit(_ mode: EditMode) {
-        source = selected?.workspace ?? snapshot.current
+        source = selected.flatMap { $0.isSession ? $0.workspace : nil } ?? snapshot.current
         name = mode == .rename ? source : query
         error = ""
         searching = false
@@ -132,18 +225,39 @@ final class Picker: ObservableObject {
                 error = "Enter a name without slashes or control characters."
                 return
             }
-            if editing == .rename && value != source && snapshot.names.contains(value) {
+            if editing == .rename && value != source && (snapshot.names + snapshot.saved).contains(value) {
                 error = "That name is already in use."
                 return
             }
             finish(["action": editing == .new ? "new" : "rename", "name": value, "source": source])
         } else if let row = selected {
-            if let tab = row.tab { finish(["action": "tab", "name": tab.id]) }
-            else { finish(["action": "switch", "name": row.workspace]) }
+            if row.create {
+                edit(.new)
+                accept()
+            } else if !row.path.isEmpty { finish(["action": "new", "name": row.workspace, "path": row.path]) }
+            else if let tab = row.tab { finish(["action": "tab", "name": tab.id]) }
+            else { finish(["action": row.saved ? "restore" : "switch", "name": row.workspace]) }
         } else if page == .workspaces && !query.isEmpty {
             edit(.new)
             accept()
         }
+    }
+
+    func jump(_ position: Int) {
+        guard items.indices.contains(position) else { return }
+        index = position
+        accept()
+    }
+
+    func close() {
+        guard let row = selected, row.isSession else { return }
+        guard pendingClose == row.id else {
+            pendingClose = row.id
+            return
+        }
+        let position: [String: Any] = ["page": page.rawValue, "index": index]
+        if let tab = row.tab { finish(position.merging(["action": "close-tab", "name": tab.id]) { $1 }) }
+        else { finish(position.merging(["action": row.saved ? "delete" : "close-workspace", "name": row.workspace]) { $1 }) }
     }
 }
 
@@ -164,12 +278,12 @@ struct PanelContent: View {
             if let mode = picker.editing {
                 HStack(spacing: 10) {
                     Image(systemName: mode == .new ? "plus.square.on.square" : "pencil").foregroundStyle(accent)
-                    Text(mode == .new ? "New workspace" : "Rename").font(.headline)
+                    Text(mode == .new ? "New session" : "Rename").font(.headline)
                     if mode == .rename { Text(picker.source).foregroundStyle(.secondary).lineLimit(1) }
                     Spacer()
                 }.padding(.horizontal, 22).padding(.top, 20)
-                TextField("Workspace name", text: $picker.name)
-                    .accessibilityLabel("Workspace name").textFieldStyle(.roundedBorder).controlSize(.large)
+                TextField("Session name", text: $picker.name)
+                    .accessibilityLabel("Session name").textFieldStyle(.roundedBorder).controlSize(.large)
                     .focused($inputFocused).padding(.horizontal, 20).padding(.vertical, 12)
                 if !picker.error.isEmpty {
                     Text(picker.error).font(.caption).foregroundStyle(.red).padding(.horizontal, 22)
@@ -177,7 +291,7 @@ struct PanelContent: View {
             } else {
                 HStack(spacing: 10) {
                     Image(systemName: "magnifyingglass").font(.system(size: 19, weight: .medium)).foregroundStyle(.secondary)
-                    TextField(picker.page == .tabs ? "Search apps, folders or tabs" : "Search workspaces",
+                    TextField(picker.page == .tabs ? "Search apps, folders or tabs" : "Search sessions or folders",
                               text: Binding(get: { picker.query }, set: { value in
                                   if value != picker.query {
                                       picker.searching = true
@@ -194,7 +308,7 @@ struct PanelContent: View {
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             if picker.items.isEmpty {
-                                Text(picker.query.isEmpty ? "No other workspaces are open" : "No results")
+                                Text(picker.query.isEmpty ? "No other sessions are open" : "No results")
                                     .foregroundStyle(.secondary).frame(maxWidth: .infinity).frame(height: 58)
                             }
                             ForEach(Array(picker.items.enumerated()), id: \.element.id) { index, row in
@@ -214,25 +328,40 @@ struct PanelContent: View {
                                             }
                                         }
                                         Spacer(minLength: 8)
+                                        if let state = claudeStates[row.tab?.claude ?? ""] {
+                                            HStack(spacing: 4) {
+                                                Circle().fill(state.color).frame(width: 7, height: 7)
+                                                Text(state.label)
+                                            }.font(.caption).foregroundStyle(state.color).fixedSize()
+                                        }
                                         Text(row.badge).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                         if index == picker.index { KeyCap(shortcut: "↩") }
+                                        else if index < 9 && !picker.searching { KeyCap(shortcut: String(index + 1)) }
                                     }.padding(.horizontal, 10).frame(height: 52)
                                     .background(index == picker.index ? accent.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 10))
                                     .contentShape(Rectangle())
                                 }.buttonStyle(.plain).padding(.vertical, 3).id(row.id)
                                 .contextMenu {
-                                    Button("Rename") { picker.index = index; picker.edit(.rename) }
+                                    if row.isSession { Button("Rename") { picker.index = index; picker.edit(.rename) } }
                                 }
                             }
                         }.padding(.horizontal, 8)
                     }.onChange(of: picker.selected?.id) { id in if let id { scroll.scrollTo(id) } }
                 }.padding(.vertical, 6)
-                if picker.showPreview, let tab = picker.selected?.tab {
+                if picker.showPreview {
                     Divider()
-                    ScrollView {
-                        Text(tab.preview.joined(separator: "\n")).font(.system(size: 11, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                    }.padding(10).frame(height: 115)
+                    ScrollViewReader { scroll in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 1) {
+                                ForEach(Array(picker.previewLines.enumerated()), id: \.offset) { index, line in
+                                    Text(line.isEmpty ? " " : line).lineLimit(1).id(index)
+                                }
+                            }.font(.system(size: 11, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading)
+                        }.padding(10).frame(height: 180)
+                        .onAppear { scroll.scrollTo(picker.previewTop, anchor: .top) }
+                        .onChange(of: picker.previewTop) { top in scroll.scrollTo(top, anchor: .top) }
+                        .onChange(of: picker.selected?.id) { _ in scroll.scrollTo(picker.previewTop, anchor: .top) }
+                    }
                 }
             }
             Spacer(minLength: 0)
@@ -243,19 +372,23 @@ struct PanelContent: View {
                     Spacer()
                     button("Save", "↩", picker.accept)
                 } else {
-                    Text(picker.snapshot.current).foregroundStyle(.secondary).lineLimit(1)
-                        .truncationMode(.middle).help("Current workspace")
+                    if picker.pendingClose != nil, let row = picker.selected {
+                        Text("Press ⌃X again to \(row.saved ? "delete" : "close") \(row.title)")
+                            .foregroundStyle(.red).lineLimit(1).truncationMode(.middle)
+                    } else {
+                        Text(picker.snapshot.current).foregroundStyle(.secondary).lineLimit(1)
+                            .truncationMode(.middle).help("Current session")
+                    }
                     Spacer()
                     if !picker.searching {
                         HStack(spacing: 4) { Text("Move"); KeyCap(shortcut: "j"); KeyCap(shortcut: "k") }
-                            .foregroundStyle(.secondary).help("j moves down, k moves up. Use h and l to switch lists.")
+                            .foregroundStyle(.secondary).help("j or ⌃J moves down, k or ⌃K moves up. Use h and l to switch lists.")
                     }
-                    if picker.page == .tabs {
-                        button("Preview", "⌘Y") { picker.preview.toggle() }
-                    }
+                    button("Preview", "⌘Y") { picker.preview.toggle() }
                     button("New", "⌃O") { picker.edit(.new) }
                     button("Rename", "⌃R") { picker.edit(.rename) }
-                    button(picker.searching ? "Done" : "Close", "esc") { picker.escape() }
+                    if let row = picker.selected, row.isSession { button(row.saved ? "Delete" : "Close", "⌃X", picker.close) }
+                    button(picker.searching ? "Done" : "Exit", "esc") { picker.escape() }
                 }
             }.font(.system(size: 12)).padding(.horizontal, 18).frame(height: 47)
         }
@@ -315,7 +448,7 @@ app.mainMenu = menu
 let preferredPanelWidth: CGFloat = 760
 let panel = WorkspacePanel(contentRect: NSRect(x: 0, y: 0, width: min(preferredPanelWidth, NSScreen.main?.visibleFrame.width ?? preferredPanelWidth), height: picker.height),
                            styleMask: [.borderless], backing: .buffered, defer: false)
-panel.title = "kitty Workspaces"
+panel.title = "kitty Sessions"
 panel.isMovableByWindowBackground = true
 panel.isOpaque = false
 panel.backgroundColor = .clear
@@ -338,7 +471,8 @@ if let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, snapshot.window
         var frame = panel.frame
         frame.size.width = min(preferredPanelWidth, safe.width)
         frame.origin.x = max(safe.minX, min(safe.maxX - frame.width, point.x - frame.width / 2))
-        frame.origin.y = max(safe.minY, min(safe.maxY - frame.height, point.y - frame.height / 2))
+        let top = primary.frame.maxY - rect.minY - rect.height * 0.18
+        frame.origin.y = max(safe.minY, min(safe.maxY - frame.height, top - frame.height))
         panel.setFrame(frame, display: false)
     }
 }
@@ -364,16 +498,21 @@ let keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
         guard picker.editing == nil else { return event }
         let plain = event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
         let normal = !picker.searching && plain
-        if event.keyCode == 125 || (normal && event.keyCode == 38) || (control && event.keyCode == 45) { picker.index = min(max(0, picker.items.count - 1), picker.index + 1) }
-        else if event.keyCode == 126 || (normal && event.keyCode == 40) || (control && event.keyCode == 35) { picker.index = max(0, picker.index - 1) }
+        if event.keyCode == 125 || (normal && event.keyCode == 38) || (control && [38, 45].contains(event.keyCode)) { picker.index = min(max(0, picker.items.count - 1), picker.index + 1) }
+        else if event.keyCode == 126 || (normal && event.keyCode == 40) || (control && [40, 35].contains(event.keyCode)) { picker.index = max(0, picker.index - 1) }
         else if normal && event.keyCode == 4 { if picker.page != .workspaces { picker.setPage(.workspaces) } }
         else if normal && event.keyCode == 37 { if picker.page != .tabs { picker.setPage(.tabs) } }
         else if normal && (event.keyCode == 44 || event.keyCode == 34) { picker.searching = true }
+        else if event.keyCode == 48 { picker.setPage(picker.page == .tabs ? .workspaces : .tabs) }
+        else if normal, let position = [18, 19, 20, 21, 23, 22, 26, 28, 25].firstIndex(of: event.keyCode) { picker.jump(position) }
+        else if control && event.keyCode == 7 { picker.close() }
         else if control && event.keyCode == 31 { picker.edit(.new) }
         else if control && event.keyCode == 15 { picker.edit(.rename) }
         else if control && event.keyCode == 13 { picker.setPage(.tabs) }
         else if control && event.keyCode == 11 { picker.setPage(.workspaces) }
-        else if event.modifierFlags.contains(.command) && event.keyCode == 16 && picker.page == .tabs { picker.preview.toggle() }
+        else if event.modifierFlags.contains(.command) && event.keyCode == 16 { picker.preview.toggle() }
+        else if control && picker.showPreview && event.keyCode == 2 { picker.scrollPreview(8) }
+        else if control && picker.showPreview && event.keyCode == 32 { picker.scrollPreview(-8) }
         else { return event }
     }
     return nil
