@@ -237,8 +237,12 @@ func watch() throws {
                     releaseAt = deadline
                     if deadline.timeIntervalSinceNow > 0 { schedule(deadline.timeIntervalSinceNow); return }
                 }
-                if try reconcile(remote) { schedule(2) }
-                else if !remote { wasRemote = false; releaseAt = nil }
+                // After a screen lock moves the session off the console, this process stops
+                // receiving display changes and its display list goes stale, so each pass runs
+                // in a fresh process.
+                if try run(CommandLine.arguments[0], ["reconcile", remote ? "remote" : "local"]) == "pending" {
+                    schedule(2)
+                } else if !remote { wasRemote = false; releaseAt = nil }
             } catch {
                 NSLog("RustDesk displays: %@", String(describing: error))
             }
@@ -278,6 +282,8 @@ func watch() throws {
 do {
     switch Array(CommandLine.arguments.dropFirst()) {
     case []: try watch()
+    case ["reconcile", "remote"], ["reconcile", "local"]:
+        print(try reconcile(CommandLine.arguments[2] == "remote") ? "pending" : "done")
     case ["toggle-secondary"]:
         if try consoleUser() { try toggleSecondary(secondaryName, session: connected) }
     case ["cleanup"]:
