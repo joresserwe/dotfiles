@@ -428,6 +428,9 @@ create_link "$DOTFILES_PATH/bin/defaults-diff" "$HOME/.local/bin/defaults-diff"
 if app_enabled bitwarden; then
 	create_link "$DOTFILES_PATH/bin/bwc" "$HOME/.local/bin/bwc"
 	create_link "$DOTFILES_PATH/bin/bwg" "$HOME/.local/bin/bwg"
+	if [ ! "$HOME/.local/bin/bw-touchid" -nt "$DOTFILES_PATH/bitwarden/touchid.swift" ]; then
+		/usr/bin/swiftc "$DOTFILES_PATH/bitwarden/touchid.swift" -o "$HOME/.local/bin/bw-touchid" || exit 1
+	fi
 	if (( ${new_apps[(Ie)Bitwarden]} )); then
 		add_manual "Bitwarden: in the app's Settings turn on Touch ID and browser integration, then Unlock with biometrics in the browser extension"
 	fi

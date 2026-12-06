@@ -20,9 +20,27 @@ finish() {
 }
 trap finish EXIT
 
+unlock() {
+  local password
+  if [[ "$OSTYPE" != darwin* ]] || ! command -v bw-touchid >/dev/null; then
+    BW_SESSION="$(bw unlock --raw)"
+    return
+  fi
+  if password="$(bw-touchid get)"; then
+    BW_SESSION="$(BWC_PASSWORD="$password" bw unlock --passwordenv BWC_PASSWORD --raw 2>/dev/null)" && return
+    bw-touchid delete || true
+  fi
+  read -rs -p 'Master password: ' password </dev/tty || return
+  printf '\n' >&2
+  BW_SESSION="$(BWC_PASSWORD="$password" bw unlock --passwordenv BWC_PASSWORD --raw)" || return
+  if printf '%s' "$password" | bw-touchid set; then
+    printf 'bwc: saved to the keychain, Touch ID unlocks from now on\n' >&2
+  fi
+}
+
 case "$(bw status 2>/dev/null | jq -r .status)" in
   unauthenticated) BW_SESSION="$(bw login --raw)" || die "login failed"; opened=1 ;;
-  locked) BW_SESSION="$(bw unlock --raw)" || die "unlock failed"; opened=1 ;;
+  locked) unlock || die "unlock failed"; opened=1 ;;
   unlocked) ;;
   *) die "cannot read the vault status" ;;
 esac

@@ -365,7 +365,10 @@ _apps_remove_telegram() {
 }
 
 _apps_remove_bitwarden() {
-  rm -f "$HOME/.local/bin/bwc" "$HOME/.local/bin/bwg"
+  if [ "$1" = 1 ] && [ -x "$HOME/.local/bin/bw-touchid" ]; then
+    "$HOME/.local/bin/bw-touchid" delete || true
+  fi
+  rm -f "$HOME/.local/bin/bwc" "$HOME/.local/bin/bwg" "$HOME/.local/bin/bw-touchid"
   _apps_brew_remove formula bitwarden-cli "$1"
   if [ "$(detect_os)" = darwin ]; then
     _apps_brew_remove cask bitwarden "$1"
