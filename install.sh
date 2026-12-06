@@ -321,6 +321,18 @@ create_link "$DOTFILES_PATH/npm/npmrc" "$XDG_CONFIG_HOME/npm/npmrc"
 create_link "$DOTFILES_PATH/playwright/cli.config.json" "$XDG_CONFIG_HOME/playwright/cli.config.json"
 # aerospace
 create_link "$DOTFILES_PATH/aerospace/aerospace.toml" "$XDG_CONFIG_HOME/aerospace/aerospace.toml"
+aerospace_label=com.dotfiles.aerospace
+aerospace_plist="$HOME/Library/LaunchAgents/$aerospace_label.plist"
+mkdir -p "$HOME/Library/LaunchAgents"
+if ! cmp -s "$DOTFILES_PATH/aerospace/$aerospace_label.plist" "$aerospace_plist"; then
+	launchctl bootout "gui/$(id -u)/$aerospace_label" 2>/dev/null || true
+	install -m 644 "$DOTFILES_PATH/aerospace/$aerospace_label.plist" "$aerospace_plist"
+fi
+if ! launchctl print "gui/$(id -u)/$aerospace_label" >/dev/null 2>&1; then
+	osascript -e 'quit app "AeroSpace"' 2>/dev/null || true
+	launchctl bootstrap "gui/$(id -u)" "$aerospace_plist" \
+		|| log_manual "aerospace: launchd agent failed to load — re-run this script"
+fi
 # yazi
 create_link "$DOTFILES_PATH/yazi/theme.toml" "$XDG_CONFIG_HOME/yazi/theme.toml"
 yazi_config="$XDG_CONFIG_HOME/yazi/yazi.toml"
