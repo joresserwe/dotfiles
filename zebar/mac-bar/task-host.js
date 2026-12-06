@@ -58,7 +58,7 @@ function startTaskHost(zebar, invoke) {
           if(data.error){restart(data.error);return;}
           data.time=Date.now();
           accept(data);channel.postMessage({kind:'sample',data});
-          schedule(Math.max(0,(active()?500:6000)-(performance.now()-host.lastSent)));
+          schedule(Math.max(0,(active()?1000:6000)-(performance.now()-host.lastSent)));
         });
       }
       host.lastSent=start;

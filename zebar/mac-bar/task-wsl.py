@@ -3,6 +3,7 @@ import collections
 import functools
 import json
 import os
+import random
 from pathlib import Path
 import re
 import runpy
@@ -16,6 +17,7 @@ import time
 PAGE = os.sysconf("SC_PAGE_SIZE") / 1048576
 HZ = os.sysconf("SC_CLK_TCK")
 CORES = os.cpu_count() or 1
+PSS_EVERY = 15
 memhogs = Path.home() / ".local/bin/memhogs"
 helpers = runpy.run_path(str(memhogs)) if memhogs.is_file() else {}
 cache = {}
@@ -117,7 +119,7 @@ def metadata(pid, birth):
             paths.extend(Path(v) for v in arg.split(":") if v.startswith("/") and ("/build/" in v or "/target/" in v or v.endswith(".jar")))
     found = min(filter(None, map(find_project, paths)), key=lambda f: f[0], default=None)
     project = found[1] if found else "" if cwd in (HOME, Path("/"), Path()) else cwd.name
-    return dict(pid=pid, birth=birth, name=display, project=project, exe=name, agent=bool(agent), pss=None, measured=0)
+    return dict(pid=pid, birth=birth, name=display, project=project, exe=name, agent=bool(agent), pss=None, pss_rss=0, measured=0)
 
 
 def snapshot():
@@ -171,14 +173,15 @@ def snapshot():
                 else:
                     root = anc
             anc = stats[anc][0]
-        if now-item["measured"] >= 4:
+        if now - item["measured"] >= PSS_EVERY:
             match = re.search(r"^Pss:\s+(\d+)", read(f"/proc/{pid}/smaps_rollup"), re.M)
             item["pss"] = int(match[1])/1024 if match else None
-            item["measured"] = now
+            item["pss_rss"] = rss
+            item["measured"] = now - random.uniform(0, PSS_EVERY) if not item["measured"] else now
         key = item["birth"], pid
         cpu = round(100*(ticks[key]-old[key])/((now-then)*HZ*CORES), 2) if key in old and now > then else None
         row = {k:item[k] for k in ("pid", "birth", "name", "project")}
-        row.update(cpu=cpu, mem=item["pss"] if item["pss"] is not None else rss, paused=state in ("T","t"), ports=sorted(ports.get(pid, ())))
+        row.update(cpu=cpu, mem=max(0, item["pss"] + rss - item["pss_rss"]) if item["pss"] is not None else rss, paused=state in ("T","t"), ports=sorted(ports.get(pid, ())))
         group = groups.setdefault(root, dict(members=[], pane="", title=""))
         group["members"].append(row)
         if pane[0] and root == pid:

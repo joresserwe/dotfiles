@@ -77,14 +77,15 @@ function Receive-Guest($name, $waitMs) {
     $line=$r.read.Result
     $r.read=$null
     if (!$line) { throw 'WSL collector exited' }
+    if ($line.StartsWith('{"groups"')) {
+        $guestData[$name]='{"name":'+$serializer.Serialize($name)+',"data":'+$line+'}'
+        return
+    }
     $message=$serializer.DeserializeObject($line)
     if ($message.ContainsKey('error')) { throw $message['error'] }
-    if ($message.ContainsKey('groups')) {
-        $guestData[$name]='{"name":'+$serializer.Serialize($name)+',"data":'+$line+'}'
-    }
     if ($message.ContainsKey('request')) { return $message }
 }
-function Refresh-Guests($full) {
+function Refresh-Guests {
     if ($clock.Elapsed.TotalSeconds -gt $discoverAt -or ($running.Count -and !$readers.Count)) {
         $script:discoverAt=$clock.Elapsed.TotalSeconds+12
         try { Update-Distros } catch {}
@@ -93,16 +94,12 @@ function Refresh-Guests($full) {
         try {
             if (!$readers.ContainsKey($name)) { Start-Reader $name }
             $r=$readers[$name]
-            $null=Receive-Guest $name $(if($full){0}else{40})
+            $null=Receive-Guest $name 0
             if ($r.read -and $clock.Elapsed.TotalSeconds-$r.sent -gt 10) { throw 'WSL collector timed out' }
             if (!$r.read) {
                 $r.child.StandardInput.WriteLine('{}')
                 $r.read=$r.child.StandardOutput.ReadLineAsync()
                 $r.sent=$clock.Elapsed.TotalSeconds
-                if (!$full) {
-                    $null=Receive-Guest $name 1000
-                    if (!$r.read) { Stop-Reader $name }
-                }
             }
         } catch { Stop-Reader $name; $guestData.Remove($name); $script:discoverAt=0 }
     }
@@ -142,7 +139,11 @@ try {
                 continue
             }
             $full=[bool]$cmd['full']
-            Refresh-Guests $full
+            if ($full) { Refresh-Guests }
+            else {
+                foreach ($name in @($readers.Keys)) { Stop-Reader $name }
+                $guestData.Clear()
+            }
             $icon=$null
             if ($null -eq $codexIcon -and $full) {
                 $codexIcon=''

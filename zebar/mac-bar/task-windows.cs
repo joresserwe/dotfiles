@@ -15,11 +15,10 @@ using System.Web.Script.Serialization;
 
 public sealed class TaskWindows {
     private class Meta {
-        public long perfBirth;
+        public long created;
         public string birth, group, path, project;
         public bool sessionZero;
     }
-    private readonly PerformanceCounterCategory processes = new PerformanceCounterCategory("Process");
     private readonly PerformanceCounterCategory mem = new PerformanceCounterCategory("Memory");
     private readonly PerformanceCounterCategory processor = new PerformanceCounterCategory("Processor");
     private readonly PerformanceCounterCategory disk = new PerformanceCounterCategory("PhysicalDisk");
@@ -31,7 +30,20 @@ public sealed class TaskWindows {
     private readonly long totalMemory;
     private readonly int cores = Environment.ProcessorCount;
     private readonly Stopwatch clock = Stopwatch.StartNew();
-    private readonly Queue<Tuple<double,Dictionary<string,CounterSample>,Dictionary<string,CounterSample>>> history = new Queue<Tuple<double,Dictionary<string,CounterSample>,Dictionary<string,CounterSample>>>();
+    private class Snapshot {
+        public double at;
+        public long ticks;
+        public Dictionary<string,long> cpu;
+        public Dictionary<string,CounterSample> gpu;
+    }
+    private struct ProcessInfo {
+        public int pid, session;
+        public long created, cpu, privateBytes;
+        public string name;
+    }
+    private readonly Queue<Snapshot> history = new Queue<Snapshot>();
+    private IntPtr processBuffer = IntPtr.Zero;
+    private int processBufferSize;
     private readonly Dictionary<string,CounterSample> prev = new Dictionary<string,CounterSample>();
     private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 16777216 };
     private Dictionary<int,string> titles = new Dictionary<int,string>();
@@ -49,9 +61,9 @@ public sealed class TaskWindows {
     [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
     [DllImport("iphlpapi.dll")] private static extern uint GetExtendedTcpTable(IntPtr table,ref int size,bool order,int family,int tableClass,uint reserved);
-    [DllImport("kernel32.dll")] private static extern bool GetProcessTimes(IntPtr h,out long created,out long ended,out long kernel,out long user);
+    [DllImport("ntdll.dll")] private static extern int NtQuerySystemInformation(int infoClass,IntPtr buffer,int length,out int needed);
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr h,int flags,StringBuilder path,ref int size);
-    [DllImport("kernel32.dll")] private static extern bool ProcessIdToSessionId(int pid,out int session);
+    private readonly Dictionary<string,Tuple<int,string>> gpuInstances = new Dictionary<string,Tuple<int,string>>();
     private readonly Regex gpuName = new Regex(@"^pid_(\d+)_((luid_\w+?)_phys_\d+_eng_\d+)_",RegexOptions.Compiled|RegexOptions.IgnoreCase);
     public TaskWindows(long bytes,string[] ignored) {totalMemory=bytes;excludedGpu=new HashSet<string>(ignored,StringComparer.OrdinalIgnoreCase);}
     private static double? Delta(CounterSample a,CounterSample b) {
@@ -133,13 +145,35 @@ public sealed class TaskWindows {
         }
         return best==null?"":best.Item2;
     }
-    private Meta NewMeta(int id,long perfBirth,string name) {
-        var m=new Meta{perfBirth=perfBirth,birth="",group=name+"#"+id,path="",project=""};
-        int session;if(ProcessIdToSessionId(id,out session))m.sessionZero=session==0;
+    private List<ProcessInfo> ReadProcesses() {
+        if(IntPtr.Size!=8)throw new PlatformNotSupportedException("64-bit PowerShell required");
+        while(true){
+            if(processBuffer==IntPtr.Zero){processBufferSize=Math.Max(processBufferSize,1<<20);processBuffer=Marshal.AllocHGlobal(processBufferSize);}
+            int needed,status=NtQuerySystemInformation(5,processBuffer,processBufferSize,out needed);
+            if(status==unchecked((int)0xC0000004)){
+                Marshal.FreeHGlobal(processBuffer);processBuffer=IntPtr.Zero;
+                processBufferSize=Math.Max(needed+65536,processBufferSize*2);
+                continue;
+            }
+            if(status!=0)throw new InvalidOperationException("NtQuerySystemInformation 0x"+status.ToString("X8"));
+            break;
+        }
+        var list=new List<ProcessInfo>(512);
+        for(int offset=0;;){
+            var e=IntPtr.Add(processBuffer,offset);
+            int length=Marshal.ReadInt16(e,56)&0xFFFF;var name=Marshal.ReadIntPtr(e,64);
+            list.Add(new ProcessInfo{
+                privateBytes=Marshal.ReadInt64(e,8),created=Marshal.ReadInt64(e,32),cpu=Marshal.ReadInt64(e,40)+Marshal.ReadInt64(e,48),
+                name=name==IntPtr.Zero?"":Marshal.PtrToStringUni(name,length/2),
+                pid=(int)Marshal.ReadIntPtr(e,80).ToInt64(),session=Marshal.ReadInt32(e,100)});
+            int next=Marshal.ReadInt32(e,0);if(next==0)break;offset+=next;
+        }
+        return list;
+    }
+    private Meta NewMeta(int id,long created,string name,bool sessionZero) {
+        var m=new Meta{created=created,birth=created.ToString(CultureInfo.InvariantCulture),group=name+"#"+id,path="",project="",sessionZero=sessionZero};
         var h=OpenProcess(0x1000,false,id);
         if(h!=IntPtr.Zero)try{
-            long created,ended,kernel,user;
-            if(GetProcessTimes(h,out created,out ended,out kernel,out user))m.birth=created.ToString(CultureInfo.InvariantCulture);
             int size=1024;var path=new StringBuilder(size);
             if(QueryFullProcessImageName(h,0,path,ref size))m.path=path.ToString();
         }finally{CloseHandle(h);}
@@ -180,41 +214,46 @@ public sealed class TaskWindows {
         var now=clock.Elapsed.TotalSeconds;
         if(now-lastTitles>(full?2:8)){ReadTitles();lastTitles=now;}
         if(now-lastPorts>(full?2:8)){try{ReadPorts();}catch{}lastPorts=now;}
-        var data=processes.ReadCategory();
-        var ids=data["ID Process"];var times=data["% Processor Time"];var births=data["Elapsed Time"];var ram=data["Working Set - Private"];
-        var current=new Dictionary<string,CounterSample>();var graphics=new Dictionary<string,CounterSample>();
+        var processesNow=ReadProcesses();var ticks=clock.Elapsed.Ticks;
+        var current=new Dictionary<string,long>();var graphics=new Dictionary<string,CounterSample>();
         var byPid=new Dictionary<int,double>();var byEngine=new Dictionary<string,double>();
-        var gpuPrev=history.Count==0?null:history.Last().Item3;
-        while(history.Count>1 && now-history.ElementAt(1).Item1>=5)history.Dequeue();
+        var gpuPrev=history.Count==0?null:history.Last().gpu;
+        while(history.Count>1 && now-history.ElementAt(1).at>=5)history.Dequeue();
         var older=history.Count==0?null:history.Peek();
         bool gpuOk=false;
         try{
             var g=gpu.ReadCategory()["Utilization Percentage"];
+            if(gpuInstances.Count>8192)gpuInstances.Clear();
             foreach(InstanceData inst in g.Values){
-                var match=gpuName.Match(inst.InstanceName);if(!match.Success||excludedGpu.Contains(match.Groups[3].Value))continue;
+                Tuple<int,string> engine;
+                if(!gpuInstances.TryGetValue(inst.InstanceName,out engine)){
+                    var match=gpuName.Match(inst.InstanceName);
+                    engine=match.Success&&!excludedGpu.Contains(match.Groups[3].Value)?Tuple.Create(Int32.Parse(match.Groups[1].Value),match.Groups[2].Value):null;
+                    gpuInstances[inst.InstanceName]=engine;
+                }
+                if(engine==null)continue;
                 graphics[inst.InstanceName]=inst.Sample;
-                CounterSample old; int id=Int32.Parse(match.Groups[1].Value);
-                if(older!=null && older.Item3.TryGetValue(inst.InstanceName,out old) || gpuPrev!=null && gpuPrev.TryGetValue(inst.InstanceName,out old)){
+                CounterSample old; int id=engine.Item1;
+                if(older!=null && older.gpu.TryGetValue(inst.InstanceName,out old) || gpuPrev!=null && gpuPrev.TryGetValue(inst.InstanceName,out old)){
                     double v=Delta(old,inst.Sample)??0;double former;byPid.TryGetValue(id,out former);byPid[id]=Math.Max(former,v);
                 }
                 if(gpuPrev!=null && gpuPrev.TryGetValue(inst.InstanceName,out old)){
-                    var k=match.Groups[2].Value;double sum;byEngine.TryGetValue(k,out sum);byEngine[k]=sum+(Delta(old,inst.Sample)??0);gpuOk=true;
+                    var k=engine.Item2;double sum;byEngine.TryGetValue(k,out sum);byEngine[k]=sum+(Delta(old,inst.Sample)??0);gpuOk=true;
                 }
             }
         }catch{}
         var rows=new List<object[]>();var alive=new HashSet<int>();
-        foreach(InstanceData inst in ids.Values){
-            int id=(int)inst.RawValue;if(id<=0||inst.InstanceName=="_Total")continue;
-            string key=inst.InstanceName;long b=births[key].RawValue;
-            string identity=id+"/"+b;current[identity]=times[key].Sample;alive.Add(id);
-            Meta m;string name=Regex.Replace(key,@"#\d+$","");
-            if(!meta.TryGetValue(id,out m)||m.perfBirth!=b)meta[id]=m=NewMeta(id,b,name);
+        foreach(var p in processesNow){
+            int id=p.pid;if(id<=0)continue;
+            string identity=id+"/"+p.created;current[identity]=p.cpu;alive.Add(id);
+            Meta m;string name=p.name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)?p.name.Substring(0,p.name.Length-4):p.name;
+            if(!meta.TryGetValue(id,out m)||m.created!=p.created)meta[id]=m=NewMeta(id,p.created,name,p.session==0);
             string title;titles.TryGetValue(id,out title);
-            CounterSample old;double? cpu=older!=null&&older.Item2.TryGetValue(identity,out old)?Delta(old,times[key].Sample)/cores:null;
+            long old;double? cpu=older!=null&&ticks>older.ticks&&older.cpu.TryGetValue(identity,out old)?(double?)Math.Max(0,100.0*(p.cpu-old)/((ticks-older.ticks)*(double)cores)):null;
             double value;double? pg=byPid.TryGetValue(id,out value)?Math.Min(100,value):gpuOk?(double?)0:null;
             string kind=title!=null?"app":m.sessionZero?"system":"background";
             SortedSet<int> ports;listening.TryGetValue(id,out ports);
-            rows.Add(new object[]{name,m.group,id,kind,cpu.HasValue?(double?)Math.Round(cpu.Value,2):null,ram[key].RawValue/GiB,pg.HasValue?(double?)Math.Round(pg.Value,1):null,m.birth,title,m.project,m.path,ports});
+            rows.Add(new object[]{name,m.group==m.path?null:m.group,id,kind,cpu.HasValue?(double?)Math.Round(cpu.Value,2):null,p.privateBytes/GiB,pg.HasValue?(double?)Math.Round(pg.Value,1):null,m.birth,title,m.project,m.path,ports});
         }
         if(full){
             var missing=rows.Where(r=>!icons.ContainsKey((string)r[10])&&((string)r[10]).Length>0)
@@ -223,7 +262,7 @@ public sealed class TaskWindows {
             foreach(var path in missing.ToArray())IconFor(path);
         }
         foreach(var id in meta.Keys.Where(k=>!alive.Contains(k)).ToArray())meta.Remove(id);
-        history.Enqueue(Tuple.Create(now,current,graphics));
+        history.Enqueue(new Snapshot{at=now,ticks=ticks,cpu=current,gpu=graphics});
         var memory=mem.ReadCategory();
         double standby=MemoryValue(memory,"Standby Cache Core Bytes")+MemoryValue(memory,"Standby Cache Normal Priority Bytes")+MemoryValue(memory,"Standby Cache Reserve Bytes");
         double mod=MemoryValue(memory,"Modified Page List Bytes"), free=MemoryValue(memory,"Free & Zero Page List Bytes");

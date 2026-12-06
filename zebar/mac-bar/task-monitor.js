@@ -54,7 +54,7 @@
     for(const [name,group,pid,kind,cpu,memory,gpu,birth,title,project,path,ports] of rows) {
       if(isVm([name])) continue;
       const row={key:'win:'+pid+':'+birth,pid,birth,name,kind:kinds[kind],cpu,memory:memory*1024**3,gpu,title,project,path,ports:ports||[]};
-      const groupKey='exe:'+group.toLowerCase();
+      const groupKey='exe:'+(group??path).toLowerCase();
       if(!by.has(groupKey))by.set(groupKey,[]);
       by.get(groupKey).push(row);
     }
