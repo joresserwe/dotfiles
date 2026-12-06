@@ -19,7 +19,12 @@ func focusedID() -> CGWindowID? {
     guard let app = NSWorkspace.shared.frontmostApplication,
           let window = attribute(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute)
     else { return nil }
-    return windowID(window as! AXUIElement)
+    var focused = window as! AXUIElement
+    while attribute(focused, kAXRoleAttribute) as? String == kAXSheetRole,
+          let parent = attribute(focused, kAXParentAttribute) {
+        focused = parent as! AXUIElement
+    }
+    return windowID(focused)
 }
 
 func aerospace(_ args: String...) -> String? {
