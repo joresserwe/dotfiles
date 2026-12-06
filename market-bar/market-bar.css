@@ -1,0 +1,19 @@
+html, body, #root { background: transparent; }
+
+.view-bar body { overflow: hidden; }
+.view-bar .mb-bar { display: inline-flex; align-items: center; height: 22px; padding: 0 4px; }
+.view-bar .stat.market { height: 22px; padding: 0 2px; background: transparent !important; }
+.view-bar .stat.market.divider-left { margin-left: 0; padding-left: 2px; }
+.view-bar .stat.market.divider-left::before { display: none; }
+
+.light {
+  --fg: rgba(0, 0, 0, 0.85);
+  --fg-dim: rgba(0, 0, 0, 0.55);
+}
+.light.view-bar .mk-badges b { background: rgba(0, 0, 0, 0.12); color: #000; }
+.light.view-bar .mk-badges .orbit b::after { background: rgba(0, 0, 0, 0.45); }
+
+.view-panel body { overflow: hidden; }
+.view-panel .mk-pin { padding-bottom: 24px; padding-right: 12px; }
+.view-panel .mk-pin .mk-panel { left: auto !important; }
+.mb-empty { padding: 24px; color: var(--fg-dim); }

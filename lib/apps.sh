@@ -5,7 +5,7 @@ DOTFILES_SELECT=0
 apps_all() {
   printf '%s\n' codex antigravity kiro telegram bitwarden
   if [ -n "${WSL_DISTRO_NAME:-}" ]; then printf '%s\n' market; fi
-  if [ "$(detect_os)" = darwin ]; then printf '%s\n' maccare rustdesk-lid; fi
+  if [ "$(detect_os)" = darwin ]; then printf '%s\n' market maccare rustdesk-lid; fi
 }
 
 apps_describe() {
@@ -21,7 +21,9 @@ apps_describe() {
     bitwarden)
       if [ "$(detect_os)" = darwin ]; then echo "Bitwarden app + CLI, bwc / bwg"
       else echo "Bitwarden CLI, bwc / bwg"; fi ;;
-    market) echo "market gauge for zebar (asks for its password)" ;;
+    market)
+      if [ "$(detect_os)" = darwin ]; then echo "market gauge menu bar app (asks for its password)"
+      else echo "market gauge for zebar (asks for its password)"; fi ;;
     maccare) echo "mac-care: Mole, Malwarebytes, KnockKnock, BlockBlock" ;;
     rustdesk-lid) echo "Use a 4K virtual display and keep the MacBook awake during incoming RustDesk desktop sessions" ;;
   esac
@@ -193,7 +195,11 @@ apps_market_unlock() {
     log_manual "market gauge: locked, run $DOTFILES_PATH/market-gauge/unlock.sh in a terminal"
     return 0
   fi
-  if ! command -v age >/dev/null 2>&1; then
+  if [ "$(detect_os)" = darwin ]; then
+    if ! command -v age >/dev/null 2>&1 || ! command -v gtar >/dev/null 2>&1; then
+      brew install age gnu-tar || { log_manual "market gauge: could not install age and gnu-tar"; return 0; }
+    fi
+  elif ! command -v age >/dev/null 2>&1; then
     sudo apt-get install -y age || { sudo apt-get update -y && sudo apt-get install -y age; } \
       || { log_manual "market gauge: could not install age"; return 0; }
   fi

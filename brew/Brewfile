@@ -147,7 +147,6 @@ if OS.mac?
   cask "sf-symbols"
   cask "keyclu"
   cask "hiddenbar"
-  cask "stats"
   cask "rustdesk"
   cask "telegram" if dotfiles_apps.include?("telegram")
   cask "bitwarden" if dotfiles_apps.include?("bitwarden")
@@ -157,6 +156,10 @@ if OS.mac?
     cask "malwarebytes"
     cask "knockknock"
     cask "blockblock"
+  end
+  if dotfiles_apps.include?("market")
+    brew "age"
+    brew "gnu-tar"
   end
 
   mas "Microsoft PowerPoint", id: 462062816

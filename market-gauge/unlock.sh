@@ -50,5 +50,8 @@ if [ -d /run/systemd/system ]; then
   systemctl --user daemon-reload
   systemctl --user enable --now market-gauge.timer market-gauge-live.timer market-quotes.timer >/dev/null 2>&1
   systemctl --user start --no-block market-gauge.service market-quotes.service
+elif [ "$(uname -s)" = Darwin ]; then
+  sh "$here/launchd.sh" install
+  sh "$here/../market-bar/setup.sh" install
 fi
 echo "market gauge: ready"

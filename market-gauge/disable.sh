@@ -19,10 +19,18 @@ if [ -d /run/systemd/system ]; then
     rm -f "$units/$unit.service" "$units/$unit.timer"
   done
   systemctl --user daemon-reload
+elif [ "$(uname -s)" = Darwin ]; then
+  sh "$here/launchd.sh" uninstall
+  sh "$here/../market-bar/setup.sh" uninstall
+  rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/market-gauge/bar"
 fi
 rm -f "$key"
 mirror="$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/mirror-path" 2>/dev/null || true)"
 if [ -n "$mirror" ]; then
   rm -f "$mirror"/zebar/mac-bar/{market,quotes,quotes-hist}.json
 fi
-echo "market gauge: off (press Hyper+C to refresh the bar; unlock.sh turns it back on)"
+if [ "$(uname -s)" = Darwin ]; then
+  echo "market gauge: off (unlock.sh turns it back on)"
+else
+  echo "market gauge: off (press Hyper+C to refresh the bar; unlock.sh turns it back on)"
+fi

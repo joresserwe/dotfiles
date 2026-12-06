@@ -4,12 +4,12 @@ key="${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key"
 marks="${XDG_STATE_HOME:-$HOME/.local/state}/market-gauge"
 
 need_age() {
-  command -v age >/dev/null || { echo "market gauge: age is not installed (sudo apt-get install age)" >&2; exit 1; }
+  command -v age >/dev/null || { echo "market gauge: age is not installed (brew install age / sudo apt-get install age)" >&2; exit 1; }
 }
 
 confirm() {
   local answer
-  while read -rt 0.1; do :; done
+  while read -rt 0.1 2>/dev/null; do :; done
   while true; do
     read -rp "$1 [y/n] " answer || return 1
     case "$answer" in
@@ -20,8 +20,10 @@ confirm() {
   done
 }
 
+gnu_tar() { if command -v gtar >/dev/null; then gtar "$@"; else tar "$@"; fi; }
+
 app_tar() {
-  tar -C "$app" --exclude=__pycache__ --exclude='*.tmp' --sort=name --mtime=@0 \
+  gnu_tar -C "$app" --exclude=__pycache__ --exclude='*.tmp' --sort=name --mtime=@0 \
     --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' -cf - .
 }
 

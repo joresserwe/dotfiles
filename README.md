@@ -85,7 +85,7 @@ Reproduces the macOS CLI environment with **apt + Homebrew on Linux**; macOS-onl
 
 **Profiles** &mdash; `--full` keeps hardware-rendered Zebar effects and CLI animations. `--light` is for GPU-less PCs, VMs, and RDP hosts: reduced Zebar / Windows Terminal effects, no tacky-borders, and animations off in `agy`, `codex`, and `claude`. The choice is stored in `$XDG_STATE_HOME/dotfiles/profile` and reused on flagless runs.
 
-**Optional apps** &mdash; `codex`, `antigravity`, `kiro`, `telegram` (app + macOS command bot / WSL bot; use separate BotFather tokens), `bitwarden`, on macOS `maccare` and `rustdesk-lid`, and on WSL `market`. Both installers ask once on the first run (apps already on the PC start checked, the rest off) and store the answer in `$XDG_STATE_HOME/dotfiles/apps`. Re-run with `--select` to change it: an app switched on is installed in that run, one switched off is uninstalled (you are asked whether its logins/history go too). `market` asks for its password right after the menu. Package lists tag optional entries with `@app` (`apt/packages.txt`, `winget/packages.txt`); the `Brewfile` reads the same file.
+**Optional apps** &mdash; `codex`, `antigravity`, `kiro`, `telegram` (app + macOS command bot / WSL bot; use separate BotFather tokens), `bitwarden`, on macOS `maccare` and `rustdesk-lid`, and on WSL and macOS `market`. Both installers ask once on the first run (apps already on the PC start checked, the rest off) and store the answer in `$XDG_STATE_HOME/dotfiles/apps`. Re-run with `--select` to change it: an app switched on is installed in that run, one switched off is uninstalled (you are asked whether its logins/history go too). `market` asks for its password right after the menu. Package lists tag optional entries with `@app` (`apt/packages.txt`, `winget/packages.txt`); the `Brewfile` reads the same file.
 
 ### Windows host
 
@@ -127,9 +127,11 @@ Shared skills live in `skills/<name>/`. Each tool's `skills/<name>` is a relativ
 ## Extras
 
 <details>
-<summary><b>Market gauge</b> &mdash; encrypted stock widget for the zebar bar</summary>
+<summary><b>Market gauge</b> &mdash; encrypted stock widget for the zebar bar and the macOS menu bar</summary>
 
-The app is stored encrypted in `market-gauge/app.tar.age`. Run `market-gauge/unlock.sh` once per PC to unpack it to `$XDG_DATA_HOME/market-gauge/app` and enable its systemd user timers. It is the `market` optional app: switching it on in the installer menu asks for the password right there, and `install.linux.sh` keeps unlocked PCs up to date. Switching it off runs `disable.sh` and deletes the unpacked app.
+The app is stored encrypted in `market-gauge/app.tar.age`. Run `market-gauge/unlock.sh` once per PC to unpack it to `$XDG_DATA_HOME/market-gauge/app` and schedule its data jobs (systemd user timers on WSL, launchd agents on macOS). It is the `market` optional app: switching it on in the installer menu asks for the password right there, and the installers keep unlocked PCs up to date.
+
+On macOS the data lands in `$XDG_DATA_HOME/market-gauge/bar` and `market-bar/` shows it: a small Swift menu bar app (`~/Applications/MarketBar.app`, launchd agent `com.dotfiles.market-bar`) that renders the same panel as zebar from the shared `zebar/mac-bar/market.jsx`. Click the item to open the panel, right-click to reload or quit. `market-bar/setup.sh` rebuilds and restarts it. Switching it off runs `disable.sh` and deletes the unpacked app.
 
 | Task | Command |
 |:--|:--|

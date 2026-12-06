@@ -288,6 +288,10 @@ killall ControlCenter MenuBarAgent 2>/dev/null || true
 if (( ${new_apps[(Ie)RustDesk]} )); then
 	add_manual "RustDesk: System Settings > Menu Bar > turn off RustDesk under Allow in the Menu Bar"
 fi
+if app_enabled market && [[ -f "$XDG_CONFIG_HOME/market-gauge/key" ]]; then
+	bash "$DOTFILES_PATH/market-gauge/unlock.sh" </dev/null \
+		|| log_manual "market gauge: update failed (retry with $DOTFILES_PATH/market-gauge/unlock.sh)"
+fi
 if app_enabled rustdesk-lid; then
 	if sh "$DOTFILES_PATH/rustdesk-lid/setup.sh" install; then
 		sh "$DOTFILES_PATH/rustdesk-lid/setup-displays.sh" install \
