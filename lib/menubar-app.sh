@@ -1,5 +1,13 @@
 # shellcheck shell=sh
 
+launchd_wait_gone() {
+	tries=0
+	while launchctl print "$1" >/dev/null 2>&1 && [ "$tries" -lt 50 ]; do
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+}
+
 menubar_app_paths() {
 	menubar_app="$HOME/Applications/$1.app"
 	menubar_plist="$HOME/Library/LaunchAgents/$2.plist"
@@ -69,6 +77,7 @@ menubar_app_install() {
 </plist>
 PLIST
 	launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+	launchd_wait_gone "gui/$(id -u)/$label"
 	launchctl bootstrap "gui/$(id -u)" "$menubar_plist"
 }
 

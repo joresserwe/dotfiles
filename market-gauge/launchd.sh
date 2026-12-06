@@ -7,6 +7,8 @@ agents="$HOME/Library/LaunchAgents"
 domain="gui/$(id -u)"
 labels="com.dotfiles.market-gauge com.dotfiles.market-gauge-live com.dotfiles.market-quotes"
 
+. "$(cd "$(dirname "$0")" && pwd)/../lib/menubar-app.sh"
+
 agent() {
 	label=$1 command=$2 schedule=$3
 	plist="$agents/$label.plist"
@@ -29,6 +31,7 @@ $schedule
 </plist>
 PLIST
 	launchctl bootout "$domain/$label" 2>/dev/null || true
+	launchd_wait_gone "$domain/$label"
 	launchctl bootstrap "$domain" "$plist"
 }
 

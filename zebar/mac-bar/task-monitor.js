@@ -27,6 +27,15 @@
     dwm: ['데스크톱 창 관리자',
       '모든 창을 합쳐 화면에 그리는 프로세스입니다. 투명 효과, 창 애니메이션, 여러 모니터 출력을 맡습니다.',
       'GPU를 조금씩 쓰는 건 정상이고, 고해상도·고주사율 모니터가 많을수록 더 씁니다. 멈추면 Windows가 바로 다시 실행합니다.'],
+    kernel_task: ['macOS 커널',
+      'macOS 커널과 드라이버가 일하는 곳입니다. 칩 온도가 오르면 다른 프로그램이 CPU를 덜 쓰도록 이 프로세스가 CPU 시간을 대신 차지하기도 합니다.',
+      '충전 중이거나 방이 더울 때 CPU가 높게 보이는 건 대개 열 관리 때문입니다. 종료할 수 없습니다.'],
+    windowserver: ['창 서버',
+      '모든 창과 메뉴 막대, Dock을 합쳐 화면에 그리는 macOS 프로세스입니다.',
+      '외장 모니터가 많거나 화면이 자주 움직일수록 CPU와 GPU를 더 씁니다. 종료하면 로그아웃됩니다.'],
+    mds_stores: ['Spotlight 색인',
+      'Spotlight 검색을 위해 파일 내용을 색인하는 프로세스입니다.',
+      '파일을 많이 만들거나 macOS를 업데이트한 직후에 잠시 바쁜 건 정상입니다. 계속 높다면 개발 폴더를 Spotlight 개인 정보 보호에 넣는 방법이 있습니다.'],
     msmpeng: ['Microsoft Defender',
       'Microsoft Defender 백신 엔진입니다. 파일이 열리거나 만들어질 때마다 실시간으로 검사하고, 정기 검사도 여기서 돌아갑니다.',
       '빌드나 압축 해제처럼 파일을 많이 만드는 작업 중에는 CPU가 오릅니다. 특정 작업 폴더에서 자주 그렇다면 그 폴더를 검사 제외에 넣는 방법이 있습니다.'],
@@ -98,7 +107,7 @@
     }
     $('ramVal').innerHTML=(mem[2]+mem[3]).toFixed(1)+'<small>GiB 사용 가능</small>';
     $('winSeg').innerHTML=mem.map((v,i)=>'<i style="flex:'+v+';--tone:'+memColors[i]+'"></i>').join('');
-    $('mem').innerHTML=['사용 중','저장 대기','대기 캐시','빈 공간'].map((name,i)=>'<span><i class="swatch" style="--tone:'+memColors[i]+'"></i>'+name+'<b>'+mem[i].toFixed(1)+' GiB</b></span>').join('');
+    $('mem').innerHTML=(w.memoryLabels||['사용 중','저장 대기','대기 캐시','빈 공간']).map((name,i)=>'<span><i class="swatch" style="--tone:'+memColors[i]+'"></i>'+name+'<b>'+mem[i].toFixed(1)+' GiB</b></span>').join('');
     $('wslMemory').hidden=$('wslRule').hidden=!data.wsl.installed?.length;
     const vm=w.rows.filter(isVm);
     $('wHostLine').hidden=!vm.length;
