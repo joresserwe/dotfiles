@@ -8,6 +8,7 @@ let appID = "app.simpledisplay"
 let preferences = UserDefaults(suiteName: appID)!
 let displayState = UserDefaults(suiteName: "com.dotfiles.rustdesk-displays")!
 let priorKey = "localMainUUID"
+let releaseDelay: TimeInterval = 300
 
 func run(_ path: String, _ arguments: [String]) throws -> String {
     let process = Process()
@@ -220,12 +221,24 @@ func consoleUser() throws -> Bool {
 
 func watch() throws {
     var pending: DispatchWorkItem?
+    var releaseAt: Date?
+    var wasRemote = false
     func schedule(_ delay: Double) {
         pending?.cancel()
         let item = DispatchWorkItem {
             do {
                 guard try consoleUser() else { return }
-                if try reconcile(connected()) { schedule(2) }
+                let remote = try connected()
+                if remote {
+                    wasRemote = true
+                    releaseAt = nil
+                } else if wasRemote {
+                    let deadline = releaseAt ?? Date(timeIntervalSinceNow: releaseDelay)
+                    releaseAt = deadline
+                    if deadline.timeIntervalSinceNow > 0 { schedule(deadline.timeIntervalSinceNow); return }
+                }
+                if try reconcile(remote) { schedule(2) }
+                else if !remote { wasRemote = false; releaseAt = nil }
             } catch {
                 NSLog("RustDesk displays: %@", String(describing: error))
             }

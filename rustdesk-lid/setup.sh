@@ -15,9 +15,14 @@ esac
 [ "$(uname -s)" = Darwin ] || exit 1
 
 unload() {
-    if launchctl print "system/$label" >/dev/null 2>&1; then
-        launchctl bootout "system/$label"
-    fi
+    if ! launchctl print "system/$label" >/dev/null 2>&1; then return; fi
+    launchctl bootout "system/$label"
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if ! launchctl print "system/$label" >/dev/null 2>&1; then return; fi
+        sleep 0.5
+    done
+    echo "Lid service is still unloading: system/$label" >&2
+    return 1
 }
 
 if [ "$1" = uninstall ]; then
