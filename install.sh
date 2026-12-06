@@ -228,7 +228,7 @@ defaults write com.apple.inputmethod.Korean InputFormat -int 3
 defaults write com.apple.symbolichotkeys AppleSymbolicHotKeys -dict-add 60 \
 	'<dict><key>enabled</key><true/><key>value</key><dict><key>parameters</key><array><integer>65535</integer><integer>79</integer><integer>8388608</integer></array><key>type</key><string>standard</string></dict></dict>'
 # id:ascii:keycode:modifier-mask (1179648 = cmd+shift, 1441792 = ctrl+cmd+shift)
-for hotkey in 28:51:20:1179648 29:51:20:1441792 30:52:21:1179648 31:52:21:1441792 184:53:23:1179648; do
+for hotkey in 28:51:20:1179648 29:51:20:1441792 30:52:21:1179648 31:52:21:1441792 184:53:23:1179648 64:65535:49:1048576 65:65535:49:1572864; do
 	IFS=: read -r id char code mods <<<"$hotkey"
 	defaults write com.apple.symbolichotkeys AppleSymbolicHotKeys -dict-add "$id" \
 		"<dict><key>enabled</key><false/><key>value</key><dict><key>parameters</key><array><integer>$char</integer><integer>$code</integer><integer>$mods</integer></array><key>type</key><string>standard</string></dict></dict>"
