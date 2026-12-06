@@ -21,6 +21,8 @@ ShareX.ShareX
 
 dundee.gdu
 
+ajeetdsouza.zoxide
+
 # Windows-side Node.js runtime — required by wsl/playwright-win.sh
 OpenJS.NodeJS.LTS
 

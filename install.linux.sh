@@ -422,7 +422,8 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
   create_link "$DOTFILES_PATH/wsl/playwright-win.sh" "$HOME/.local/bin/playwright-win"
   rm -f "$HOME/.local/bin/kiro-image-paste"
   create_link "$DOTFILES_PATH/bin/wsl-clipboard-paste" "$HOME/.local/bin/wsl-clipboard-paste"
-  log_done "WSL helpers: xdg-open + win-to-wsl-path + playwright-win + wsl-clipboard-paste"
+  create_link "$DOTFILES_PATH/bin/winps" "$HOME/.local/bin/winps"
+  log_done "WSL helpers: xdg-open + win-to-wsl-path + playwright-win + wsl-clipboard-paste + winps"
 
   if [ -d /run/systemd/system ]; then
     ensure_dir "$XDG_CONFIG_HOME/systemd/user" "$XDG_CONFIG_HOME/user-tmpfiles.d"

@@ -259,6 +259,11 @@ function y() {
 
 if [[ -n "$WSL_DISTRO_NAME" || -n "$WSL_INTEROP" ]]; then
   alias winhosts='nvim /mnt/c/Windows/System32/drivers/etc/hosts'
+  powershell() {
+    (( $# )) && { winps "$@"; return; }
+    exec winps
+  }
+  alias pw=powershell
 fi
 
 if [[ $OSTYPE == darwin* ]]; then
