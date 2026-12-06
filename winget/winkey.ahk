@@ -176,17 +176,26 @@ ReviveZebar() {
 ; that virtual code. Shift is kept OUT of hyper so `hyper+<k>` and
 ; `hyper+shift+<k>` are distinct bindings. F13 instead of LWin keeps the
 ; hyper chord Win-free (glazewm binds ctrl+alt+f13+<k>).
-global hanjaHeld := false
+global hanjaHeld := false, hyperMac := false
 *VK19:: {
-    global hanjaHeld
+    global hanjaHeld, hyperMac
+    if !hanjaHeld
+        hyperMac := MacRustDeskActive()
     hanjaHeld := true
     MarkHotkey("VK19")
-    Send("{Blind}{LCtrl down}{LAlt down}{F13 down}")
+    if hyperMac
+        SendEvent("{Blind}{LCtrl down}{LAlt down}{LWin down}")
+    else
+        Send("{Blind}{LCtrl down}{LAlt down}{F13 down}")
 }
 *VK19 Up:: {
-    global hanjaHeld
+    global hanjaHeld, hyperMac
     hanjaHeld := false
-    Send("{Blind}{LCtrl up}{LAlt up}{F13 up}")
+    if hyperMac {
+        hyperMac := false
+        SendEvent("{Blind}{vkE8}{LCtrl up}{LAlt up}{LWin up}")
+    } else
+        Send("{Blind}{LCtrl up}{LAlt up}{F13 up}")
     SessionTriggerUp("VK19")
 }
 
