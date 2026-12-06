@@ -15,10 +15,12 @@ import datetime as dt
 import fnmatch
 import html
 import io
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -68,6 +70,8 @@ UPLOAD_LIMIT = 50 * 1024 * 1024
 MESSAGE_LIMIT = 4000
 EXIT_NO_CONFIG = 3
 WSL_TTL = 600
+WAKE_PORT = 9
+WAKE_REPEATS = 10
 
 log = logging.getLogger("telegram-bot")
 claude_lock = asyncio.Lock()
@@ -378,6 +382,44 @@ async def cmd_lock(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     else:
         await run("rundll32.exe", "user32.dll,LockWorkStation", timeout=10)
     await update.effective_message.reply_text("🔒 화면을 잠갔어요")
+
+
+def magic_packet(mac: str) -> bytes | None:
+    digits = re.sub(r"[:-]", "", mac)
+    if not re.fullmatch(r"[0-9A-Fa-f]{12}", digits):
+        return None
+    return b"\xff" * 6 + bytes.fromhex(digits) * 16
+
+
+def wake_target(ip: str, mac: str) -> dict | None:
+    try:
+        ipaddress.IPv4Address(ip)
+    except ValueError:
+        return None
+    return {"ip": ip, "mac": mac} if magic_packet(mac) else None
+
+
+@owner_only
+async def cmd_wakemac(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    state = load_json(STATE_FILE)
+    if ctx.args:
+        target = wake_target(*ctx.args) if len(ctx.args) == 2 else None
+        if not target:
+            await update.effective_message.reply_text("사용법: /wakemac 192.168.0.17 aa:bb:cc:dd:ee:ff")
+            return
+        state["wake_mac"] = target
+        save_state(state)
+    target = state.get("wake_mac")
+    if not target:
+        await update.effective_message.reply_text("처음 한 번 Mac을 등록하세요: /wakemac <Mac IP> <MAC 주소>")
+        return
+    msg = await update.effective_message.reply_text(f"⏰ {target['ip']} Mac을 깨우는 중...")
+    packet = magic_packet(target["mac"])
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        for _ in range(WAKE_REPEATS):
+            sock.sendto(packet, (target["ip"], WAKE_PORT))
+            await asyncio.sleep(1)
+    await msg.edit_text("⏰ 깨우기 신호를 보냈어요. 이제 RustDesk로 접속하세요")
 
 
 HWND_BROADCAST = 0xFFFF
@@ -805,6 +847,7 @@ def chat_actions() -> dict:
         "status": cmd_status, "screenshot": cmd_screenshot, "clip": cmd_clip, "btw": cmd_btw,
         "model": cmd_model, "new": cmd_new, "volume": cmd_volume, "lock": cmd_lock,
         "screenoff": cmd_screenoff, **{a: power_command(a) for a in POWER},
+        **({} if MAC else {"wakemac": cmd_wakemac}),
     }
 
 
@@ -841,6 +884,8 @@ COMMANDS = [
 if MAC:
     COMMANDS = [(c, d.replace("PC", "Mac")) for c, d in COMMANDS]
     COMMANDS.extend([("start", "시작 안내"), ("help", "명령 목록"), ("vol", "볼륨 조절")])
+else:
+    COMMANDS.append(("wakemac", "Mac 깨우기 (처음엔 /wakemac IP MAC)"))
 
 
 @owner_only
@@ -935,6 +980,8 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("lock", cmd_lock))
     app.add_handler(CommandHandler("screenoff", cmd_screenoff))
     app.add_handler(CommandHandler("btw", cmd_btw))
+    if not MAC:
+        app.add_handler(CommandHandler("wakemac", cmd_wakemac))
     for action in POWER:
         app.add_handler(CommandHandler(action, power_command(action)))
     app.add_handler(CallbackQueryHandler(on_callback))

@@ -6,7 +6,7 @@ die() { printf 'tg-cmd: %s\n' "$1" >&2; exit 1; }
 [ $# -gt 0 ] || die "usage: tg-cmd <command> [args...]"
 
 case "$1" in
-  status | screenshot | clip | btw | model | new | lock | screenoff | sleep | restart | off)
+  status | screenshot | clip | btw | model | new | lock | screenoff | sleep | restart | off | wakemac)
     [ $# -eq 1 ] || die "/$1 takes no arguments" ;;
   volume) [ $# -le 2 ] || die 'usage: tg-cmd volume [<0-100> | +N | -N | mute | unmute | toggle]' ;;
   v) [ $# -eq 2 ] && [ -n "$2" ] || die 'usage: tg-cmd v "<text>"' ;;
