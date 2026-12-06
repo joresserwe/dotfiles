@@ -8,6 +8,9 @@
          A 404 is expected there and in dev; the code falls back to WARP
          auto-detection when window.DOTFILES_PROFILE is undefined. -->
     <script src="./profile.js"></script>
+    <link rel="stylesheet" href="./panel-help.css" />
+    <script src="./panel-help.js"></script>
+    <script src="./task-host.js"></script>
     <script
       src="https://unpkg.com/@babel/standalone@7.25.6/babel.min.js"
       integrity="sha256-aS0B0wnsaDByLfE16h4MDCP1fQFccysd1YWOcV+gbBo="
@@ -224,33 +227,40 @@
       const SPARK_W = 44;
       const SPARK_H = 14;
 
-      function Sparkline({ reading, color, gradId }) {
+      function Sparkline({ reading, color, tick }) {
         const [samples, setSamples] = useState([]);
         useEffect(() => {
           if (reading.usage == null) return;
-          setSamples(prev => [...prev, reading.usage].slice(-SPARK_SAMPLES));
+          const sample = { tick: Math.floor(performance.now() / statsInterval), value: reading.usage };
+          const limit = SPARK_SAMPLES * statsInterval / 1000 + 2;
+          setSamples(prev => [...prev, sample].slice(-limit));
         }, [reading]);
 
-        if (samples.length < 2) return null;
-
-        const pts = samples.map((v, i) => {
-          const x = (i / (SPARK_SAMPLES - 1)) * SPARK_W;
-          const y = SPARK_H - (Math.min(100, Math.max(0, v)) / 100) * SPARK_H;
+        const point = (value, slot) => {
+          const x = slot / (SPARK_SAMPLES - 1) * SPARK_W;
+          const y = SPARK_H - Math.min(100, Math.max(0, value)) / 100 * SPARK_H;
           return `${x.toFixed(1)},${y.toFixed(1)}`;
-        });
-        const line = `M ${pts.join(' L ')}`;
-        const area = `M ${pts[0].split(',')[0]},${SPARK_H} L ${pts.join(' L ')} L ${SPARK_W},${SPARK_H} Z`;
+        };
 
+        // Only draw closed sampling intervals, so staggered provider events cannot move an existing point.
+        const first = tick - SPARK_SAMPLES;
+        const slots = new Map();
+        for (const sample of samples) {
+          if (sample.tick < tick) slots.set(sample.tick, sample.value);
+        }
+        const pts = [];
+        let previous;
+        for (const [at, value] of slots) {
+          if (at >= first) {
+            if (!pts.length && previous && at > first) pts.push(previous);
+            pts.push(point(value, at - first));
+          }
+          previous = point(value, at - first);
+        }
+        if (!pts.length) return null;
         return (
-          <svg className="sparkline" viewBox={`0 0 ${SPARK_W} ${SPARK_H}`} preserveAspectRatio="none">
-            <defs>
-              <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%"  stopColor={color} stopOpacity="0.55" />
-                <stop offset="100%" stopColor={color} stopOpacity="0" />
-              </linearGradient>
-            </defs>
-            <path d={area} fill={`url(#${gradId})`} />
-            <path d={line} fill="none" stroke={color} strokeWidth="1" strokeLinejoin="round" strokeLinecap="round" />
+          <svg className="usage-history" viewBox={`0 -1 ${SPARK_W} ${SPARK_H + 2}`} preserveAspectRatio="none" aria-hidden="true">
+            <path d={`M ${pts.join(' L ')} H ${SPARK_W}`} fill="none" stroke={color} strokeWidth="1.2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
           </svg>
         );
       }
@@ -261,19 +271,17 @@
         GPU: 'rgb(212, 162, 255)',
       };
 
-      function UsageStat({ name, reading, children }) {
+      function UsageStat({ name, reading, children, tick }) {
         if (!reading) return null;
         const percent = Math.round(reading.usage);
-        let color = baseUsageColors[name];
-        if (percent >= 90) color = 'rgb(255, 120, 120)';
-        else if (percent >= 75) color = 'rgb(255, 170, 100)';
-        else if (percent >= 50) color = 'rgb(230, 210, 120)';
-
+        const color = baseUsageColors[name];
         return (
-          <span className={`stat compact usage${name === 'CPU' ? ' divider-left' : ''}`} title={name} style={{ color }}>
-            {children}
+          <span className="stat compact usage" style={{ color }}>
+            <span className="usage-symbol" role="img" aria-label={name === 'Memory' ? 'RAM' : name}>
+              {children}
+            </span>
             <span className="metric">{percent}%</span>
-            <Sparkline reading={reading} color={name === 'GPU' ? baseUsageColors.GPU : color} gradId={`sp-${name}`} />
+            <Sparkline tick={tick} reading={reading} color={color} />
           </span>
         );
       }
@@ -615,34 +623,43 @@
       }
 
       function useHoverPanel() {
-        const [visible, setVisible] = useState(false);
+        const [active, setActive] = useState(null);
         const [left, setLeft] = useState(0);
         const trigger = useRef(null);
         const panel = useRef(null);
-        const wanted = useRef(false);
+        const taskTrigger = useRef(null);
+        const taskPanel = useRef(null);
+        const shown = useRef(null);
+        const wanted = useRef(null);
         const base = useRef(null);
         const queue = useRef(Promise.resolve());
         const timer = useRef(null);
 
         const apply = useCallback(async () => {
           const win = zebar.currentWidget().window;
-          if (wanted.current && !base.current && panel.current && trigger.current) {
-            if (await isHeld(PIN_LOCK)) { wanted.current = false; return; }
-            const box = trigger.current.getBoundingClientRect();
-            const { offsetWidth: w, offsetHeight: h, offsetTop: top } = panel.current;
-            const size = await win.tauri.innerSize();
-            base.current = { type: 'Physical', width: size.width, height: size.height };
-            setLeft(Math.max(8, Math.min(box.left + box.width / 2 - w / 2, window.innerWidth - w - 8)));
-            await win.tauri.setSize({ ...base.current, height: Math.ceil((top + h + 8) * window.devicePixelRatio) });
+          let target = wanted.current;
+          if (target === shown.current) return;
+          if (target === 'market' && await isHeld(PIN_LOCK)) target = null;
+          if (target) {
+            const box = (target === 'market' ? trigger : taskTrigger).current?.getBoundingClientRect();
+            const el = (target === 'market' ? panel : taskPanel).current;
+            if (!el || !box) return;
+            if (!base.current) {
+              const size = await win.tauri.innerSize();
+              base.current = { type: 'Physical', width: size.width, height: size.height };
+            }
+            if (target === 'tasks') el.style.maxHeight = Math.max(1, window.screen.availHeight - el.offsetTop - 16) + 'px';
+            setLeft(Math.max(8, Math.min(box.left + box.width / 2 - el.offsetWidth / 2, window.innerWidth - el.offsetWidth - 8)));
+            await win.tauri.setSize({ ...base.current, height: Math.ceil((el.offsetTop + el.offsetHeight + 8) * window.devicePixelRatio) });
             await win.setZOrder('top_most');
-            setVisible(true);
-          } else if (!wanted.current && base.current) {
-            setVisible(false);
-            const restore = base.current;
+          } else if (base.current) {
+            setActive(null);
             await win.setZOrder('normal').catch(() => {});
-            await win.tauri.setSize(restore);
+            await win.tauri.setSize(base.current);
             base.current = null;
           }
+          shown.current = target;
+          setActive(target);
         }, []);
 
         const holding = useRef(false);
@@ -652,18 +669,22 @@
           timer.current = setTimeout(() => {
             wanted.current = open;
             queue.current = queue.current.then(apply).catch(() => {
-              wanted.current = false;
+              wanted.current = null;
               if (!base.current) return;
-              setVisible(false);
+              shown.current = null;
+              setActive(null);
               return zebar.currentWidget().window.tauri.setSize(base.current)
                 .then(() => { base.current = null; }).catch(() => {});
             });
           }, delay);
         }, [apply]);
 
-        const enter = useCallback(() => request(true, HOVER_OPEN_MS), [request]);
-        const leave = useCallback(() => request(false, HOVER_CLOSE_MS), [request]);
-        const show = useCallback(() => request(true, 0), [request]);
+        const enter = useCallback(() => request('market', HOVER_OPEN_MS), [request]);
+        const leave = useCallback(() => request(null, HOVER_CLOSE_MS), [request]);
+        const show = useCallback(() => request('market', 0), [request]);
+        const enterTasks = useCallback(() => request('tasks', HOVER_OPEN_MS), [request]);
+        const showTasks = useCallback(() => request('tasks', 0), [request]);
+        const close = useCallback(() => request(null, 0), [request]);
         const pin = useCallback(async () => {
           const box = panel.current.getBoundingClientRect();
           const at = await zebar.currentWidget().window.tauri.outerPosition();
@@ -683,11 +704,10 @@
           } finally {
             channel.close();
             holding.current = false;
-            request(false, 60);
+            request(null, 60);
           }
         }, [request]);
         useEffect(() => {
-          const close = () => request(false, 0);
           const onKey = e => { if (e.key === 'Escape') close(); };
           window.addEventListener('keydown', onKey);
           document.documentElement.addEventListener('pointerleave', leave);
@@ -696,8 +716,9 @@
             window.removeEventListener('keydown', onKey);
             document.documentElement.removeEventListener('pointerleave', leave);
           };
-        }, [request, leave]);
-        return { visible, left, trigger, panel, enter, leave, show, pin };
+        }, [close, leave]);
+        return { visible: active === 'market', tasksVisible: active === 'tasks', left, trigger, panel,
+          taskTrigger, taskPanel, enter, leave, show, pin, enterTasks, showTasks, close };
       }
 
       const NAMES = { fear: '공포', crowd: '쏠림', orbit: '궤도' };
@@ -1775,43 +1796,24 @@
         'BTC-USD': ['비트코인', '하루 24시간, 주말에도 거래됩니다.', '위험을 감수하는 분위기를 엿볼 수 있지만, 주식보다 훨씬 크게 출렁입니다.'],
       };
 
-      const HELP_ICON_MS = 150;
-      const HELP_NAME_MS = 200;
       const HelpContext = React.createContext(null);
 
       function useHelp() {
         const [help, setHelp] = useState(null);
-        const timer = useRef(null);
-        const api = useMemo(() => {
-          const show = next => { clearTimeout(timer.current); setHelp(next); };
-          return {
-            open: (id, el) => show({ id, el }),
-            close: () => show(null),
-            rest: (id, el, ms) => {
-              clearTimeout(timer.current);
-              timer.current = setTimeout(() => { if (el.isConnected) show({ id, el }); }, ms);
-            },
-          };
-        }, []);
+        const api = useMemo(() => window.panelHelp.controller(setHelp), []);
         useEffect(() => api.close, [api]);
         return [help, api];
       }
 
       function Help({ id, children }) {
         const [help, api] = React.useContext(HelpContext);
-        const open = help?.id === id;
-        const enter = e => api.rest(id, e.currentTarget, children ? HELP_NAME_MS : HELP_ICON_MS);
         return (
           <button
             className={children ? 'mk-help-name' : 'mk-help-icon'}
             aria-label={children ? undefined : '설명'}
             aria-haspopup="dialog"
-            aria-expanded={open}
-            onPointerEnter={enter}
-            onPointerLeave={api.close}
-            onFocus={e => { if (e.currentTarget.matches(':focus-visible')) enter(e); }}
-            onBlur={api.close}
-            onClick={e => api.open(id, e.currentTarget)}
+            aria-expanded={help?.id === id}
+            {...api.trigger(id, Boolean(children))}
           >
             {children ?? '?'}
           </button>
@@ -1845,16 +1847,9 @@
           : HELP[help.id];
         useEffect(() => {
           const root = panel.current;
-          const host = root.getBoundingClientRect();
-          const topOf = el => el.getBoundingClientRect().top - host.top;
-          const { offsetHeight: h, offsetWidth: w } = card.current;
           const { el } = help;
-          const column = el.closest('.mk-cols > div');
-          const right = column ? !column.previousElementSibling : el.getBoundingClientRect().left - host.left > host.width / 2;
-          const start = column
-            ? Math.max(topOf(el) - 12, topOf(column))
-            : topOf(root.querySelector('.mk-big .mk-plot') ?? root.querySelector(right ? '.mk-chart.orbit' : '.mk-chart'));
-          setSpot({ top: Math.max(12, Math.min(start, host.height - h - 12)), left: right ? host.width - w - 12 : 12 });
+          setSpot(window.panelHelp.position(root, card.current, el, el.closest('.mk-cols > div'),
+            right => root.querySelector('.mk-big .mk-plot') ?? root.querySelector(right ? '.mk-chart.orbit' : '.mk-chart')));
         }, [help, panel]);
         const now = entry.now?.(context);
         return (
@@ -2135,6 +2130,35 @@
         );
       }
 
+      function TaskView({ host, open, close, enter, leave }) {
+        const iframe = useRef(null);
+        const inner = useRef(null);
+        const shown = useRef(open);
+        shown.current = open;
+        useEffect(() => {
+          const win = iframe.current;
+          const key = e => { if (e.key === 'Escape' && !win.contentDocument?.querySelector('dialog[open]')) close(); };
+          const ready = () => {
+            const next = win.contentWindow;
+            if (!next?.taskUpdate || inner.current === next) return;
+            inner.current = next;
+            if (shown.current) host.connect(next);
+            next.addEventListener('keydown', key);
+            next.document.documentElement.addEventListener('pointerenter', enter);
+            next.document.documentElement.addEventListener('pointerleave', leave);
+          };
+          win.addEventListener('load', ready);
+          ready();
+          return () => { win.removeEventListener('load', ready); host.visible(false); };
+        }, [host, close, enter, leave]);
+        useEffect(() => {
+          host.visible(open);
+          if (open && inner.current) host.connect(inner.current);
+          if (!open) inner.current?.document.activeElement?.blur();
+        }, [host, open]);
+        return <iframe title="시스템 활동 및 프로세스" ref={iframe} src="./task-monitor.html" />;
+      }
+
       function App() {
         const [out, setOut] = useState(providers.outputMap);
         useEffect(() => {
@@ -2150,10 +2174,14 @@
           return () => { clearTimeout(id); if (typeof unsub === 'function') unsub(); };
         }, []);
         const gpu = useGpu();
+        const usageTick = Math.floor(performance.now() / statsInterval);
         useWallpaperPalette();
         const quotes = useJson('./quotes.json', QUOTES_POLL_MS);
         const market = useJson('./market.json', MARKET_POLL_MS, quotes?.market);
         const hover = useHoverPanel();
+        const host = useMemo(() => window.taskMonitorHost ||= startTaskHost(zebar, invoke), []);
+        const tasksMounted = useRef(false);
+        if (hover.tasksVisible) tasksMounted.current = true;
         const held = useRef(null);
         if (hover.visible || !held.current) held.current = quotes;
         const [items, toggleItem] = useBarItems();
@@ -2234,22 +2262,28 @@
               {out.cpu && <RunCat cpuUsage={out.cpu.usage} />}
               {market && <MarketBoundary key={market.generated}><MarketStat market={market} quotes={quotes} items={items} triggerRef={hover.trigger} open={hover.visible} onEnter={hover.enter} onLeave={hover.leave} onClick={hover.show} /></MarketBoundary>}
               <ImeBadge />
-              <UsageStat name="CPU" reading={out.cpu}>
-                <i className="nf nf-oct-cpu"></i>
-              </UsageStat>
-              <UsageStat name="Memory" reading={out.memory}>
-                <i className="nf nf-fae-chip"></i>
-              </UsageStat>
-              <UsageStat name="GPU" reading={gpu}>
-                <svg width="17" height="13" viewBox="0 0 24 18" fill="currentColor" aria-hidden="true">
-                  <path d="M1 1h3v2h17a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H4v2H2V3H1Z
-                           M12 8.5a3.5 3.5 0 1 0-7 0 3.5 3.5 0 0 0 7 0
-                           M21 8.5a3.5 3.5 0 1 0-7 0 3.5 3.5 0 0 0 7 0" fillRule="evenodd" />
-                  <path id="gpu-fan" d="M8.5 8.5Q6 8 7 6q2-1 1.5 2.5Q10 6.5 11 8.5q0 2-2.5 0Q9.5 11 7.5 11q-1.5-1 1-2.5Z" />
-                  <use href="#gpu-fan" x="9" />
-                  <path d="M6 15h3v2H6zm4 0h7v2h-7z" />
-                </svg>
-              </UsageStat>
+              {(out.cpu || out.memory || gpu) && (
+                <button ref={hover.taskTrigger} className="usage-group divider-left" aria-label="작업 관리자"
+                  aria-expanded={hover.tasksVisible} aria-controls="task-panel" onPointerEnter={hover.enterTasks}
+                  onPointerLeave={hover.leave} onClick={hover.showTasks}>
+                  <UsageStat tick={usageTick} name="CPU" reading={out.cpu}>
+                    <i className="nf nf-oct-cpu"></i>
+                  </UsageStat>
+                  <UsageStat tick={usageTick} name="Memory" reading={out.memory}>
+                    <i className="nf nf-fae-chip"></i>
+                  </UsageStat>
+                  <UsageStat tick={usageTick} name="GPU" reading={gpu}>
+                    <svg width="17" height="13" viewBox="0 0 24 18" fill="currentColor" aria-hidden="true">
+                      <path d="M1 1h3v2h17a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H4v2H2V3H1Z
+                               M12 8.5a3.5 3.5 0 1 0-7 0 3.5 3.5 0 0 0 7 0
+                               M21 8.5a3.5 3.5 0 1 0-7 0 3.5 3.5 0 0 0 7 0" fillRule="evenodd" />
+                      <path id="gpu-fan" d="M8.5 8.5Q6 8 7 6q2-1 1.5 2.5Q10 6.5 11 8.5q0 2-2.5 0Q9.5 11 7.5 11q-1.5-1 1-2.5Z" />
+                      <use href="#gpu-fan" x="9" />
+                      <path d="M6 15h3v2H6zm4 0h7v2h-7z" />
+                    </svg>
+                  </UsageStat>
+                </button>
+              )}
               {out.network && (
                 <span className="stat network">
                   <i className={networkIcon(out.network)}></i>
@@ -2305,6 +2339,11 @@
               {out.date && <span className="clock">{out.date.formatted}</span>}
             </div>
           </div>
+          <section id="task-panel" ref={hover.taskPanel} aria-label="작업 관리자" aria-hidden={!hover.tasksVisible}
+            className={`mk-panel task-panel ${hover.tasksVisible ? 'open' : ''}`} style={{ left: hover.left }}
+            onPointerEnter={hover.enterTasks} onPointerLeave={hover.leave}>
+            {tasksMounted.current && <TaskView host={host} open={hover.tasksVisible} close={hover.close} enter={hover.showTasks} leave={hover.leave} />}
+          </section>
           {market && (
             <MarketBoundary key={market.generated}>
               <MarketPanel

@@ -1,0 +1,243 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Management;
+using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
+
+public sealed class TaskWindows {
+    private class Meta {
+        public long perfBirth;
+        public string birth, group, path, project;
+        public bool sessionZero;
+    }
+    private readonly PerformanceCounterCategory processes = new PerformanceCounterCategory("Process");
+    private readonly PerformanceCounterCategory mem = new PerformanceCounterCategory("Memory");
+    private readonly PerformanceCounterCategory processor = new PerformanceCounterCategory("Processor");
+    private readonly PerformanceCounterCategory disk = new PerformanceCounterCategory("PhysicalDisk");
+    private readonly PerformanceCounterCategory gpu = new PerformanceCounterCategory("GPU Engine");
+    private readonly HashSet<string> excludedGpu;
+    private readonly Dictionary<int, Meta> meta = new Dictionary<int, Meta>();
+    private readonly Dictionary<string,string> icons = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string,string> freshIcons = new Dictionary<string,string>();
+    private readonly long totalMemory;
+    private readonly int cores = Environment.ProcessorCount;
+    private readonly Stopwatch clock = Stopwatch.StartNew();
+    private readonly Queue<Tuple<double,Dictionary<string,CounterSample>,Dictionary<string,CounterSample>>> history = new Queue<Tuple<double,Dictionary<string,CounterSample>,Dictionary<string,CounterSample>>>();
+    private readonly Dictionary<string,CounterSample> prev = new Dictionary<string,CounterSample>();
+    private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 16777216 };
+    private Dictionary<int,string> titles = new Dictionary<int,string>();
+    private double lastTitles = -30, networkTime, lastNic = -30, lastPorts = -30;
+    private Dictionary<int,SortedSet<int>> listening = new Dictionary<int,SortedSet<int>>();
+    private NetworkInterface nic;
+    private long rx,tx;
+    private const double GiB = 1073741824.0;
+    private delegate bool EnumWindow(IntPtr handle, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindow cb, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd,StringBuilder text,int size);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd,out int pid);
+    [DllImport("kernel32.dll")] private static extern bool IsProcessCritical(IntPtr handle,out bool critical);
+    [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("iphlpapi.dll")] private static extern uint GetExtendedTcpTable(IntPtr table,ref int size,bool order,int family,int tableClass,uint reserved);
+    [DllImport("kernel32.dll")] private static extern bool GetProcessTimes(IntPtr h,out long created,out long ended,out long kernel,out long user);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr h,int flags,StringBuilder path,ref int size);
+    [DllImport("kernel32.dll")] private static extern bool ProcessIdToSessionId(int pid,out int session);
+    private readonly Regex gpuName = new Regex(@"^pid_(\d+)_((luid_\w+?)_phys_\d+_eng_\d+)_",RegexOptions.Compiled|RegexOptions.IgnoreCase);
+    public TaskWindows(long bytes,string[] ignored) {totalMemory=bytes;excludedGpu=new HashSet<string>(ignored,StringComparer.OrdinalIgnoreCase);}
+    private static double? Delta(CounterSample a,CounterSample b) {
+        if(b.TimeStamp100nSec<=a.TimeStamp100nSec)return null;
+        return Math.Max(0,CounterSample.Calculate(a,b));
+    }
+    private double? Rate(string key,CounterSample sample) {
+        CounterSample old; double? value=prev.TryGetValue(key,out old)?Delta(old,sample):null;
+        prev[key]=sample;return value;
+    }
+    private static long MemoryValue(InstanceDataCollectionCollection data,string key) {
+        foreach(InstanceData inst in data[key].Values)return inst.RawValue;
+        return 0;
+    }
+    private void ReadTitles() {
+        titles.Clear();
+        EnumWindows(delegate(IntPtr h,IntPtr unused){
+            if(IsWindowVisible(h)){
+                var title=new StringBuilder(300);
+                if(GetWindowText(h,title,title.Capacity)>0){int id;GetWindowThreadProcessId(h,out id);if(!titles.ContainsKey(id))titles[id]=title.ToString();}
+            }
+            return true;
+        },IntPtr.Zero);
+    }
+    private void ReadPorts() {
+        var next=new Dictionary<int,SortedSet<int>>();
+        foreach(var f in new[]{new{family=2,row=24,port=8,pid=20},new{family=23,row=56,port=20,pid=52}}){
+            for(int attempt=0;attempt<3;attempt++){
+                int size=0;GetExtendedTcpTable(IntPtr.Zero,ref size,false,f.family,3,0);
+                if(size<=0)break;
+                var buffer=Marshal.AllocHGlobal(size);
+                try{
+                    if(GetExtendedTcpTable(buffer,ref size,false,f.family,3,0)!=0)continue;
+                    int count=Marshal.ReadInt32(buffer);
+                    for(int i=0;i<count;i++){
+                        var row=IntPtr.Add(buffer,4+i*f.row);
+                        int raw=Marshal.ReadInt32(row,f.port),pid=Marshal.ReadInt32(row,f.pid);
+                        SortedSet<int> set;if(!next.TryGetValue(pid,out set))next[pid]=set=new SortedSet<int>();
+                        set.Add(((raw&0xFF)<<8)|((raw>>8)&0xFF));
+                    }
+                    break;
+                }finally{Marshal.FreeHGlobal(buffer);}
+            }
+        }
+        listening=next;
+    }
+    private static readonly Regex absolutePath=new Regex(@"(?i)(?:[a-z]:|\\\\)[^""\s;]+",RegexOptions.Compiled);
+    private static readonly Regex wslHome=new Regex(@"(?i)^\\\\wsl(?:\.localhost|\$)\\[^\\]+\\home\\[^\\]+",RegexOptions.Compiled);
+    private static readonly string[] markers={"package.json","pyproject.toml","Cargo.toml","go.mod","pom.xml","build.gradle","build.gradle.kts","settings.gradle","settings.gradle.kts"};
+    private static readonly HashSet<string> vendored=new HashSet<string>(new[]{"node_modules","site-packages",".gradle",".m2",".cargo",".cache"},StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string,Tuple<int,string>> projects=new Dictionary<string,Tuple<int,string>>(StringComparer.OrdinalIgnoreCase);
+    private static bool IsRepo(string dir){string git=Path.Combine(dir,".git");return Directory.Exists(git)||File.Exists(git);}
+    private static string ProjectName(string dir,string home){
+        var parts=dir.StartsWith(home+"\\",StringComparison.OrdinalIgnoreCase)?dir.Substring(home.Length+1).Split('\\'):new string[0];
+        return parts.Length>=3?parts[parts.Length-2]+" / "+parts[parts.Length-1]:Path.GetFileName(dir);
+    }
+    private static Tuple<int,string> FindProject(string path){
+        var wsl=wslHome.Match(path);
+        string home=(wsl.Success?wsl.Value:Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)).TrimEnd('\\'),marked=null;
+        for(var dir=path;!String.IsNullOrEmpty(dir);dir=Path.GetDirectoryName(dir)){
+            if(String.Equals(dir.TrimEnd('\\'),home,StringComparison.OrdinalIgnoreCase))break;
+            if(IsRepo(dir))return Tuple.Create(0,ProjectName(dir,home));
+            if(marked==null&&!dir.Split('\\').Any(vendored.Contains)&&markers.Any(m=>File.Exists(Path.Combine(dir,m))))marked=dir;
+        }
+        return marked==null?null:Tuple.Create(1,ProjectName(marked,home));
+    }
+    private static string ProjectLabel(string cmd){
+        if(projects.Count>4096)projects.Clear();
+        Tuple<int,string> best=null;
+        foreach(Match match in absolutePath.Matches(cmd??"").Cast<Match>().Take(8)){
+            string path=match.Value.Replace('/','\\').TrimEnd('\\');
+            Tuple<int,string> found;
+            if(!projects.TryGetValue(path,out found)){
+                try{found=FindProject(path);}catch{found=null;}
+                projects[path]=found;
+            }
+            if(found!=null&&(best==null||found.Item1<best.Item1))best=found;
+            if(best!=null&&best.Item1==0)break;
+        }
+        return best==null?"":best.Item2;
+    }
+    private Meta NewMeta(int id,long perfBirth,string name) {
+        var m=new Meta{perfBirth=perfBirth,birth="",group=name+"#"+id,path="",project=""};
+        int session;if(ProcessIdToSessionId(id,out session))m.sessionZero=session==0;
+        var h=OpenProcess(0x1000,false,id);
+        if(h!=IntPtr.Zero)try{
+            long created,ended,kernel,user;
+            if(GetProcessTimes(h,out created,out ended,out kernel,out user))m.birth=created.ToString(CultureInfo.InvariantCulture);
+            int size=1024;var path=new StringBuilder(size);
+            if(QueryFullProcessImageName(h,0,path,ref size))m.path=path.ToString();
+        }finally{CloseHandle(h);}
+        if(m.path.Length>0&&!Regex.IsMatch(name,@"^(svchost|dllhost|rundll32|msedgewebview2|javaw?|node|codex|claude)$",RegexOptions.IgnoreCase))m.group=m.path;
+        if(Regex.IsMatch(name,@"^(javaw?|node|codex|claude)$",RegexOptions.IgnoreCase)){
+            try {using(var q=new ManagementObjectSearcher("SELECT CommandLine FROM Win32_Process WHERE ProcessId="+id))
+                using(var list=q.Get()){foreach(ManagementObject item in list){using(item){
+                    var cmd=Convert.ToString(item["CommandLine"]);
+                    m.project=ProjectLabel(cmd);
+                    if(m.project.Length==0){var jar=Regex.Match(cmd,@"(?i)-jar\s+""?([^""]+?\.jar)\b");if(jar.Success)m.project=Path.GetFileName(jar.Groups[1].Value);}
+                }}}
+            }catch{}
+        }
+        return m;
+    }
+    private void IconFor(string path){
+        if(path.Length==0||icons.ContainsKey(path))return;
+        string png=null;
+        try {using(var ico=Icon.ExtractAssociatedIcon(path))if(ico!=null)using(var bmp=ico.ToBitmap())using(var stream=new MemoryStream()){
+            bmp.Save(stream,ImageFormat.Png);png=Convert.ToBase64String(stream.ToArray());
+        }}catch{}
+        icons[path]=png;if(png!=null)freshIcons[path]=png;
+    }
+    public string Control(int pid,string birth,string action){
+        Meta m;
+        if(pid<=4||!meta.TryGetValue(pid,out m)||String.IsNullOrEmpty(birth)||birth!=m.birth)throw new InvalidOperationException("Process changed");
+        Process found;
+        try{found=Process.GetProcessById(pid);}catch(ArgumentException){throw new InvalidOperationException("Process changed");}
+        using(var p=found){
+            var handle=p.Handle;
+            if(p.StartTime.ToUniversalTime().ToFileTimeUtc().ToString()!=birth)throw new InvalidOperationException("Process changed");
+            if(action=="close"){if(!p.CloseMainWindow())throw new InvalidOperationException("No closable window");}
+            else if(action=="kill"){bool critical;if(!IsProcessCritical(handle,out critical)||critical)throw new InvalidOperationException("Protected process");p.Kill();}
+            else throw new ArgumentException("Unknown action");
+        }return "ok";
+    }
+    public string Sample(bool full){
+        var now=clock.Elapsed.TotalSeconds;
+        if(now-lastTitles>(full?2:8)){ReadTitles();lastTitles=now;}
+        if(now-lastPorts>(full?2:8)){try{ReadPorts();}catch{}lastPorts=now;}
+        var data=processes.ReadCategory();
+        var ids=data["ID Process"];var times=data["% Processor Time"];var births=data["Elapsed Time"];var ram=data["Working Set - Private"];
+        var current=new Dictionary<string,CounterSample>();var graphics=new Dictionary<string,CounterSample>();
+        var byPid=new Dictionary<int,double>();var byEngine=new Dictionary<string,double>();
+        var gpuPrev=history.Count==0?null:history.Last().Item3;
+        while(history.Count>1 && now-history.ElementAt(1).Item1>=5)history.Dequeue();
+        var older=history.Count==0?null:history.Peek();
+        bool gpuOk=false;
+        try{
+            var g=gpu.ReadCategory()["Utilization Percentage"];
+            foreach(InstanceData inst in g.Values){
+                var match=gpuName.Match(inst.InstanceName);if(!match.Success||excludedGpu.Contains(match.Groups[3].Value))continue;
+                graphics[inst.InstanceName]=inst.Sample;
+                CounterSample old; int id=Int32.Parse(match.Groups[1].Value);
+                if(older!=null && older.Item3.TryGetValue(inst.InstanceName,out old) || gpuPrev!=null && gpuPrev.TryGetValue(inst.InstanceName,out old)){
+                    double v=Delta(old,inst.Sample)??0;double former;byPid.TryGetValue(id,out former);byPid[id]=Math.Max(former,v);
+                }
+                if(gpuPrev!=null && gpuPrev.TryGetValue(inst.InstanceName,out old)){
+                    var k=match.Groups[2].Value;double sum;byEngine.TryGetValue(k,out sum);byEngine[k]=sum+(Delta(old,inst.Sample)??0);gpuOk=true;
+                }
+            }
+        }catch{}
+        var rows=new List<object[]>();var alive=new HashSet<int>();
+        foreach(InstanceData inst in ids.Values){
+            int id=(int)inst.RawValue;if(id<=0||inst.InstanceName=="_Total")continue;
+            string key=inst.InstanceName;long b=births[key].RawValue;
+            string identity=id+"/"+b;current[identity]=times[key].Sample;alive.Add(id);
+            Meta m;string name=Regex.Replace(key,@"#\d+$","");
+            if(!meta.TryGetValue(id,out m)||m.perfBirth!=b)meta[id]=m=NewMeta(id,b,name);
+            string title;titles.TryGetValue(id,out title);
+            CounterSample old;double? cpu=older!=null&&older.Item2.TryGetValue(identity,out old)?Delta(old,times[key].Sample)/cores:null;
+            double value;double? pg=byPid.TryGetValue(id,out value)?Math.Min(100,value):gpuOk?(double?)0:null;
+            string kind=title!=null?"app":m.sessionZero?"system":"background";
+            SortedSet<int> ports;listening.TryGetValue(id,out ports);
+            rows.Add(new object[]{name,m.group,id,kind,cpu.HasValue?(double?)Math.Round(cpu.Value,2):null,ram[key].RawValue/GiB,pg.HasValue?(double?)Math.Round(pg.Value,1):null,m.birth,title,m.project,m.path,ports});
+        }
+        if(full){
+            var missing=rows.Where(r=>!icons.ContainsKey((string)r[10])&&((string)r[10]).Length>0)
+                .OrderByDescending(r=>Convert.ToDouble(r[5])+Convert.ToDouble(r[4])+Convert.ToDouble(r[6]))
+                .Select(r=>(string)r[10]).Distinct(StringComparer.OrdinalIgnoreCase).Take(5);
+            foreach(var path in missing.ToArray())IconFor(path);
+        }
+        foreach(var id in meta.Keys.Where(k=>!alive.Contains(k)).ToArray())meta.Remove(id);
+        history.Enqueue(Tuple.Create(now,current,graphics));
+        var memory=mem.ReadCategory();
+        double standby=MemoryValue(memory,"Standby Cache Core Bytes")+MemoryValue(memory,"Standby Cache Normal Priority Bytes")+MemoryValue(memory,"Standby Cache Reserve Bytes");
+        double mod=MemoryValue(memory,"Modified Page List Bytes"), free=MemoryValue(memory,"Free & Zero Page List Bytes");
+        var cpuSystem=Rate("cpu",processor.ReadCategory()["% Processor Time"]["_Total"].Sample);
+        double? read=null,write=null,received=null,sent=null;
+        try{var drives=disk.ReadCategory();read=Rate("read",drives["Disk Read Bytes/sec"]["_Total"].Sample);write=Rate("write",drives["Disk Write Bytes/sec"]["_Total"].Sample);}catch{}
+        try{
+            if(now-lastNic>10){var next=NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n=>n.OperationalStatus==OperationalStatus.Up && n.GetIPProperties().GatewayAddresses.Count>0);
+                if(nic==null||next==null||next.Id!=nic.Id)networkTime=0;nic=next;lastNic=now;}
+            if(nic!=null){var stats=nic.GetIPStatistics();if(networkTime>0&&now>networkTime){received=Math.Max(0,(stats.BytesReceived-rx)/(now-networkTime));sent=Math.Max(0,(stats.BytesSent-tx)/(now-networkTime));}
+                networkTime=now;rx=stats.BytesReceived;tx=stats.BytesSent;}
+        }catch{}
+        var packet=json.Serialize(new {rows=rows,icons=freshIcons,memory=new[]{Math.Max(0,totalMemory-standby-mod-free)/GiB,mod/GiB,standby/GiB,free/GiB},
+            sample=new double?[]{cpuSystem,gpuOk?(double?)Math.Min(100,byEngine.Values.Max()):null,received,sent,read,write}});
+        freshIcons.Clear();return packet;
+    }
+}

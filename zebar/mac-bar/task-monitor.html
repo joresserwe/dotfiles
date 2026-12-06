@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Zebar · 시스템 모니터</title>
+    <link rel="stylesheet" href="./task-monitor.css">
+    <link rel="stylesheet" href="./panel-help.css">
+  </head>
+  <body>
+    <main class="win">
+      <div class="layout">
+        <aside class="res">
+          <div class="ptop"><h2>시스템 활동</h2><span class="time">최근 사용량</span></div>
+          <div class="engines">
+            <button class="engine" data-k="4" title="CPU 사용량순으로 보기"><span class="ename">CPU</span><span class="value" id="cpuVal"></span><span id="cpuchart"></span></button>
+            <button class="engine" data-k="6" title="GPU 사용량순으로 보기"><span class="ename">GPU</span><span class="value" id="gpuVal"></span><span id="gpuchart"></span></button>
+          </div>
+          <button class="memory" data-k="5" title="메모리 사용량순으로 보기"><span class="memhead"><strong>메모리</strong><span class="memAmount" id="ramVal"></span></span><span class="seg" id="winSeg"></span><span class="legend" id="mem"></span></button>
+          <section class="wslmem" id="wslMemory" hidden aria-label="WSL 메모리"><div class="wheading"><strong>WSL 메모리</strong><output id="wUsage"></output></div><div class="wcap"><span>설정 한도 <b id="wLimit"></b></span><span class="vm" id="wHostLine" hidden title="vmmemWSL 개인 작업 집합 · Linux 페이지 캐시 포함">Windows 점유 <b id="wHost"></b> · CPU <b id="wCpu"></b></span></div><div id="wNumbers" hidden><div class="wtrack"><i id="wFill"></i></div><div class="wline"><span>사용 가능 <b id="wAvailable"></b></span><span>Linux 총량 <b id="wTotal"></b></span></div><div class="wline swap"><span>스왑 <b id="wSwap"></b></span></div></div></section>
+          <div class="io" id="io"></div>
+        </aside>
+        <section class="process">
+          <div class="ptop"><h2>프로세스<button class="mk-help-icon" id="criteriaHelp" type="button" aria-label="프로세스 표시 기준" aria-haspopup="dialog" aria-controls="criteria" aria-expanded="false">?</button><span class="count" id="count"></span></h2><label class="search"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 4 4"/></svg><input id="query" type="search" placeholder="이름 · 프로젝트 · PID · 포트" aria-label="프로세스 검색"></label></div>
+          <div class="tablewrap"><table aria-label="프로세스별 자원 사용량"><thead><tr><th scope="col">프로그램</th><th scope="col">프로젝트 · 창</th><th scope="col">PID</th><th scope="col">포트</th><th scope="col"><button data-sort="4">CPU</button></th><th scope="col"><button data-sort="5">메모리</button></th><th scope="col"><button data-sort="6">GPU</button></th></tr></thead><tbody><tr><td colspan="7" class="noresult">첫 측정 중…</td></tr></tbody></table></div>
+          <div class="ds"><div class="detail"><div class="selected"><div><div class="detailHeading"><div class="dname" id="dname"></div><span class="feedback" role="status"></span></div><div class="pid" id="pid"></div></div><div class="linuxActions" hidden><button id="copyLinux">PID 복사</button><button id="pauseLinux">일시정지</button><button data-signal="SIGTERM">종료</button><button class="kill" data-signal="SIGKILL">강제 종료</button></div><div class="actions"><button id="copy">PID 복사</button><button id="close">창 닫기</button><button id="kill" class="kill">강제 종료</button></div></div></div></div>
+        </section>
+      </div>
+      <div id="criteria" class="mk-help" role="dialog" aria-labelledby="criteriaTitle" hidden>
+        <header><strong id="criteriaTitle">표시 기준</strong></header>
+        <p>CPU 또는 GPU 1% 이상 · 메모리 256 MiB 이상<br>셋 중 하나만 충족해도 표시합니다.</p>
+        <p class="mk-help-note" id="wslRule" hidden>WSL은 96 MiB 이상 · 에이전트와 서버는 항상 표시</p>
+        <p class="mk-help-note">검색은 전체 프로세스를 대상으로 합니다.</p>
+      </div>
+      <div id="procHelp" class="mk-help" role="dialog" aria-labelledby="procHelpTitle" hidden>
+        <header><strong id="procHelpTitle"></strong></header>
+        <p id="procHelpBody"></p>
+        <div class="mk-help-now"><span>지금</span><p id="procHelpNow"></p></div>
+        <div class="mk-help-tip"><span>이렇게 보세요</span><p id="procHelpTip"></p></div>
+      </div>
+    </main>
+    <dialog id="linuxDlg">
+      <form method="dialog">
+        <h2></h2>
+        <p id="linuxTarget"></p>
+        <p id="confirmNote"></p>
+        <div class="btns"><button value="cancel" autofocus>취소</button><button value="ok">확인</button></div>
+      </form>
+    </dialog>
+    <script src="./panel-help.js"></script>
+    <script src="./task-monitor.js"></script>
+  </body>
+</html>
