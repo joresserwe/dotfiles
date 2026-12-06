@@ -11,6 +11,7 @@
     <link rel="stylesheet" href="./panel-help.css" />
     <script src="./panel-help.js"></script>
     <script src="./task-host.js"></script>
+    <script src="./runners.js"></script>
     <script
       src="https://unpkg.com/@babel/standalone@7.25.6/babel.min.js"
       integrity="sha256-aS0B0wnsaDByLfE16h4MDCP1fQFccysd1YWOcV+gbBo="
@@ -218,10 +219,6 @@
         }, [idsKey]);
         return dead;
       }
-
-      const CAT_FRAME_URLS = [0, 1, 2, 3, 4].map(
-        i => `https://cdn.jsdelivr.net/gh/Kyome22/menubar_runcat@master/resources/cat/png/${i}.png`
-      );
 
       const SPARK_SAMPLES = 30;
       const SPARK_W = 44;
@@ -535,15 +532,75 @@
       const CAT_MAX_FPS = SOFT_RENDER ? 10 : 30;
       const CAT_HUE_DEG_PER_MS = 0.12;
 
-      function RunCat({ cpuUsage }) {
+      const RUNNER_KEY = 'mac-bar.runner';
+
+      function useRunner() {
+        const read = () => {
+          try { return window.barRunners.get(localStorage.getItem(RUNNER_KEY)).id; } catch { return 'cat'; }
+        };
+        const [runner, setRunner] = useState(read);
+        useEffect(() => {
+          const sync = e => { if (e.key === RUNNER_KEY) setRunner(read()); };
+          window.addEventListener('storage', sync);
+          return () => window.removeEventListener('storage', sync);
+        }, []);
+        const choose = useCallback(id => {
+          setRunner(id);
+          try { localStorage.setItem(RUNNER_KEY, id); } catch {}
+        }, []);
+        return [runner, choose];
+      }
+
+      function useRunnerFrames(id) {
+        const [frames, setFrames] = useState(() => window.barRunners.frames(id));
+        useEffect(() => {
+          let alive = true;
+          setFrames(window.barRunners.frames(id));
+          window.barRunners.load(id).then(next => { if (alive) setFrames(next); });
+          return () => { alive = false; };
+        }, [id]);
+        return frames;
+      }
+
+      function RunnerSprite({ id, frame }) {
+        const runner = window.barRunners.get(id);
+        const frames = useRunnerFrames(id);
+        return <img className={runner.tint ? 'runcat' : 'runner-img'} alt=""
+          style={runner.tint ? { '--cat-hue': `${Math.round(performance.now() * CAT_HUE_DEG_PER_MS) % 360}deg` } : undefined}
+          src={frames[frame % frames.length]} />;
+      }
+
+      function RunnerPanel({ panelRef, open, left, runner, onChoose, onEnter, onLeave }) {
+        const [frame, setFrame] = useState(0);
+        const [opened, setOpened] = useState(open);
+        useEffect(() => {
+          if (!open) return;
+          setOpened(true);
+          const id = setInterval(() => setFrame(f => f + 1), 90);
+          return () => clearInterval(id);
+        }, [open]);
+        return (
+          <section id="runner-panel" ref={panelRef} aria-label="러너" aria-hidden={!open}
+            className={`mk-panel runner-panel ${open ? 'open' : ''}`} style={{ left }}
+            onPointerEnter={onEnter} onPointerLeave={onLeave}>
+            <div className="runner-head"><strong>러너</strong><span>CPU를 많이 쓸수록 빨리 움직여요</span></div>
+            <div className="runner-grid" role="radiogroup" aria-label="러너 선택">
+              {opened && window.barRunners.list.map(r => (
+                <button key={r.id} role="radio" aria-checked={r.id === runner} className="runner-option" onClick={() => onChoose(r.id)}>
+                  <RunnerSprite id={r.id} frame={frame} />
+                  <span>{r.name}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        );
+      }
+
+      function RunCat({ cpuUsage, runner, triggerRef, open, onEnter, onLeave, onClick }) {
         const [tick, setTick] = useState(0);
         const frameMs = useRef(0);
         const load = Math.min(100, Math.max(0, cpuUsage ?? 0)) / 100;
         frameMs.current = 1000 / (CAT_MIN_FPS + (CAT_MAX_FPS - CAT_MIN_FPS) * load);
-        useEffect(() => {
-          // Preload all frames once
-          CAT_FRAME_URLS.forEach(u => { const img = new Image(); img.src = u; });
-        }, []);
         useEffect(() => {
           let id;
           const step = () => {
@@ -553,8 +610,12 @@
           id = setTimeout(step, frameMs.current);
           return () => clearTimeout(id);
         }, []);
-        return <img className="runcat" style={{ '--cat-hue': `${Math.round(performance.now() * CAT_HUE_DEG_PER_MS) % 360}deg` }}
-          src={CAT_FRAME_URLS[tick % CAT_FRAME_URLS.length]} alt="" />;
+        return (
+          <button ref={triggerRef} className="runner-trigger" aria-label="러너 바꾸기" aria-expanded={open}
+            aria-controls="runner-panel" onPointerEnter={onEnter} onPointerLeave={onLeave} onClick={onClick}>
+            <RunnerSprite id={runner} frame={tick} />
+          </button>
+        );
       }
 
       const MARKET_POLL_MS = 10 * 60 * 1000;
@@ -629,6 +690,9 @@
         const panel = useRef(null);
         const taskTrigger = useRef(null);
         const taskPanel = useRef(null);
+        const runnerTrigger = useRef(null);
+        const runnerPanel = useRef(null);
+        const targets = { market: [trigger, panel], tasks: [taskTrigger, taskPanel], runner: [runnerTrigger, runnerPanel] };
         const shown = useRef(null);
         const wanted = useRef(null);
         const base = useRef(null);
@@ -641,8 +705,8 @@
           if (target === shown.current) return;
           if (target === 'market' && await isHeld(PIN_LOCK)) target = null;
           if (target) {
-            const box = (target === 'market' ? trigger : taskTrigger).current?.getBoundingClientRect();
-            const el = (target === 'market' ? panel : taskPanel).current;
+            const box = targets[target][0].current?.getBoundingClientRect();
+            const el = targets[target][1].current;
             if (!el || !box) return;
             if (!base.current) {
               const size = await win.tauri.innerSize();
@@ -684,6 +748,8 @@
         const show = useCallback(() => request('market', 0), [request]);
         const enterTasks = useCallback(() => request('tasks', HOVER_OPEN_MS), [request]);
         const showTasks = useCallback(() => request('tasks', 0), [request]);
+        const enterRunner = useCallback(() => request('runner', HOVER_OPEN_MS), [request]);
+        const showRunner = useCallback(() => request('runner', 0), [request]);
         const close = useCallback(() => request(null, 0), [request]);
         const pin = useCallback(async () => {
           const box = panel.current.getBoundingClientRect();
@@ -717,8 +783,8 @@
             document.documentElement.removeEventListener('pointerleave', leave);
           };
         }, [close, leave]);
-        return { visible: active === 'market', tasksVisible: active === 'tasks', left, trigger, panel,
-          taskTrigger, taskPanel, enter, leave, show, pin, enterTasks, showTasks, close };
+        return { visible: active === 'market', tasksVisible: active === 'tasks', runnerVisible: active === 'runner', left, trigger, panel,
+          taskTrigger, taskPanel, runnerTrigger, runnerPanel, enter, leave, show, pin, enterTasks, showTasks, enterRunner, showRunner, close };
       }
 
       const NAMES = { fear: '공포', crowd: '쏠림', orbit: '궤도' };
@@ -2180,6 +2246,7 @@
         const market = useJson('./market.json', MARKET_POLL_MS, quotes?.market);
         const hover = useHoverPanel();
         const host = useMemo(() => window.taskMonitorHost ||= startTaskHost(zebar, invoke), []);
+        const [runner, chooseRunner] = useRunner();
         const tasksMounted = useRef(false);
         if (hover.tasksVisible) tasksMounted.current = true;
         const held = useRef(null);
@@ -2259,7 +2326,8 @@
                   <span className="media-title">{out.media.currentSession.title}</span>
                 </button>
               )}
-              {out.cpu && <RunCat cpuUsage={out.cpu.usage} />}
+              {out.cpu && <RunCat cpuUsage={out.cpu.usage} runner={runner} triggerRef={hover.runnerTrigger} open={hover.runnerVisible}
+                onEnter={hover.enterRunner} onLeave={hover.leave} onClick={hover.showRunner} />}
               {market && <MarketBoundary key={market.generated}><MarketStat market={market} quotes={quotes} items={items} triggerRef={hover.trigger} open={hover.visible} onEnter={hover.enter} onLeave={hover.leave} onClick={hover.show} /></MarketBoundary>}
               <ImeBadge />
               {(out.cpu || out.memory || gpu) && (
@@ -2339,6 +2407,8 @@
               {out.date && <span className="clock">{out.date.formatted}</span>}
             </div>
           </div>
+          <RunnerPanel panelRef={hover.runnerPanel} open={hover.runnerVisible} left={hover.left} runner={runner}
+            onChoose={chooseRunner} onEnter={hover.showRunner} onLeave={hover.leave} />
           <section id="task-panel" ref={hover.taskPanel} aria-label="작업 관리자" aria-hidden={!hover.tasksVisible}
             className={`mk-panel task-panel ${hover.tasksVisible ? 'open' : ''}`} style={{ left: hover.left }}
             onPointerEnter={hover.enterTasks} onPointerLeave={hover.leave}>

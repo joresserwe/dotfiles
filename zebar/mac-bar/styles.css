@@ -238,6 +238,29 @@ i {
   vertical-align: middle;
   margin-right: -2px;
 }
+.runner-trigger { display: inline-flex; align-items: center; height: 24px; padding: 0 2px; border-radius: 4px; }
+.runner-trigger:hover, .runner-trigger[aria-expanded='true'] { background: rgb(255 255 255 / 6%); }
+.runner-img { height: 22px; width: auto; max-width: 64px; object-fit: contain; vertical-align: middle; }
+.mk-panel.runner-panel { width: 420px; }
+.runner-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }
+.runner-head strong { font-size: 14px; font-weight: 600; }
+.runner-head span { color: var(--fg-dim); font-size: 11px; }
+.runner-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+.runner-option {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: rgb(255 255 255 / 4%);
+}
+.runner-option:hover { background: rgb(255 255 255 / 8%); }
+.runner-option[aria-checked='true'] { border-color: rgb(255 255 255 / 35%); background: rgb(255 255 255 / 10%); }
+.runner-option .runcat { height: 34px; margin: 0; }
+.runner-option .runner-img { height: 38px; max-width: 100%; }
+.runner-option span { font-size: 11px; color: var(--fg); }
 .logo {
   font-size: 13px;
   color: var(--fg);
