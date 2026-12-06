@@ -15,6 +15,13 @@ let a = names[2], b = names[3]
 let prefs = UserDefaults(suiteName: "com.dotfiles.rustdesk-displays.test")!
 switch names[1] {
 case "check":
+    for count in [1, 2, 3] {
+        precondition(releaseAction(active: true, screenCount: count, uninstalling: false) == (count == 1 ? "remove" : "disable"))
+        precondition(releaseAction(active: false, screenCount: count, uninstalling: false) == nil)
+        for active in [true, false] {
+            precondition(releaseAction(active: active, screenCount: count, uninstalling: true) == "remove")
+        }
+    }
     let profiles = try saved("virtualDisplays", as: [Profile].self)
     let ids = try activeDisplays()
     for screen in NSScreen.screens {
@@ -22,6 +29,16 @@ case "check":
         precondition(ids.contains(n.uint32Value))
         if let profile = profiles.first(where: { $0.name == screen.localizedName }) {
             precondition(profile.matches(n.uint32Value))
+            let id = n.uint32Value
+            let mode = CGDisplayCopyDisplayMode(id)!
+            defer { prefs.removeObject(forKey: "lastMode." + a) }
+            precondition(creationSettings(a, state: prefs)["width"] == "1920")
+            rememberMode(mode, for: a, state: prefs)
+            let settings = creationSettings(a, state: prefs)
+            let scale = settings["hidpi"] == "true" ? 2 : 1
+            precondition(Int(settings["width"]!)! * scale == mode.pixelWidth)
+            precondition(Int(settings["height"]!)! * scale == mode.pixelHeight)
+            precondition(Double(settings["refresh"]!) == (mode.refreshRate > 0 ? mode.refreshRate : 60))
         }
     }
     if let p = profiles.first(where: { $0.name == primaryName }), p.matches(CGMainDisplayID()) {
@@ -41,6 +58,11 @@ case "inspect":
         print(screen.localizedName)
     }
 case "main": print(CGMainDisplayID())
+case "profile", "secondary-profile":
+    let name = names[1] == "profile" ? a : b
+    guard let p = try saved("virtualDisplays", as: [Profile].self).first(where: { $0.name == name }),
+          let serial = p.serial else { exit(1) }
+    print(serial)
 default: exit(2)
 }
 SWIFT
@@ -69,16 +91,23 @@ trap cleanup EXIT
 original=$(probe main)
 probe connected
 wait_for "$first" connected
+profile=$(probe profile)
 probe toggle
 wait_for "$first"$'\n'"$second"
+secondary_profile=$(probe secondary-profile)
 probe toggle
 wait_for "$first"
+[[ $(probe secondary-profile) == "$secondary_profile" ]]
+probe toggle
+wait_for "$first"$'\n'"$second"
 probe disconnected
 wait_for "" disconnected
+[[ $(probe profile) == "$profile" ]]
+[[ $(probe secondary-profile) == "$secondary_profile" ]]
 probe connected
 wait_for "$first" connected
+[[ $(probe profile) == "$profile" ]]
 probe disconnected
 wait_for "" disconnected
 [[ $(probe main) == "$original" ]]
-trap 'rm -rf "$build"' EXIT
 echo "Passed 4K primary creation, secondary on/off, disconnect, reconnect, and local main preservation."

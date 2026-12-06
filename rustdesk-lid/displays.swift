@@ -42,9 +42,21 @@ func request(_ action: String, _ items: [URLQueryItem]) throws {
 
 func byName(_ name: String) -> [URLQueryItem] { [URLQueryItem(name: "name", value: name)] }
 
-func create(_ name: String) throws {
-    let mode = [("width", "1920"), ("height", "1080"), ("refresh", "60"), ("hidpi", "true")]
-    try request("create", byName(name) + mode.map { URLQueryItem(name: $0.0, value: $0.1) })
+func rememberMode(_ mode: CGDisplayMode, for name: String, state: UserDefaults) {
+    let settings = ["width": String(mode.width), "height": String(mode.height),
+                    "refresh": String(mode.refreshRate > 0 ? mode.refreshRate : 60),
+                    "hidpi": String(mode.pixelWidth == 2 * mode.width)]
+    state.set(settings, forKey: "lastMode." + name)
+}
+
+func creationSettings(_ name: String, state: UserDefaults) -> [String: String] {
+    state.dictionary(forKey: "lastMode." + name) as? [String: String] ??
+        ["width": "1920", "height": "1080", "refresh": "60", "hidpi": "true"]
+}
+
+func create(_ name: String, state: UserDefaults = displayState) throws {
+    let settings = creationSettings(name, state: state)
+    try request("create", byName(name) + settings.map { URLQueryItem(name: $0.key, value: $0.value) })
 }
 
 func activeDisplays() throws -> [CGDirectDisplayID] {
@@ -119,7 +131,7 @@ func toggleSecondary(_ name: String, session: () throws -> Bool) throws {
         guard try session() else { return }
         let exists = try saved("virtualDisplays", as: [Profile].self).contains { $0.name == name }
         if enable && !exists { try create(name) }
-        else { try request(enable ? "enable" : "remove", byName(name)) }
+        else { try request(enable ? "enable" : "disable", byName(name)) }
         for _ in 0..<10 {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
             if try active() == enable {
@@ -131,9 +143,16 @@ func toggleSecondary(_ name: String, session: () throws -> Bool) throws {
     throw DisplayError.configuration
 }
 
+func releaseAction(active: Bool, screenCount: Int, uninstalling: Bool) -> String? {
+    // SimpleDisplay needs another active display to take over before it can disable the last one.
+    if uninstalling || (active && screenCount == 1) { return "remove" }
+    return active ? "disable" : nil
+}
+
 @discardableResult
 func reconcile(_ remote: Bool, primary: String = primaryName,
-               secondary: String = secondaryName, state: UserDefaults = displayState) throws -> Bool {
+               secondary: String = secondaryName, state: UserDefaults = displayState,
+               uninstalling: Bool = false) throws -> Bool {
     let screens = try activeDisplays()
     let profiles = try saved("virtualDisplays", as: [Profile].self)
     let mainProfile = profiles.first { $0.name == primary }
@@ -155,7 +174,7 @@ func reconcile(_ remote: Bool, primary: String = primaryName,
             return false
         }
         if mainProfile != nil { try request("enable", byName(primary)) }
-        else { try create(primary) }
+        else { try create(primary, state: state) }
         return true
     }
 
@@ -175,10 +194,22 @@ func reconcile(_ remote: Bool, primary: String = primaryName,
             ?? local.first(where: { CGDisplayIsBuiltin($0) != 0 }) ?? local.first {
         try setMain(target, screens: screens)
     }
-    // SimpleDisplay removes displays asynchronously. Let each topology change settle.
-    if extra != nil { try request("remove", byName(secondary)); return true }
-    if mainProfile != nil { try request("remove", byName(primary)); return true }
+    // SimpleDisplay changes displays asynchronously. Let each topology change settle.
+    for (profile, id) in [(extraProfile, extra), (mainProfile, main)] {
+        if let profile, let action = releaseAction(active: id != nil, screenCount: screens.count,
+                                                   uninstalling: uninstalling) {
+            if action == "remove", !uninstalling, let id {
+                guard let mode = CGDisplayCopyDisplayMode(id) else { throw DisplayError.configuration }
+                rememberMode(mode, for: profile.name, state: state)
+            }
+            try request(action, byName(profile.name))
+            return true
+        }
+    }
     state.removeObject(forKey: priorKey)
+    if uninstalling {
+        for name in [primary, secondary] { state.removeObject(forKey: "lastMode." + name) }
+    }
     return false
 }
 
@@ -239,7 +270,7 @@ do {
     case ["cleanup"]:
         if try consoleUser() {
             for _ in 0..<8 {
-                if try !reconcile(false) { exit(0) }
+                if try !reconcile(false, uninstalling: true) { exit(0) }
                 Thread.sleep(forTimeInterval: 1)
             }
             exit(1)

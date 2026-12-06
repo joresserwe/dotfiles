@@ -7,7 +7,14 @@ bin="$HOME/.local/bin/rustdesk-displays"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 
 unload() {
-    if launchctl print "$domain/$label" >/dev/null 2>&1; then launchctl bootout "$domain/$label"; fi
+    if ! launchctl print "$domain/$label" >/dev/null 2>&1; then return; fi
+    launchctl bootout "$domain/$label"
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if ! launchctl print "$domain/$label" >/dev/null 2>&1; then return; fi
+        sleep 0.5
+    done
+    echo "Display agent is still unloading: $domain/$label" >&2
+    return 1
 }
 
 case "${1:-}" in
