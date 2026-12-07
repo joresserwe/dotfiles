@@ -51,7 +51,7 @@ SetTimer(DbgLog.Bind("TICK"), 10000)
 ; Historically we respawned the whole process on a 30s timer for this; the
 ; respawn model hit integrity mismatches (Force couldn't reap a Higher-
 ; integrity predecessor), and a built-in API turns out to be enough.
-SetTimer(() => InstallKeybdHook(true, true), -5000)
+SetTimer(() => Rehook(), -5000)
 
 ; Reload signal for Hyper+C. ahk-reload.vbs touches the signal file; this
 ; timer polls for it and calls Reload() in-process. Using a signal file
@@ -77,7 +77,7 @@ SetTimer(CheckReloadSignal, 500)
 ; A liveness probe would have to inject a keystroke, and injected input resets
 ; the system idle timer — powering a blanked display back on and keeping the
 ; native display timeout from ever elapsing.
-SetTimer(() => GameForeground() || InstallKeybdHook(true, true), 60000)
+SetTimer(() => GameForeground() || Rehook(), 60000)
 
 ; --- Windows taskbar suppression ---------------------------------
 ; Hide Shell_TrayWnd (primary) + Shell_SecondaryTrayWnd (per extra monitor)
@@ -109,7 +109,7 @@ HideShellTaskbars()
 ; same signal so the same shell-settle race that motivates the 5s-post-init
 ; reinstall above also gets handled for mid-session Explorer restarts.
 OnMessage(DllCall("RegisterWindowMessage", "Str", "TaskbarCreated", "UInt"),
-    (*) => (HideShellTaskbars(), InstallKeybdHook(true, true)))
+    (*) => (HideShellTaskbars(), Rehook()))
 ; TaskbarCreated only covers RE-CREATION. Explorer also re-SHOWs the existing
 ; taskbar window without recreating it (attention flashes, focus changes,
 ; Start/Win interactions, monitor hotplug) — after that the SW_HIDE is undone
@@ -176,9 +176,10 @@ ReviveZebar() {
 ; that virtual code. Shift is kept OUT of hyper so `hyper+<k>` and
 ; `hyper+shift+<k>` are distinct bindings. F13 instead of LWin keeps the
 ; hyper chord Win-free (glazewm binds ctrl+alt+f13+<k>).
-global hanjaHeld := false, hyperMac := false
+global hanjaHeld := false, hyperMac := false, hyperStale := false
 *VK19:: {
-    global hanjaHeld, hyperMac
+    global hanjaHeld, hyperMac, hyperStale
+    hyperStale := false
     if !hanjaHeld
         hyperMac := MacRustDeskActive()
     hanjaHeld := true
@@ -191,8 +192,8 @@ global hanjaHeld := false, hyperMac := false
 *VK19 Up::HyperUp()
 
 HyperUp() {
-    global hanjaHeld, hyperMac
-    hanjaHeld := false
+    global hanjaHeld, hyperMac, hyperStale
+    hanjaHeld := false, hyperStale := false
     if hyperMac {
         hyperMac := false
         SendEvent("{Blind}{vkE8}{LCtrl up}{LAlt up}{LWin up}")
@@ -203,7 +204,7 @@ HyperUp() {
 
 HyperWatch() {
     static missed := 0
-    if !hanjaHeld || GetKeyState("VK19", "P")
+    if !hanjaHeld || hyperStale || GetKeyState("VK19", "P")
         return missed := 0
     if ++missed < 4
         return
@@ -212,6 +213,16 @@ HyperWatch() {
     HyperUp()
 }
 SetTimer(HyperWatch, 250)
+
+; Reinstalling the hook zeroes its physical key state, so a held Hyper reads
+; as released until VK19 auto-repeats again, which stops once Tab is pressed
+; (the picker over Tilon committed itself mid-cycle). Only a rehook for input
+; the hook missed may have swallowed the real release.
+Rehook(missed := false) {
+    global hyperStale
+    InstallKeybdHook(true, true)
+    hyperStale := hanjaHeld && !missed
+}
 
 SESSION_KEYS := "asdfghjkl"
 global sessPicking := false, sessForward := false, sessTrigger := "", sessSel := 1
@@ -399,7 +410,7 @@ SessionTrack(hwnd) {
         sessPrev := sessCur, sessCur := ctx
         if IsTilon(ctx)
             for delay in [150, 400, 1000, 2500]
-                SetTimer(() => InstallKeybdHook(true, true), -delay)
+                SetTimer(() => Rehook(), -delay)
     }
     WriteSessionState()
 }
@@ -430,7 +441,7 @@ SessionTab() {
     ; Opening the picker over Tilon let its RDP hook bump ours again: the
     ; following Tabs vanished for seconds while F13 repeats still arrived.
     if VmActive()
-        InstallKeybdHook(true, true)
+        Rehook()
     SetTimer(SessionCancel, -10000)
 }
 
@@ -508,7 +519,7 @@ SessionFocus(hwnd) {
     CursorInto(hwnd)
     if IsTilon(hwnd) {
         Sleep(50)
-        InstallKeybdHook(true, true)
+        Rehook()
     }
     return true
 }
@@ -997,7 +1008,7 @@ RehookUnderTilon() {
     last := A_TickCount
     if missed
         DbgLog("SESSION rehook (missed input)")
-    InstallKeybdHook(true, true)
+    Rehook(missed)
 }
 SetTimer(RehookUnderTilon, 200)
 RawF13() => FileExist(A_Temp "\vm-raw-f13.flag")
