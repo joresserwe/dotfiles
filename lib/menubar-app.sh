@@ -9,7 +9,8 @@ launchd_wait_gone() {
 }
 
 menubar_app_paths() {
-	menubar_app="$HOME/Applications/$1.app"
+	menubar_app="/Applications/$1.app"
+	menubar_legacy_app="$HOME/Applications/$1.app"
 	menubar_plist="$HOME/Library/LaunchAgents/$2.plist"
 	menubar_state="${XDG_STATE_HOME:-$HOME/.local/state}/menubar-apps/$1"
 }
@@ -78,6 +79,8 @@ menubar_app_install() {
 PLIST
 	launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
 	launchd_wait_gone "gui/$(id -u)/$label"
+	pkill -x "$name" 2>/dev/null || true
+	rm -rf "$menubar_legacy_app"
 	launchctl bootstrap "gui/$(id -u)" "$menubar_plist"
 }
 
@@ -85,5 +88,6 @@ menubar_app_uninstall() {
 	menubar_app_paths "$1" "$2"
 	launchctl bootout "gui/$(id -u)/$2" 2>/dev/null || true
 	rm -f "$menubar_plist"
-	rm -rf "$menubar_app" "$menubar_state"
+	pkill -x "$1" 2>/dev/null || true
+	rm -rf "$menubar_app" "$menubar_legacy_app" "$menubar_state"
 }
