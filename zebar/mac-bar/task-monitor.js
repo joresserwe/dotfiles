@@ -13,32 +13,35 @@
     'wsl task is no longer active':'WSL 수집기가 연결되어 있지 않습니다.','wsl action could not be confirmed':'WSL 작업 결과를 확인하지 못했습니다.'};
   const processHelp = {
     'memory compression': ['메모리 압축',
-      '메모리가 빠듯해지면 Windows는 한동안 쓰이지 않은 다른 프로그램의 메모리를 디스크로 내보내기 전에 압축해서 여기에 모아 둡니다. 이 프로세스의 메모리는 여러 프로그램의 메모리를 압축해 묶어 둔 것으로, 보통 원래 크기의 1/2~1/3 정도입니다.',
-      '크다는 건 원인이 아니라 결과입니다. 메모리를 많이 쓰는 다른 프로그램을 정리하면 함께 줄어듭니다. 보호된 시스템 프로세스라 종료할 수 없습니다.'],
+      '안 쓰는 프로그램 메모리를 디스크로 내보내기 전에 압축해 모아 두는 곳입니다.',
+      '크다면 원인이 아니라 결과입니다. 메모리를 많이 쓰는 프로그램을 정리하면 함께 줄어듭니다.'],
     system: ['Windows 커널',
-      'Windows 커널과 드라이버가 일하는 곳입니다. 디스크·네트워크 입출력과 하드웨어 인터럽트 처리가 여기로 잡힙니다.',
-      '큰 파일을 복사하는 동안 잠깐 오르는 건 정상입니다. 아무것도 안 하는데 CPU가 계속 높다면 드라이버나 장치 문제일 때가 많습니다.'],
+      '커널과 드라이버가 일하는 곳입니다. 디스크·네트워크 입출력이 여기로 잡힙니다.',
+      '파일 복사 중 잠깐 오르는 건 정상입니다. 한가할 때도 계속 높다면 드라이버 문제일 수 있습니다.'],
     registry: ['레지스트리',
-      'Windows 설정 저장소인 레지스트리를 메모리에 올려 두는 프로세스입니다. 설정을 읽고 쓰는 작업을 디스크 대신 여기서 빠르게 처리합니다.',
-      '수백 MiB까지는 정상이고 따로 할 일은 없습니다.'],
+      'Windows 설정 저장소를 메모리에 올려 두는 곳입니다.',
+      '수백 MiB까지는 정상입니다.'],
     'secure system': ['보안 커널',
-      '가상화 기반 보안(VBS)의 보안 커널입니다. 메모리 무결성, Credential Guard 같은 기능이 일반 Windows와 분리된 영역에서 돌아갑니다.',
-      '이 보안 기능을 켜 두면 항상 있습니다. 종료할 수 없습니다.'],
+      '메모리 무결성 같은 가상화 기반 보안(VBS) 기능이 돌아가는 곳입니다.',
+      'VBS를 켜 두면 항상 있습니다. 종료할 수 없습니다.'],
     dwm: ['데스크톱 창 관리자',
-      '모든 창을 합쳐 화면에 그리는 프로세스입니다. 투명 효과, 창 애니메이션, 여러 모니터 출력을 맡습니다.',
-      'GPU를 조금씩 쓰는 건 정상이고, 고해상도·고주사율 모니터가 많을수록 더 씁니다. 멈추면 Windows가 바로 다시 실행합니다.'],
+      '모든 창을 합쳐 화면에 그리는 프로세스입니다.',
+      '모니터가 많고 해상도·주사율이 높을수록 GPU를 더 씁니다.'],
     kernel_task: ['macOS 커널',
-      'macOS 커널과 드라이버가 일하는 곳입니다. 칩 온도가 오르면 다른 프로그램이 CPU를 덜 쓰도록 이 프로세스가 CPU 시간을 대신 차지하기도 합니다.',
-      '충전 중이거나 방이 더울 때 CPU가 높게 보이는 건 대개 열 관리 때문입니다. 종료할 수 없습니다.'],
+      '커널과 드라이버가 일하는 곳입니다. 칩이 뜨거우면 CPU 시간을 대신 차지해 열을 낮춥니다.',
+      '충전 중이거나 더울 때 높은 건 대개 열 관리 때문입니다.'],
     windowserver: ['창 서버',
-      '모든 창과 메뉴 막대, Dock을 합쳐 화면에 그리는 macOS 프로세스입니다.',
-      '외장 모니터가 많거나 화면이 자주 움직일수록 CPU와 GPU를 더 씁니다. 종료하면 로그아웃됩니다.'],
+      '모든 창과 메뉴 막대, Dock을 화면에 그리는 프로세스입니다.',
+      '모니터가 많을수록 더 씁니다. 종료하면 로그아웃됩니다.'],
     mds_stores: ['Spotlight 색인',
-      'Spotlight 검색을 위해 파일 내용을 색인하는 프로세스입니다.',
-      '파일을 많이 만들거나 macOS를 업데이트한 직후에 잠시 바쁜 건 정상입니다. 계속 높다면 개발 폴더를 Spotlight 개인 정보 보호에 넣는 방법이 있습니다.'],
+      'Spotlight 검색용으로 파일 내용을 색인합니다.',
+      '파일을 많이 만든 직후나 업데이트 뒤에 잠시 바쁜 건 정상입니다.'],
+    vmmemwsl: ['WSL 가상 머신',
+      'WSL 리눅스 전체입니다. 리눅스 프로그램 메모리와 파일 캐시가 합쳐 보입니다.',
+      '실사용보다 훨씬 크면 대부분 캐시이고, 한가해지면 알아서 줄어듭니다. 종료하면 WSL 전체가 꺼집니다.'],
     msmpeng: ['Microsoft Defender',
-      'Microsoft Defender 백신 엔진입니다. 파일이 열리거나 만들어질 때마다 실시간으로 검사하고, 정기 검사도 여기서 돌아갑니다.',
-      '빌드나 압축 해제처럼 파일을 많이 만드는 작업 중에는 CPU가 오릅니다. 특정 작업 폴더에서 자주 그렇다면 그 폴더를 검사 제외에 넣는 방법이 있습니다.'],
+      '파일이 열리거나 만들어질 때마다 실시간 검사하는 백신 엔진입니다.',
+      '빌드·압축 해제 중 오르는 건 정상입니다. 자주 그러면 작업 폴더를 검사 제외에 넣으세요.'],
   };
   const explanation = r => !r?.distro&&processHelp[r?.name.toLowerCase()];
   const labels = {pause:'일시정지',resume:'재개',terminate:'종료 요청',kill:'강제 종료',close:'창 닫기 요청'};
@@ -55,13 +58,13 @@
     if (/ app-server$/i.test(p.name) || p.ports?.length) return '서버';
     return '백그라운드';
   }
-  const isVm = row => row[0].toLowerCase()==='vmmemwsl';
+  const isVm = name => name.toLowerCase()==='vmmemwsl';
+  const linuxMemory = data => data.guests.find(g=>g.data.memory?.MemTotal)?.data.memory;
   const isGroup = r => !!r&&!r.distro&&!r.pid&&!!r.members;
   const isTree = r => !!r?.distro&&'run' in r;
   function windowsGroups(rows) {
     const by = new Map();
     for(const [name,group,pid,kind,cpu,memory,gpu,birth,title,project,path,ports] of rows) {
-      if(isVm([name])) continue;
       const row={key:'win:'+pid+':'+birth,pid,birth,name,kind:kinds[kind],cpu,memory:memory*1024**3,gpu,title,project,path,ports:ports||[]};
       const groupKey='exe:'+(group??path).toLowerCase();
       if(!by.has(groupKey))by.set(groupKey,[]);
@@ -109,14 +112,14 @@
     $('winSeg').innerHTML=mem.map((v,i)=>'<i style="flex:'+v+';--tone:'+memColors[i]+'"></i>').join('');
     $('mem').innerHTML=(w.memoryLabels||['사용 중','저장 대기','대기 캐시','빈 공간']).map((name,i)=>'<span><i class="swatch" style="--tone:'+memColors[i]+'"></i>'+name+'<b>'+mem[i].toFixed(1)+' GiB</b></span>').join('');
     $('wslMemory').hidden=$('wslRule').hidden=!data.wsl.installed?.length;
-    const vm=w.rows.filter(isVm);
+    const vm=w.rows.filter(r=>isVm(r[0]));
     $('wHostLine').hidden=!vm.length;
     if(vm.length){
       $('wHost').textContent=gib(sumKnown(vm.map(r=>r[5]))*1024**3);
       $('wCpu').textContent=pct(sumKnown(vm.map(r=>r[4])));
     }
     $('wLimit').textContent=(data.wsl.limit||'자동').replace(/(\d)([KMG]B)/i,'$1 $2');
-    const m=data.guests.find(g=>g.data.memory?.MemTotal)?.data.memory;
+    const m=linuxMemory(data);
     $('wNumbers').hidden=!m;
     if(m){
       const used=m.MemTotal-m.MemAvailable;
@@ -183,6 +186,7 @@
     document.querySelector('.linuxActions').hidden=!r?.distro;
     $('copy').hidden=group;
     $('close').hidden=group||r?.kind!=='앱';
+    $('kill').hidden=!!r&&!r.distro&&isVm(r.name);
     $('kill').textContent=group?'모두 강제 종료':'강제 종료';
     $('pauseLinux').textContent=r?.paused?'재개':'일시정지';
     for(const b of document.querySelectorAll('.actions button,.linuxActions button'))b.disabled=busy||(!r?.birth&&!group&&!b.id.startsWith('copy'));
@@ -218,6 +222,8 @@
   }
   function update(data,history,nextIcons,nextCodex){
     icons=nextIcons;codexIcon=nextCodex;groups=windowsGroups(data.windows.rows).concat(guestGroups(data.guests));
+    const m=linuxMemory(data);
+    if(m)for(const g of groups)if(!g.distro&&isVm(g.name)){g.used=(m.MemTotal-m.MemAvailable)*1024;g.title='리눅스 실사용 '+bytes(g.used);}
     records=new Map();for(const g of groups){records.set(g.key,g);for(const r of g.members||[])records.set(r.key,r);}
     for(const key of expanded)if(!records.has(key))expanded.delete(key);
     for(const g of groups)if(g.members?.some(p=>p.key===selected))expanded.add(g.key);
@@ -271,7 +277,7 @@
     const [title, body, tip] = info;
     $('procHelpTitle').textContent = title;
     $('procHelpBody').textContent = body;
-    $('procHelpNow').textContent = ['메모리 ' + bytes(r.memory), 'CPU ' + pct(r.cpu), r.gpu ? 'GPU ' + pct(r.gpu) : ''].filter(Boolean).join(' · ');
+    $('procHelpNow').textContent = ['메모리 ' + bytes(r.memory), r.used != null ? '리눅스 실사용 ' + bytes(r.used) : '', 'CPU ' + pct(r.cpu), r.gpu ? 'GPU ' + pct(r.gpu) : ''].filter(Boolean).join(' · ');
     $('procHelpTip').textContent = tip;
     return true;
   }
