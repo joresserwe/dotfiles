@@ -255,11 +255,25 @@ IsCloaked(hwnd) {
     return cloaked
 }
 
+GLAZE_CLI := '"C:\Program Files\glzr.io\GlazeWM\cli\glazewm.exe"'
+GLAZE_WORKSPACES := A_Temp "\winkey-glazewm-workspaces.json"
+
+GlazeQuery(wait) {
+    try FileDelete(GLAZE_WORKSPACES)
+    cmd := A_ComSpec ' /c "' GLAZE_CLI ' query workspaces > "' GLAZE_WORKSPACES '.tmp" && move /y "' GLAZE_WORKSPACES '.tmp" "' GLAZE_WORKSPACES '""'
+    try wait ? RunWait(cmd, , "Hide") : Run(cmd, , "Hide")
+}
+
 GlazeFocus(hwnd) {
-    gw := '"C:\Program Files\glzr.io\GlazeWM\cli\glazewm.exe"'
-    out := A_Temp "\winkey-glazewm-workspaces.json"
+    gw := GLAZE_CLI, out := GLAZE_WORKSPACES
+    loop 40 {
+        if FileExist(out)
+            break
+        Sleep(15)
+    }
     try {
-        RunWait(A_ComSpec ' /c "' gw ' query workspaces > "' out '""', , "Hide")
+        if !FileExist(out)
+            GlazeQuery(true)
         for chunk in StrSplit(FileRead(out, "UTF-8"), '{"type":"workspace"')
             if InStr(chunk, '"handle":' hwnd ",") && RegExMatch(chunk, '"name":"([^"]+)"', &m)
                 return RunWait(gw ' command focus --workspace "' m[1] '"', , "Hide") = 0
@@ -390,6 +404,7 @@ SessionTab() {
             Send("{Blind}{LCtrl}{LWin up}")
         }
         sessPicking := true
+        GlazeQuery(false)
         sessTrigger := hanjaHeld ? "VK19" : "F13"
         sessSel := SessionIndex(entries, sessCur)
     }
