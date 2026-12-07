@@ -536,19 +536,32 @@
       const RUNNER_KEY = 'mac-bar.runner';
 
       function useRunner() {
-        const read = () => {
-          try { return window.barRunners.get(localStorage.getItem(RUNNER_KEY)).id; } catch { return 'cat'; }
+        const [ownKey, setOwnKey] = useState(null);
+        const read = key => {
+          try {
+            return window.barRunners.get((key && localStorage.getItem(key)) || localStorage.getItem(RUNNER_KEY)).id;
+          } catch { return 'cat'; }
         };
-        const [runner, setRunner] = useState(read);
+        const [runner, setRunner] = useState(() => read(null));
         useEffect(() => {
-          const sync = e => { if (e.key === RUNNER_KEY) setRunner(read()); };
+          let live = true;
+          zebar.currentWidget().window.tauri.outerPosition().then(at => {
+            if (!live) return;
+            const key = `${RUNNER_KEY}@${at.x},${at.y}`;
+            setOwnKey(key);
+            setRunner(read(key));
+          }, () => {});
+          return () => { live = false; };
+        }, []);
+        useEffect(() => {
+          const sync = e => { if (e.key === RUNNER_KEY || (ownKey && e.key === ownKey)) setRunner(read(ownKey)); };
           window.addEventListener('storage', sync);
           return () => window.removeEventListener('storage', sync);
-        }, []);
+        }, [ownKey]);
         const choose = useCallback(id => {
           setRunner(id);
-          try { localStorage.setItem(RUNNER_KEY, id); } catch {}
-        }, []);
+          try { localStorage.setItem(ownKey || RUNNER_KEY, id); } catch {}
+        }, [ownKey]);
         return [runner, choose];
       }
 
