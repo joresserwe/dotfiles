@@ -40,5 +40,11 @@
   addEventListener('keydown', e => {
     if (e.key === 'Escape' && !document.querySelector('dialog[open]')) post({ type: 'close' });
   });
-  addEventListener('DOMContentLoaded', () => post({ type: 'ready' }));
+  addEventListener('DOMContentLoaded', () => {
+    const style = document.createElement('link');
+    style.rel = 'stylesheet';
+    style.href = './usage-panel.css';
+    document.head.append(style);
+    post({ type: 'ready' });
+  });
 })();

@@ -151,6 +151,7 @@ final class ProcessSampler {
     var kernel: (nanos: Double, at: UInt64)?
     var kernelRow: [Any]?
     var iconCache: [String: String] = [:]
+    var mainExecutables: [String: String] = [:]
     var sentIcons: Set<String> = []
 
     func psTable() -> [Int32: (uid: uid_t, nanos: Double, rss: Double, comm: String)] {
@@ -343,6 +344,13 @@ final class ProcessSampler {
         return parts.count >= 3 ? "\(parts[parts.count - 2]) / \(parts[parts.count - 1])" : (dir as NSString).lastPathComponent
     }
 
+    func mainExecutable(_ bundle: String) -> String {
+        if let known = mainExecutables[bundle] { return known }
+        let path = Bundle(path: bundle)?.executablePath ?? ""
+        mainExecutables[bundle] = path
+        return path
+    }
+
     static func outerBundle(_ path: String) -> String? {
         guard let range = path.range(of: ".app/") else { return nil }
         return String(path[..<range.lowerBound]) + ".app"
@@ -435,9 +443,15 @@ final class ProcessSampler {
         names = names.filter { nextCPU[$0.key] != nil }
         if let kernelRow { rows.append(kernelRow) }
         lastGPU = gpu
+        let main = { (row: [Any]) -> Bool in
+            guard let bundle = row[1] as? String else { return false }
+            return self.mainExecutable(bundle) == row[10] as? String
+        }
         rows.sort { a, b in
             let appA = (a[3] as! String) == "app", appB = (b[3] as! String) == "app"
             if appA != appB { return appA }
+            let mainA = main(a), mainB = main(b)
+            if mainA != mainB { return mainA }
             return (a[10] as! String).count < (b[10] as! String).count
         }
 
