@@ -1,5 +1,6 @@
 [settings]
 legacy_version_file = false
+minimum_release_age = "7d"
 
 [tools]
 java = ["temurin-21", "temurin-25"]

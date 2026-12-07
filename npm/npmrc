@@ -1,2 +1,3 @@
 ; XDG paths — applied even for processes that bypass .zshenv (e.g. MCP servers)
 cache=~/.cache/npm
+min-release-age=7

@@ -345,6 +345,7 @@ create_link "$DOTFILES_PATH/git/ignore" "$XDG_CONFIG_HOME/git/ignore"
 git -C "$DOTFILES_PATH" config --local core.hooksPath git/hooks
 # npm
 create_link "$DOTFILES_PATH/npm/npmrc" "$XDG_CONFIG_HOME/npm/npmrc"
+create_link "$DOTFILES_PATH/pnpm/config.yaml" "$XDG_CONFIG_HOME/pnpm/config.yaml"
 create_link "$DOTFILES_PATH/playwright/cli.config.json" "$XDG_CONFIG_HOME/playwright/cli.config.json"
 # aerospace
 create_link "$DOTFILES_PATH/aerospace/aerospace.toml" "$XDG_CONFIG_HOME/aerospace/aerospace.toml"
