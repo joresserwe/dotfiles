@@ -78,3 +78,11 @@ html, body, #root { background: transparent; }
 .view-bar .mk-tick.quote .base { stroke: var(--fg-faint); stroke-dasharray: none; }
 .light.view-bar .mk-tick.quote.up { --tone: #e0352b; }
 .light.view-bar .mk-tick.quote.down { --tone: #0a6fe0; }
+
+.view-bar .mk-gauge { display: flex; align-items: center; gap: 4px; font-size: 9.5px; line-height: 11px; color: var(--fg); }
+.view-bar .mk-pill { margin-top: 0; }
+.light.view-bar .mk-gauge path { stroke: rgba(0, 0, 0, 0.15); }
+.light.view-bar .mk-gauge path.on { stroke: var(--tone); }
+.light.view-bar .mk-pill { background: rgba(0, 0, 0, 0.12); }
+.view-bar .mk-tick:not(.quote) { gap: 0; }
+.view-bar .mk-tick:not(.quote) .mk-tick-top { color: var(--fg); }
