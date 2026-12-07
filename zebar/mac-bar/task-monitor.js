@@ -137,7 +137,21 @@
   function searchable(r,q){
     return [r.name,r.kind,r.pid,r.title,r.project,r.pane,r.distro,r.distro?'WSL':'',...(r.ports||[])].some(v=>v!=null && String(v).toLowerCase().includes(q));
   }
-  function eligible(r){return r.cpu>=1||r.gpu>=1||r.memory>=(r.distro?96:256)*1024**2||r.run;}
+  const HOLD_MS=10000, EASE=0.35;
+  let trend=new Map();
+  const ease=(prev,next)=>next==null?null:prev==null?next:prev+(next-prev)*EASE;
+  function settle(rows,now,next){
+    for(const r of rows){
+      const s=trend.get(r.key)||{cpu:null,gpu:null,shown:-Infinity};
+      s.cpu=ease(s.cpu,r.cpu);s.gpu=ease(s.gpu,r.gpu);
+      r.cpu=s.cpu;r.gpu=s.gpu;
+      if(r.cpu>=1||r.gpu>=1||r.memory>=(r.distro?96:256)*1024**2||r.run)s.shown=now;
+      r.held=now-s.shown<HOLD_MS;
+      next.set(r.key,s);
+      if(r.members)settle(r.members,now,next);
+    }
+  }
+  function eligible(r){return r.held;}
   function renderRow(row,child,open){
     let tr=nodes.get(row.key);
     if(!tr){
@@ -224,6 +238,7 @@
     icons=nextIcons;codexIcon=nextCodex;groups=windowsGroups(data.windows.rows).concat(guestGroups(data.guests));
     const m=linuxMemory(data);
     if(m)for(const g of groups)if(!g.distro&&isVm(g.name)){g.used=(m.MemTotal-m.MemAvailable)*1024;g.title='리눅스 실사용 '+bytes(g.used);}
+    const next=new Map();settle(groups,Date.now(),next);trend=next;
     records=new Map();for(const g of groups){records.set(g.key,g);for(const r of g.members||[])records.set(r.key,r);}
     for(const key of expanded)if(!records.has(key))expanded.delete(key);
     for(const g of groups)if(g.members?.some(p=>p.key===selected))expanded.add(g.key);
