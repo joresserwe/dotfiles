@@ -1,5 +1,6 @@
 import AppKit
 import IOKit
+import os
 
 let primaryName = "RustDesk 16x9"
 let secondaryName = "RustDesk 16x9 B"
@@ -38,6 +39,9 @@ func request(_ action: String, _ items: [URLQueryItem]) throws {
     url.scheme = "simpledisplay"
     url.host = action
     url.queryItems = items
+    let screens = (try? activeDisplays())?.map { "\($0):\(CGDisplaySerialNumber($0))" } ?? []
+    Logger(subsystem: "com.dotfiles.rustdesk-displays", category: "request")
+        .notice("\(url.url!.absoluteString, privacy: .public) active=\(screens, privacy: .public)")
     _ = try run("/usr/bin/open", ["-g", "-b", appID, url.url!.absoluteString])
 }
 
