@@ -565,63 +565,124 @@ SessionIcon(kind) => Chr(kind = "T" ? 0xF015F : kind = "R" ? 0xF1483 : 0xF02DC)
 
 SessionOverlay(entries) {
     global sessOverlays
-    if sessOverlays.Length && sessOverlays[1].ctl.Length = entries.Length
+    if sessOverlays.Length && sessOverlays[1].cards.Length = entries.Length
         return SessionOverlayPaint()
     SessionOverlayClose()
+    localHwnd := sessLastLocal && WinExist(sessLastLocal) ? sessLastLocal : TopLocalWindow()
+    ctx := DllCall("SetThreadDpiAwarenessContext", "Ptr", -4, "Ptr")
     loop MonitorGetCount() {
-        MonitorGet(A_Index, &l, &t, &r)
-        g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
-        g.BackColor := "1C1D26"
-        g.MarginX := 8, g.MarginY := 8
-        ctl := []
+        MonitorGet(A_Index, &l, &t, &r, &b)
+        n := entries.Length
+        k := Min(MonitorDpi((l + r) // 2, (t + b) // 2) / 96, (r - l) * 0.92 / (n * 268 + 16))
+        P := v => Round(v * k)
+        F := v => Max(1, Round(v * k * 72 / A_ScreenDPI))
+        cw := P(256), ch := P(210), tw := P(232), th := P(148), pad := P(16), gap := P(12), rh := P(26)
+        g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000 -DPIScale")
+        g.BackColor := "18191D"
+        g.MarginX := 0, g.MarginY := 0
+        cards := []
         for i, e in entries {
-            g.SetFont("s9 w700", "Segoe UI")
-            hint := g.AddText((i = 1 ? "xm ym" : "x+6 yp") " h28 0x200 Center", "  " (e.key = "" ? "SPC" : StrUpper(e.key)) "  ")
-            g.SetFont("s12 w400", "0xProto Nerd Font Propo")
-            icon := g.AddText("x+0 yp h28 0x200", " " SessionIcon(e.kind) " ")
-            g.SetFont("s10 w600", "Segoe UI")
-            name := g.AddText("x+0 yp h28 0x200", e.name "   ")
-            ctl.Push([hint, icon, name])
+            x := pad + (i - 1) * (cw + gap), y := pad
+            tx := x + P(12), ty := y + P(12), ry := ty + th + P(12)
+            c := {tx: tx, ty: ty, id: 0, src: e.hwnd || localHwnd}
+            c.bg := g.AddText(Format("x{} y{} w{} h{} +0x4000000", x, y, cw, ch))
+            DllCall("SetWindowPos", "Ptr", c.bg.Hwnd, "Ptr", 1, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x13)
+            g.SetFont("s" F(48) " w400", "0xProto Nerd Font Propo")
+            c.thumb := g.AddText(Format("x{} y{} w{} h{} Center 0x200 Background202127 c3D4049", tx, ty, tw, th), SessionIcon(e.kind))
+            c.ring := []
+            for r in [[tx - P(3), ty - P(3), tw + P(6), P(2)], [tx - P(3), ty + th + P(1), tw + P(6), P(2)]
+                    , [tx - P(3), ty - P(3), P(2), th + P(6)], [tx + tw + P(1), ty - P(3), P(2), th + P(6)]]
+                c.ring.Push(g.AddText(Format("x{} y{} w{} h{} Hidden Background4F8CFF", r*)))
+            g.SetFont("s" F(15) " w400", "0xProto Nerd Font Propo")
+            c.icon := g.AddText(Format("x{} y{} w{} h{} 0x200", tx, ry, P(22), rh), SessionIcon(e.kind))
+            kw := P(e.key = "" ? 40 : 24)
+            g.SetFont("s" F(12) " w600", "Segoe UI Variable Text")
+            c.key := g.AddText(Format("x{} y{} w{} h{} Right 0x200", tx + tw - kw, ry, kw, rh), e.key = "" ? "SPC" : StrUpper(e.key))
+            g.SetFont("s" F(14) " w600", "Segoe UI Variable Text")
+            c.name := g.AddText(Format("x{} y{} w{} h{} 0x4200", tx + P(26), ry, tw - P(26) - kw - P(8), rh), e.key = "" ? "로컬" : e.name)
+            cards.Push(c)
         }
-        sessOverlays.Push({gui: g, ctl: ctl, l: l, t: t, r: r})
+        w := pad * 2 + n * cw + (n - 1) * gap, h := pad * 2 + ch
+        sessOverlays.Push({gui: g, cards: cards, x: l + (r - l - w) // 2, y: t + (b - t - h) // 2, w: w, h: h})
     }
     SessionOverlayPaint()
     for o in sessOverlays {
         g := o.gui
         try {
             DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", g.Hwnd, "UInt", 33, "Int*", 2, "UInt", 4)
-            WinSetTransparent(242, g.Hwnd)
-            g.Show("NoActivate AutoSize x-32000 y-32000")
-            WinGetPos(, , &w, , g.Hwnd)
-            WinMove(o.l + (o.r - o.l - w) // 2, o.t + 64, , , g.Hwnd)
-            WinRedraw(g.Hwnd)
+            DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", g.Hwnd, "UInt", 34, "UInt*", 0x36302E, "UInt", 4)
+            g.Show(Format("NoActivate x{} y{} w{} h{}", o.x, o.y, o.w, o.h))
         }
+        for c in o.cards
+            SessionThumb(g.Hwnd, c, c.thumb)
     }
+    DllCall("SetThreadDpiAwarenessContext", "Ptr", ctx, "Ptr")
+}
+
+SessionThumb(dest, c, box) {
+    src := c.src
+    try {
+        if !src || WinGetMinMax(src) = -1
+            return
+    } catch
+        return
+    rc := Buffer(16, 0)
+    DllCall("GetClientRect", "Ptr", src, "Ptr", rc)
+    sw := NumGet(rc, 8, "Int"), sh := NumGet(rc, 12, "Int")
+    if sw <= 0 || sh <= 0
+        return
+    id := 0
+    if DllCall("dwmapi\DwmRegisterThumbnail", "Ptr", dest, "Ptr", src, "Ptr*", &id) != 0
+        return
+    box.GetPos(, , &tw, &th)
+    f := Min(tw / sw, th / sh), dw := Round(sw * f), dh := Round(sh * f)
+    x := c.tx + (tw - dw) // 2, y := c.ty + (th - dh) // 2
+    props := Buffer(48, 0)
+    NumPut("UInt", 0x19, props, 0)
+    NumPut("Int", x, "Int", y, "Int", x + dw, "Int", y + dh, props, 4)
+    NumPut("Int", 1, props, 40)
+    NumPut("Int", 1, props, 44)
+    DllCall("dwmapi\DwmUpdateThumbnailProperties", "Ptr", id, "Ptr", props)
+    c.id := id
+}
+
+MonitorDpi(x, y) {
+    mon := DllCall("MonitorFromPoint", "Int64", (y << 32) | (x & 0xFFFFFFFF), "UInt", 2, "Ptr")
+    dpi := 96
+    try DllCall("shcore\GetDpiForMonitor", "Ptr", mon, "Int", 0, "UInt*", &dpi, "UInt*", &_ := 0)
+    return dpi
 }
 
 SessionOverlayPaint() {
     cur := SessionIndex(SessionEntries(), sessCur)
     for o in sessOverlays {
-        for i, c in o.ctl {
+        for i, c in o.cards {
+            on := i = sessSel
+            bg := on ? "272930" : "18191D"
             try {
-                bg := i = sessSel ? "35467A" : "1C1D26"
-                c[1].Opt("+Background" (i = sessSel ? "4A5F9E" : "2A2D3A"))
-                c[1].SetFont("c" (i = sessSel ? "FFFFFF" : "8FB8FF"))
-                c[2].Opt("+Background" bg)
-                c[2].SetFont("c" (i = cur || i = sessSel ? "8FB8FF" : "8A8C99"))
-                c[3].Opt("+Background" bg)
-                c[3].SetFont("c" (i = sessSel ? "FFFFFF" : "B4B6C2"))
-                for t in c
-                    t.Redraw()
+                c.bg.Opt("+Background" bg)
+                c.icon.Opt("+Background" bg)
+                c.icon.SetFont("c" (on || i = cur ? "4F8CFF" : "6B6E78"))
+                c.name.Opt("+Background" bg)
+                c.name.SetFont("c" (on ? "F2F3F5" : "A6A9B3"))
+                c.key.Opt("+Background" bg)
+                c.key.SetFont("c" (on ? "4F8CFF" : "5C5F69"))
+                for t in c.ring
+                    t.Visible := on
             }
         }
+        DllCall("RedrawWindow", "Ptr", o.gui.Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x185)
     }
 }
 
 SessionOverlayClose() {
     global sessOverlays
-    for o in sessOverlays
+    for o in sessOverlays {
+        for c in o.cards
+            if c.id
+                DllCall("dwmapi\DwmUnregisterThumbnail", "Ptr", c.id)
         o.gui.Destroy()
+    }
     sessOverlays := []
 }
 
