@@ -50,9 +50,10 @@
       function useReportSize(ref, report) {
         useEffect(() => {
           const observer = new ResizeObserver(() => { if (ref.current) report(ref.current); });
-          observer.observe(ref.current);
+          observer.observe(ref.current, { box: 'border-box' });
           return () => observer.disconnect();
         }, []);
+        useEffect(() => { if (ref.current) report(ref.current); });
       }
 
       function Bar() {
@@ -74,9 +75,17 @@
         const [visible, setVisible] = useState(true);
         const [pinned, setPinned] = useState(false);
         const root = useRef(null);
+        const reported = useRef('');
         useReportSize(root, el => {
           const panel = el.querySelector('.mk-panel');
-          send({ type: 'panelSize', width: el.offsetWidth, height: el.offsetHeight, panel: panel?.offsetWidth ?? 820 });
+          const side = el.querySelector('.mk-side');
+          const padding = parseFloat(getComputedStyle(el).paddingBottom);
+          const height = Math.ceil(Math.max(el.offsetHeight, side ? side.getBoundingClientRect().bottom + padding : 0));
+          const size = { type: 'panelSize', width: el.offsetWidth, height, panel: panel?.offsetWidth ?? 820 };
+          const key = JSON.stringify(size);
+          if (key === reported.current) return;
+          reported.current = key;
+          send(size);
         });
         useEffect(() => {
           window.marketVisible = setVisible;
