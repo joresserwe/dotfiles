@@ -213,24 +213,6 @@
                                                                                     "Disabled":  false,
                                                                                     "HomeDisabled":  false
                                                                                 },
-                                           "F03364BE-101B-4988-B555-528B961E6A86":  {
-                                                                                        "ActionKeywords":  [
-                                                                                                               "myips"
-                                                                                                           ],
-                                                                                        "Priority":  0,
-                                                                                        "SearchDelayTime":  null,
-                                                                                        "Disabled":  false,
-                                                                                        "HomeDisabled":  false
-                                                                                    },
-                                           "0F43C966617C4817B1BEC29DCC8E5A69":  {
-                                                                                    "ActionKeywords":  [
-                                                                                                           "env"
-                                                                                                       ],
-                                                                                    "Priority":  0,
-                                                                                    "SearchDelayTime":  null,
-                                                                                    "Disabled":  false,
-                                                                                    "HomeDisabled":  false
-                                                                                },
                                            "88EEE8BB-E5F5-43B1-8FA7-6F3BE228111A":  {
                                                                                         "ActionKeywords":  [
                                                                                                                "vol"
