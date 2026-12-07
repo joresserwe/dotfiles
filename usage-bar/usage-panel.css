@@ -1,1 +1,62 @@
 .tablewrap { flex: 1 1 0; }
+
+.stack { --side: 128px; }
+.stack #io { display: contents; }
+.stack > button, .stack .io article {
+  position: relative;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 92px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-top: 1px solid var(--rule);
+  text-align: left;
+}
+.stack > button:first-child { border-top: 0; }
+
+.stack > .engine[data-k="4"] { --c: #e66767; }
+.stack > .memory { --c: #9085e9; }
+.stack > .engine[data-k="6"] { --c: #d49a4a; }
+.stack .io article:nth-of-type(1) { --c: #199e70; }
+.stack .io article:nth-of-type(2) { --c: #5aa9e6; }
+.stack .ename, .stack .memhead, .stack .io h3 {
+  position: absolute;
+  top: 12px;
+  left: 0;
+  display: block;
+  margin: 0;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--c) 22%, transparent);
+  color: color-mix(in srgb, var(--c) 55%, white);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 16px;
+}
+.stack .spark .main { stroke: var(--c); }
+.stack .spark .other { stroke: #8a8a91; }
+.stack .spark .area { fill: var(--c); fill-opacity: 0.16; stroke: none; }
+.stack .io .kv:nth-of-type(1) .chip { --tone: var(--c) !important; }
+.stack .memhead strong { color: inherit; font: inherit; }
+.stack .value { position: absolute; top: 34px; left: 7px; font-size: 22px; line-height: 28px; }
+.stack .io .kv { position: absolute; left: 7px; width: calc(var(--side) - 24px); white-space: nowrap; font-size: 11px; line-height: 16px; }
+.stack .io .kv:nth-of-type(1) { top: 38px; }
+.stack .io .kv:nth-of-type(2) { top: 58px; }
+.stack .spark {
+  position: absolute;
+  top: 10px;
+  left: var(--side);
+  width: calc(100% - var(--side));
+  height: calc(100% - 20px);
+  margin: 0;
+}
+
+.stack > .memory { height: 108px; }
+.stack .memAmount, .stack .seg { display: none; }
+.membody { position: absolute; inset: 0 0 0 var(--side); display: flex; align-items: center; gap: 16px; }
+#memRing svg { display: block; width: 88px; height: 88px; }
+.stack .legend { flex: 1; min-width: 0; grid-template-columns: 1fr; gap: 5px; margin: 0; }
+.stack .legend > span { grid-template-columns: 7px 1fr auto; gap: 5px; font-size: 10.5px; white-space: nowrap; }
+.stack .legend b { grid-column: auto; font-size: 11px; }

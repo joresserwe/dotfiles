@@ -61,6 +61,61 @@ func cString<T>(_ tuple: T) -> String {
 
 final class Sampler {
     private var lastTicks: [UInt32]?
+    private var lastIO: (net: (UInt64, UInt64)?, disk: (UInt64, UInt64)?, at: UInt64)?
+
+    func io() -> [Any] {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let net = networkBytes(), disk = diskBytes()
+        defer { lastIO = (net, disk, now) }
+        guard let last = lastIO else { return [NSNull(), NSNull(), NSNull(), NSNull()] }
+        let seconds = Double(now - last.at) / 1e9
+        return rate(net, last.net, seconds) + rate(disk, last.disk, seconds)
+    }
+
+    func rate(_ now: (UInt64, UInt64)?, _ last: (UInt64, UInt64)?, _ seconds: Double) -> [Any] {
+        guard let now, let last, seconds > 0, now.0 >= last.0, now.1 >= last.1 else { return [NSNull(), NSNull()] }
+        return [Double(now.0 - last.0) / seconds, Double(now.1 - last.1) / seconds]
+    }
+
+    func networkBytes() -> (UInt64, UInt64)? {
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+        var length = 0
+        guard sysctl(&mib, 6, nil, &length, nil, 0) == 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: length)
+        guard sysctl(&mib, 6, &buffer, &length, nil, 0) == 0 else { return nil }
+        var received: UInt64 = 0, sent: UInt64 = 0, offset = 0
+        buffer.withUnsafeBytes { raw in
+            while offset + MemoryLayout<if_msghdr>.size <= length {
+                let header = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr.self)
+                if Int32(header.ifm_type) == RTM_IFINFO2 {
+                    let info = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
+                    if info.ifm_flags & IFF_LOOPBACK == 0 {
+                        received += info.ifm_data.ifi_ibytes
+                        sent += info.ifm_data.ifi_obytes
+                    }
+                }
+                guard header.ifm_msglen > 0 else { break }
+                offset += Int(header.ifm_msglen)
+            }
+        }
+        return (received, sent)
+    }
+
+    func diskBytes() -> (UInt64, UInt64)? {
+        var drivers: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &drivers) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(drivers) }
+        var read: UInt64 = 0, written: UInt64 = 0
+        while case let driver = IOIteratorNext(drivers), driver != 0 {
+            defer { IOObjectRelease(driver) }
+            let stats = IORegistryEntryCreateCFProperty(driver, "Statistics" as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? [String: Any]
+            read += (stats?["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
+            written += (stats?["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
+        }
+        return (read, written)
+    }
+
 
     func cpu() -> Double? {
         var info = host_cpu_load_info()
@@ -138,12 +193,9 @@ final class ProcessSampler {
     }()
     let me = getuid()
     let home = NSHomeDirectory()
-    let system = Sampler()
     var lastAt: UInt64 = 0
     var lastCPU: [Int32: (identity: String, nanos: Double)] = [:]
     var lastGPU: [Int32: Double] = [:]
-    var lastNet: (UInt64, UInt64)?
-    var lastDisk: (UInt64, UInt64)?
     var ports: [Int32: [Int]] = [:]
     var portsAt: UInt64 = 0
     var projects: [String: String] = [:]
@@ -255,45 +307,6 @@ final class ProcessSampler {
         return times
     }
 
-    func networkBytes() -> (UInt64, UInt64)? {
-        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
-        var length = 0
-        guard sysctl(&mib, 6, nil, &length, nil, 0) == 0 else { return nil }
-        var buffer = [UInt8](repeating: 0, count: length)
-        guard sysctl(&mib, 6, &buffer, &length, nil, 0) == 0 else { return nil }
-        var received: UInt64 = 0, sent: UInt64 = 0, offset = 0
-        buffer.withUnsafeBytes { raw in
-            while offset + MemoryLayout<if_msghdr>.size <= length {
-                let header = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr.self)
-                if Int32(header.ifm_type) == RTM_IFINFO2 {
-                    let info = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
-                    if info.ifm_flags & IFF_LOOPBACK == 0 {
-                        received += info.ifm_data.ifi_ibytes
-                        sent += info.ifm_data.ifi_obytes
-                    }
-                }
-                guard header.ifm_msglen > 0 else { break }
-                offset += Int(header.ifm_msglen)
-            }
-        }
-        return (received, sent)
-    }
-
-    func diskBytes() -> (UInt64, UInt64)? {
-        var drivers: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &drivers) == KERN_SUCCESS else { return nil }
-        defer { IOObjectRelease(drivers) }
-        var read: UInt64 = 0, written: UInt64 = 0
-        while case let driver = IOIteratorNext(drivers), driver != 0 {
-            defer { IOObjectRelease(driver) }
-            let stats = IORegistryEntryCreateCFProperty(driver, "Statistics" as CFString, kCFAllocatorDefault, 0)?
-                .takeRetainedValue() as? [String: Any]
-            read += (stats?["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
-            written += (stats?["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
-        }
-        return (read, written)
-    }
-
     func listeningPorts(_ pid: Int32) -> [Int] {
         let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard size > 0 else { return [] }
@@ -371,12 +384,7 @@ final class ProcessSampler {
         return encoded
     }
 
-    func rate(_ now: (UInt64, UInt64)?, _ last: (UInt64, UInt64)?, _ seconds: Double) -> [Any] {
-        guard let now, let last, seconds > 0, now.0 >= last.0, now.1 >= last.1 else { return [NSNull(), NSNull()] }
-        return [Double(now.0 - last.0) / seconds, Double(now.1 - last.1) / seconds]
-    }
-
-    func sample(apps: [Int32: RunningApp], open: Bool) -> [String: Any] {
+    func sample(apps: [Int32: RunningApp], open: Bool, trail: [[String: Any]]) -> [String: Any] {
         let now = DispatchTime.now().uptimeNanoseconds
         let wall = lastAt == 0 ? 0 : Double(now - lastAt)
         lastAt = now
@@ -455,16 +463,11 @@ final class ProcessSampler {
             return (a[10] as! String).count < (b[10] as! String).count
         }
 
-        let seconds = wall / 1e9
-        let net = networkBytes(), disk = diskBytes()
-        let io = rate(net, lastNet, seconds) + rate(disk, lastDisk, seconds)
-        lastNet = net
-        lastDisk = disk
         let parts = Sampler.memoryParts()
         let memory = parts.map { [$0.used, $0.compressed, $0.cached, $0.free].map { $0 / gib } } ?? [0, 0, 0, 0]
-        let sample: [Any] = [system.cpu() ?? NSNull(), system.gpu() ?? NSNull()] + io
         return [
-            "windows": ["rows": rows, "sample": sample, "memory": memory,
+            "trail": trail,
+            "windows": ["rows": rows, "sample": trail.last?["values"] ?? [], "memory": memory,
                         "memoryLabels": ["사용 중", "압축됨", "캐시", "빈 공간"], "icons": icons],
             "wsl": ["installed": [], "running": []],
             "guests": [],
@@ -474,20 +477,24 @@ final class ProcessSampler {
 
 final class Controller: NSObject, NSApplicationDelegate {
     static let labels = ["CPU", "RAM", "GPU"]
-    static let colors = [
-        NSColor(srgbRed: 140 / 255, green: 190 / 255, blue: 1, alpha: 1),
-        NSColor(srgbRed: 180 / 255, green: 220 / 255, blue: 150 / 255, alpha: 1),
-        NSColor(srgbRed: 212 / 255, green: 162 / 255, blue: 1, alpha: 1),
+    static let darkColors = [
+        NSColor(srgbRed: 100 / 255, green: 210 / 255, blue: 1, alpha: 1),
+        NSColor(srgbRed: 48 / 255, green: 209 / 255, blue: 88 / 255, alpha: 1),
+        NSColor(srgbRed: 191 / 255, green: 90 / 255, blue: 242 / 255, alpha: 1),
     ]
-    static let samples = 30
+    static let lightColors = [
+        NSColor(srgbRed: 10 / 255, green: 132 / 255, blue: 200 / 255, alpha: 1),
+        NSColor(srgbRed: 31 / 255, green: 157 / 255, blue: 72 / 255, alpha: 1),
+        NSColor(srgbRed: 154 / 255, green: 63 / 255, blue: 208 / 255, alpha: 1),
+    ]
     let options: Options
     let scheme: FileScheme
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let sampler = Sampler()
     let processes = ProcessSampler()
     let queue = DispatchQueue(label: "usage-bar.processes", qos: .utility)
-    var values: [Double?] = [nil, nil, nil]
-    var history: [[Double]] = [[], [], []]
+    var values: [Double?] = [nil, nil]
+    var trail: [[String: Any]] = []
     var timer: Timer?
     var sampling = false
     var nextProcessSample = Date.distantPast
@@ -497,8 +504,8 @@ final class Controller: NSObject, NSApplicationDelegate {
     var clickPoint: NSPoint?
     var outsideClicks: Any?
     var pending: [[String: Any]] = []
-    let caption = NSFont.systemFont(ofSize: 7, weight: .semibold)
-    let digits = NSFont.monospacedDigitSystemFont(ofSize: 7.5, weight: .semibold)
+    let caption = NSFont.systemFont(ofSize: 7.5, weight: .semibold)
+    let digits = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
 
     init(_ options: Options) {
         self.options = options
@@ -518,11 +525,10 @@ final class Controller: NSObject, NSApplicationDelegate {
     var panelOpen: Bool { panel?.isVisible == true }
 
     func tick() {
-        values = [sampler.cpu(), sampler.memory(), sampler.gpu()]
-        for (row, value) in values.enumerated() {
-            guard let value else { continue }
-            history[row] = Array((history[row] + [min(100, max(0, value))]).suffix(Self.samples))
-        }
+        let cpu = sampler.cpu()
+        values = [cpu, sampler.memory()]
+        let point: [Any] = [cpu ?? NSNull(), sampler.gpu() ?? NSNull()] + sampler.io()
+        trail = Array((trail + [["t": (Date().timeIntervalSince1970 * 1000).rounded(), "values": point]]).suffix(60))
         draw()
         if panelOpen, Date() >= nextProcessSample { sampleProcesses() }
     }
@@ -537,9 +543,10 @@ final class Controller: NSObject, NSApplicationDelegate {
                                                      regular: app.activationPolicy == .regular)
         }
         let open = panelReady && panelOpen
+        let trail = self.trail
         queue.async { [weak self] in
             guard let self else { return }
-            let data = self.processes.sample(apps: apps, open: open)
+            let data = self.processes.sample(apps: apps, open: open, trail: trail)
             let json = (try? JSONSerialization.data(withJSONObject: data)).map { String(decoding: $0, as: UTF8.self) }
             DispatchQueue.main.async {
                 self.sampling = false
@@ -551,43 +558,46 @@ final class Controller: NSObject, NSApplicationDelegate {
 
     func draw() {
         let dark = item.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let tones = Self.colors.map { dark ? $0 : $0.blended(withFraction: 0.45, of: .black)! }
-        let percentWidth = ceil(("100%" as NSString).size(withAttributes: [.font: digits]).width)
-        let labelWidth = ceil(("RAM" as NSString).size(withAttributes: [.font: caption, .kern: 0.3]).width)
-        let plot = NSRect(x: 2, y: 0, width: 42, height: 7)
-        let width = plot.maxX + 6 + labelWidth + 4 + percentWidth + 2
-        let lanes = history
-        let current = values
+        let tones = dark ? Self.darkColors : Self.lightColors
+        let ink = NSColor(white: dark ? 1 : 0, alpha: 1)
+        let primary = ink.withAlphaComponent(dark ? 0.95 : 0.85)
+        let track = ink.withAlphaComponent(dark ? 0.22 : 0.15)
+        let meters = values.indices.map { index in
+            (name: NSAttributedString(string: Self.labels[index], attributes: [.font: caption, .foregroundColor: primary]),
+             value: NSAttributedString(string: values[index].map { "\(Int($0.rounded()))" } ?? "–",
+                                       attributes: [.font: digits, .foregroundColor: primary]),
+             fraction: min(max((values[index] ?? 0) / 100, 0), 1),
+             tone: tones[index])
+        }
+        let ring: CGFloat = 18
+        let column = meters.map { max($0.name.size().width, $0.value.size().width) }.max() ?? 0
+        let slot = ceil(ring + 4 + column)
+        let gap: CGFloat = 8
+        let width = slot * CGFloat(meters.count) + gap * CGFloat(meters.count - 1)
         let image = NSImage(size: NSSize(width: width, height: 22), flipped: true) { [caption, digits] _ in
-            for (row, label) in Self.labels.enumerated() {
-                let top = 0.5 + CGFloat(row) * 7
-                let tone = tones[row]
-                let samples = lanes[row]
-                if samples.count > 1 {
-                    let lane = NSRect(x: plot.minX, y: top + 1, width: plot.width, height: 5.5)
-                    let line = NSBezierPath()
-                    for (i, value) in samples.enumerated() {
-                        let slot = CGFloat(Self.samples - samples.count + i)
-                        let point = NSPoint(x: lane.minX + slot / CGFloat(Self.samples - 1) * lane.width,
-                                            y: lane.minY + (1 - value / 100) * lane.height)
-                        if i == 0 { line.move(to: point) } else { line.line(to: point) }
-                    }
-                    let area = line.copy() as! NSBezierPath
-                    area.line(to: NSPoint(x: lane.maxX, y: lane.maxY))
-                    area.line(to: NSPoint(x: lane.minX + CGFloat(Self.samples - samples.count) / CGFloat(Self.samples - 1) * lane.width, y: lane.maxY))
-                    area.close()
-                    tone.withAlphaComponent(0.22).setFill()
-                    area.fill()
-                    line.lineWidth = 1
-                    line.lineJoinStyle = .round
-                    tone.setStroke()
-                    line.stroke()
+            let top = 2 + digits.ascender
+            let bottom = 21 + digits.descender
+            for (index, meter) in meters.enumerated() {
+                let left = CGFloat(index) * (slot + gap)
+                let center = NSPoint(x: left + ring / 2, y: 11)
+                let radius = ring / 2 - 1.5
+                let base = NSBezierPath()
+                base.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
+                base.lineWidth = 3
+                track.setStroke()
+                base.stroke()
+                if meter.fraction > 0 {
+                    let arc = NSBezierPath()
+                    arc.appendArc(withCenter: center, radius: radius, startAngle: -90,
+                                  endAngle: -90 + 360 * meter.fraction, clockwise: false)
+                    arc.lineWidth = 3
+                    arc.lineCapStyle = .round
+                    meter.tone.setStroke()
+                    arc.stroke()
                 }
-                NSAttributedString(string: label, attributes: [.font: caption, .foregroundColor: tone, .kern: 0.3])
-                    .draw(at: NSPoint(x: plot.maxX + 6, y: top))
-                let text = NSAttributedString(string: current[row].map { "\(Int($0.rounded()))%" } ?? "–",
-                                              attributes: [.font: digits, .foregroundColor: tone])
-                text.draw(at: NSPoint(x: width - 2 - text.size().width, y: top - 0.5))
+                let x = left + ring + 4
+                meter.name.draw(at: NSPoint(x: x, y: top - caption.ascender))
+                meter.value.draw(at: NSPoint(x: x, y: bottom - digits.ascender))
             }
             return true
         }
