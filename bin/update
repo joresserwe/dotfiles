@@ -38,8 +38,18 @@ step_os() {
       run sudo apt-get update && run sudo apt-get upgrade -y && run sudo apt-get autoremove -y
       ;;
     darwin)
-      have mas || { log_skip "mas not found"; return 0; }
-      run mas upgrade
+      local pending
+      if ! have mas; then
+        log_skip "mas not found"
+      elif [ -n "$(mas outdated 2>/dev/null)" ]; then
+        run sudo mas upgrade || return 1
+      else
+        log_skip "App Store apps up to date"
+      fi
+      pending="$(softwareupdate -l 2>/dev/null | sed -n 's/^\* Label: //p')"
+      if [ -n "$pending" ]; then
+        log_manual "macOS updates pending: $(paste -sd, - <<<"$pending" | sed 's/,/, /g') — run: sudo softwareupdate -i -a -R"
+      fi
       ;;
   esac
 }
