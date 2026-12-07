@@ -3,7 +3,7 @@ DOTFILES_APPS=" "
 DOTFILES_SELECT=0
 
 apps_all() {
-  printf '%s\n' codex antigravity kiro telegram bitwarden
+  printf '%s\n' codex antigravity kiro telegram bitwarden gcloud
   if [ -n "${WSL_DISTRO_NAME:-}" ]; then printf '%s\n' market; fi
   if [ "$(detect_os)" = darwin ]; then printf '%s\n' market maccare rustdesk-lid; fi
 }
@@ -21,6 +21,7 @@ apps_describe() {
     bitwarden)
       if [ "$(detect_os)" = darwin ]; then echo "Bitwarden app + CLI, bwc / bwg"
       else echo "Bitwarden CLI, bwc / bwg"; fi ;;
+    gcloud) echo "Google Cloud CLI (gcloud, gsutil, bq)" ;;
     market)
       if [ "$(detect_os)" = darwin ]; then echo "market gauge menu bar app (asks for its password)"
       else echo "market gauge for zebar (asks for its password)"; fi ;;
@@ -90,6 +91,7 @@ _apps_detect() {
       win="$(_apps_win_home)" || return 1
       [ -f "$win/AppData/Roaming/Telegram Desktop/Telegram.exe" ] || [ -f "$win/AppData/Local/telegram-bot/config.json" ] ;;
     bitwarden) command -v bw >/dev/null 2>&1 ;;
+    gcloud) command -v gcloud >/dev/null 2>&1 ;;
     market) [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key" ] ;;
     maccare) [ -L "$HOME/.local/bin/mac-care" ] || [ -d /Applications/KnockKnock.app ] ;;
     rustdesk-lid) [ -f /Library/LaunchDaemons/com.dotfiles.rustdesk-lid.plist ] ;;
@@ -383,6 +385,12 @@ _apps_remove_bitwarden() {
     rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/Bitwarden CLI" "$HOME/Library/Application Support/Bitwarden CLI"
   fi
   log_done "bitwarden removed"
+}
+
+_apps_remove_gcloud() {
+  _apps_brew_remove cask gcloud-cli "$1"
+  if [ "$1" = 1 ]; then rm -rf "${CLOUDSDK_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/gcloud}"; fi
+  log_done "gcloud removed"
 }
 
 _apps_remove_market() {

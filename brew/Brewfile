@@ -97,6 +97,7 @@ brew "carapace"
 # Git in your tmux status bar.
 tap "arl/arl"
 brew "arl/arl/gitmux"
+cask "gcloud-cli" if dotfiles_apps.include?("gcloud")
 
 # ====== macOS only ======
 if OS.mac?
