@@ -188,7 +188,9 @@ global hanjaHeld := false, hyperMac := false
     else
         Send("{Blind}{LCtrl down}{LAlt down}{F13 down}")
 }
-*VK19 Up:: {
+*VK19 Up::HyperUp()
+
+HyperUp() {
     global hanjaHeld, hyperMac
     hanjaHeld := false
     if hyperMac {
@@ -196,8 +198,20 @@ global hanjaHeld := false, hyperMac := false
         SendEvent("{Blind}{vkE8}{LCtrl up}{LAlt up}{LWin up}")
     } else
         Send("{Blind}{LCtrl up}{LAlt up}{F13 up}")
-    SessionTriggerUp("VK19")
+    SetTimer(SessionTriggerUp.Bind("VK19"), -1)
 }
+
+HyperWatch() {
+    static missed := 0
+    if !hanjaHeld || GetKeyState("VK19", "P")
+        return missed := 0
+    if ++missed < 4
+        return
+    missed := 0
+    DbgLog("HYPER released by watchdog")
+    HyperUp()
+}
+SetTimer(HyperWatch, 250)
 
 SESSION_KEYS := "asdfghjkl"
 global sessPicking := false, sessForward := false, sessTrigger := "", sessSel := 1
@@ -979,11 +993,11 @@ OnExit((*) => ReleaseMacModifiers())
 #HotIf
 ~*F13 up:: {
     global vmWinHeld
-    SessionTriggerUp("F13")
     if vmWinHeld {
         vmWinHeld := false
         Send("{Blind}{LWin up}")
     }
+    SetTimer(SessionTriggerUp.Bind("F13"), -1)
 }
 
 SessionTriggerUp(key) {
