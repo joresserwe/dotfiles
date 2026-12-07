@@ -62,6 +62,15 @@
         const root = useRef(null);
         useReportSize(root, barChanged);
         useEffect(() => { requestAnimationFrame(barChanged); });
+        useEffect(() => {
+          let timer = 0;
+          const observer = new MutationObserver(() => {
+            clearTimeout(timer);
+            timer = setTimeout(barChanged, 30);
+          });
+          observer.observe(root.current, { subtree: true, childList: true, attributes: true, characterData: true });
+          return () => { clearTimeout(timer); observer.disconnect(); };
+        }, []);
         return (
           <div ref={root} className="mb-bar">
             {market && <MarketBoundary key={market.generated}><MarketStat market={market} quotes={quotes} items={items} open={false} /></MarketBoundary>}

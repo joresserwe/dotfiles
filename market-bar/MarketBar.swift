@@ -70,6 +70,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var barWindow: NSWindow!
     var barWidth: CGFloat = 36
     var snapping = false
+    var snapAgain = false
     var clickPoint: NSPoint?
     var panel: KeyPanel?
     var panelView: WKWebView?
@@ -139,16 +140,19 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 
     func snapBar() {
-        guard !snapping else { return }
+        guard !snapping else { snapAgain = true; return }
         snapping = true
+        snapAgain = false
         let config = WKSnapshotConfiguration()
         config.rect = NSRect(x: 0, y: 0, width: barWidth, height: bar.bounds.height)
         bar.takeSnapshot(with: config) { [weak self] image, _ in
             guard let self else { return }
             self.snapping = false
-            guard let image else { return }
-            self.item.length = self.barWidth
-            self.item.button?.image = image
+            if let image {
+                self.item.length = self.barWidth
+                self.item.button?.image = image
+            }
+            if self.snapAgain { self.snapBar() }
         }
     }
 
