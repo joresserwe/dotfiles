@@ -34,7 +34,7 @@
 | **Window manager** | macOS: `aerospace` &middot; WinOS: `glazewm` + `zebar` + `tacky-borders` |
 | **Menu bar** | macOS: `usage-bar` (CPU/RAM/GPU; click for the zebar system activity and process panel) &middot; optional: `market-bar` (market gauge) |
 | **Keyboard** | macOS: `karabiner` (Right Option &rarr; Hyper, Caps Lock &rarr; Ctrl) &middot; WinOS: `AutoHotkey` (`winkey.ahk`: Hyper layer, window jump) |
-| **Dev** | `git` `lazygit` `mise` `pnpm` `claude code` &middot; optional: `codex` `antigravity cli` `kiro cli` `bitwarden cli` (+ app on macOS) `gcloud` |
+| **Dev** | `git` `lazygit` `mise` `pnpm` `claude code` &middot; optional: `codex` `antigravity cli` `kiro cli` `bitwarden cli` (+ app on macOS) `gcloud` `wrangler` |
 | **Utility** | macOS: `raycast` `macshot` (`Alt+Shift+S` region capture; built-in `Cmd+Shift+3/4/5` turned off) `wallpaperkiller` &middot; optional: `mac-care` (Mole, Malwarebytes, KnockKnock, BlockBlock) &middot; WinOS: `Flow Launcher` `ShareX` |
 | **Browser** | `surfingkeys` |
 
@@ -86,7 +86,7 @@ Reproduces the macOS CLI environment with **apt + Homebrew on Linux**; macOS-onl
 
 **Profiles** &mdash; `--full` keeps hardware-rendered Zebar effects and CLI animations. `--light` is for GPU-less PCs, VMs, and RDP hosts: reduced Zebar / Windows Terminal effects, no tacky-borders, and animations off in `agy`, `codex`, and `claude`. The choice is stored in `$XDG_STATE_HOME/dotfiles/profile` and reused on flagless runs.
 
-**Optional apps** &mdash; `codex`, `antigravity`, `kiro`, `telegram` (app + macOS command bot / WSL bot; use separate BotFather tokens), `bitwarden`, `gcloud`, on macOS `maccare` and `rustdesk-lid`, and on WSL and macOS `market`. Both installers ask once on the first run (apps already on the PC start checked, the rest off) and store the answer in `$XDG_STATE_HOME/dotfiles/apps`. Re-run with `--select` to change it: an app switched on is installed in that run, one switched off is uninstalled (you are asked whether its logins/history go too). `market` asks for its password right after the menu. Package lists tag optional entries with `@app` (`apt/packages.txt`, `winget/packages.txt`); the `Brewfile` reads the same file.
+**Optional apps** &mdash; `codex`, `antigravity`, `kiro`, `telegram` (app + macOS command bot / WSL bot; use separate BotFather tokens), `bitwarden`, `gcloud`, `wrangler`, on macOS `maccare` and `rustdesk-lid`, and on WSL and macOS `market`. Both installers ask once on the first run (apps already on the PC start checked, the rest off) and store the answer in `$XDG_STATE_HOME/dotfiles/apps`. Re-run with `--select` to change it: an app switched on is installed in that run, one switched off is uninstalled (you are asked whether its logins/history go too). `market` asks for its password right after the menu; `wrangler` runs `wrangler login` right after `brew bundle` when it is not logged in yet. Package lists tag optional entries with `@app` (`apt/packages.txt`, `winget/packages.txt`); the `Brewfile` reads the same file.
 
 ### Windows host
 

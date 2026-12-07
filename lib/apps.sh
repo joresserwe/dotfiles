@@ -3,7 +3,7 @@ DOTFILES_APPS=" "
 DOTFILES_SELECT=0
 
 apps_all() {
-  printf '%s\n' codex antigravity kiro telegram bitwarden gcloud
+  printf '%s\n' codex antigravity kiro telegram bitwarden gcloud wrangler
   if [ -n "${WSL_DISTRO_NAME:-}" ]; then printf '%s\n' market; fi
   if [ "$(detect_os)" = darwin ]; then printf '%s\n' market maccare rustdesk-lid; fi
 }
@@ -22,6 +22,7 @@ apps_describe() {
       if [ "$(detect_os)" = darwin ]; then echo "Bitwarden app + CLI, bwc / bwg"
       else echo "Bitwarden CLI, bwc / bwg"; fi ;;
     gcloud) echo "Google Cloud CLI (gcloud, gsutil, bq)" ;;
+    wrangler) echo "Cloudflare Wrangler CLI (logs in right after install)" ;;
     market)
       if [ "$(detect_os)" = darwin ]; then echo "market gauge menu bar app (asks for its password)"
       else echo "market gauge for zebar (asks for its password)"; fi ;;
@@ -92,6 +93,7 @@ _apps_detect() {
       [ -f "$win/AppData/Roaming/Telegram Desktop/Telegram.exe" ] || [ -f "$win/AppData/Local/telegram-bot/config.json" ] ;;
     bitwarden) command -v bw >/dev/null 2>&1 ;;
     gcloud) command -v gcloud >/dev/null 2>&1 ;;
+    wrangler) command -v wrangler >/dev/null 2>&1 ;;
     market) [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key" ] ;;
     maccare) [ -L "$HOME/.local/bin/mac-care" ] || [ -d /Applications/KnockKnock.app ] ;;
     rustdesk-lid) [ -f /Library/LaunchDaemons/com.dotfiles.rustdesk-lid.plist ] ;;
@@ -211,6 +213,23 @@ apps_market_unlock() {
     apps_save
     log_manual "market gauge: not unlocked, so it stays off (turn it on again with --select)"
   fi
+}
+
+apps_wrangler_login() {
+  app_enabled wrangler || return 0
+  if grep -q '^oauth_token' "${XDG_CONFIG_HOME:-$HOME/.config}/.wrangler/config/default.toml" 2>/dev/null; then
+    return 0
+  fi
+  if ! command -v wrangler >/dev/null 2>&1; then
+    log_manual "wrangler: not installed, so not logged in (re-run this script)"
+    return 0
+  fi
+  if ! _apps_tty; then
+    log_manual "wrangler: not logged in, run wrangler login in a terminal"
+    return 0
+  fi
+  log_step "wrangler: log in to Cloudflare in the browser"
+  wrangler login </dev/tty || log_manual "wrangler: login failed, run wrangler login"
 }
 
 apps_remove() {
@@ -391,6 +410,13 @@ _apps_remove_gcloud() {
   _apps_brew_remove cask gcloud-cli "$1"
   if [ "$1" = 1 ]; then rm -rf "${CLOUDSDK_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/gcloud}"; fi
   log_done "gcloud removed"
+}
+
+_apps_remove_wrangler() {
+  if [ "$1" = 1 ] && command -v wrangler >/dev/null 2>&1; then wrangler logout </dev/null || true; fi
+  _apps_brew_remove formula wrangler "$1"
+  if [ "$1" = 1 ]; then rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/.wrangler"; fi
+  log_done "wrangler removed"
 }
 
 _apps_remove_market() {

@@ -127,6 +127,7 @@ for app in "${launch_apps[@]}"; do
 done
 brew bundle install --verbose --file "$DOTFILES_PATH/brew/Brewfile"
 brew bundle cleanup --file "$DOTFILES_PATH/brew/Brewfile" </dev/null || true
+apps_wrangler_login
 
 # -----------------------------------------------------------------------------------------------
 

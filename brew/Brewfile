@@ -98,6 +98,7 @@ brew "carapace"
 tap "arl/arl"
 brew "arl/arl/gitmux"
 cask "gcloud-cli" if dotfiles_apps.include?("gcloud")
+brew "wrangler" if dotfiles_apps.include?("wrangler")
 
 # ====== macOS only ======
 if OS.mac?
