@@ -227,6 +227,7 @@ global macOptionHeld := false, macCommandHeld := false
 #HotIf
 
 SessionWindows() {
+    hidden := DetectHiddenWindows(true)
     list := []
     for hwnd in WinGetList("ahk_class DStation9_AccordD")
         if DllCall("IsWindowVisible", "Ptr", hwnd)
@@ -244,7 +245,14 @@ SessionWindows() {
         list.Push(hwnd)
     if list.Length > StrLen(SESSION_KEYS)
         list.Length := StrLen(SESSION_KEYS)
+    DetectHiddenWindows(hidden)
     return list
+}
+
+IsCloaked(hwnd) {
+    cloaked := 0
+    DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", hwnd, "UInt", 14, "UInt*", &cloaked, "UInt", 4)
+    return cloaked
 }
 
 IsTilon(hwnd) {
@@ -426,7 +434,7 @@ SessionKey(key) {
 }
 
 SessionFocus(hwnd) {
-    if hwnd && !WinExist("ahk_id " hwnd)
+    if hwnd && !WinExist(hwnd)
         hwnd := 0
     if !hwnd {
         hwnd := sessLastLocal
@@ -444,16 +452,16 @@ SessionFocus(hwnd) {
     ; toolbar and desktop edge there).
     hidden := 0
     for w in SessionWindows() {
-        if w != hwnd && MonitorOf(w) = MonitorOf(hwnd) && WinGetMinMax(w) != -1 && FillsMonitor(w) {
+        if w != hwnd && !IsCloaked(w) && MonitorOf(w) = MonitorOf(hwnd) && WinGetMinMax(w) != -1 && FillsMonitor(w) {
             WinMinimize(w)
             hidden++
         }
     }
     DbgLog("SESSION focus " WinGetProcessName(hwnd) " minimized=" hidden)
-    WinActivate("ahk_id " hwnd)
-    WinWaitActive("ahk_id " hwnd, , 1)
+    WinActivate(hwnd)
+    WinWaitActive(hwnd, , 1)
     if IsSession(hwnd)
-        try ControlFocus(IsTilon(hwnd) ? "IHWindowClass1" : "FLUTTERVIEW1", "ahk_id " hwnd)
+        try ControlFocus(IsTilon(hwnd) ? "IHWindowClass1" : "FLUTTERVIEW1", hwnd)
     CursorInto(hwnd)
     if IsTilon(hwnd) {
         Sleep(50)
