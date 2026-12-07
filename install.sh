@@ -311,6 +311,10 @@ if pmset -g ps | grep -q InternalBattery; then
 		sudo pmset -b displaysleep 10 \
 			|| add_manual "Battery: System Settings > Battery > Options > turn display off on battery after 10 minutes"
 	fi
+	if [[ "$(pmset -g custom | awk '/^AC Power/ { a = 1 } a && $1 == "sleep" { print $2 }')" != 0 ]]; then
+		sudo pmset -c sleep 0 \
+			|| add_manual "Battery: System Settings > Battery > Options > turn on Prevent automatic sleeping on power adapter when the display is off"
+	fi
 fi
 if app_enabled market && [[ -f "$XDG_CONFIG_HOME/market-gauge/key" ]]; then
 	bash "$DOTFILES_PATH/market-gauge/unlock.sh" </dev/null \
