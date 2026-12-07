@@ -272,10 +272,11 @@ defaults write com.apple.finder FXPreferredViewStyle -string clmv
 defaults write com.apple.WindowManager EnableTiledWindowMargins -bool false
 defaults write com.apple.WindowManager HideDesktop -bool true
 
+hiddenbar_prefs="$HOME/Library/Preferences/com.dwarvesv.minimalbar"
 if ! {
-	defaults write com.dwarvesv.minimalbar isAutoStart -int 1 &&
-		defaults write com.dwarvesv.minimalbar isShowPreferences -int 0 &&
-		defaults write com.dwarvesv.minimalbar numberOfSecondForAutoHide -int 30
+	defaults write "$hiddenbar_prefs" isAutoStart -int 1 &&
+		defaults write "$hiddenbar_prefs" isShowPreferences -int 0 &&
+		defaults write "$hiddenbar_prefs" numberOfSecondForAutoHide -int 30
 } 2>/dev/null && (( ${new_apps[(Ie)Hidden Bar]} )); then
 	add_manual "Hidden Bar: in Preferences, turn on launch at login and set auto-hide to 30s"
 fi
