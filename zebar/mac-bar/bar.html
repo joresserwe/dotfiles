@@ -555,10 +555,15 @@
       function useRunnerFrames(id) {
         const [frames, setFrames] = useState(() => window.barRunners.frames(id));
         useEffect(() => {
-          let alive = true;
+          let alive = true, retry = null;
+          const load = delay => window.barRunners.load(id).then(next => {
+            if (!alive) return;
+            setFrames(next);
+            if (!window.barRunners.get(id).frames) retry = setTimeout(() => load(Math.min(delay * 2, 300000)), delay);
+          });
           setFrames(window.barRunners.frames(id));
-          window.barRunners.load(id).then(next => { if (alive) setFrames(next); });
-          return () => { alive = false; };
+          load(5000);
+          return () => { alive = false; clearTimeout(retry); };
         }, [id]);
         return frames;
       }

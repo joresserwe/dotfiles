@@ -49,7 +49,9 @@ window.barRunners = (() => {
 
   async function decode(url) {
     if (!('ImageDecoder' in window)) return [url];
-    const response = await fetch(url);
+    // Zebar's service worker caches by URL alone and would answer this CORS
+    // fetch with the <img> tag's opaque copy, so it gets its own cache key.
+    const response = await fetch(url + (url.includes('?') ? '&' : '?') + 'decode');
     const decoder = new ImageDecoder({ data: await response.arrayBuffer(), type: response.headers.get('content-type') });
     const raw = [];
     try {
@@ -93,7 +95,10 @@ window.barRunners = (() => {
         return Promise.resolve(runner.frames);
       }
       if (!loading.has(runner.id)) {
-        loading.set(runner.id, decode(runner.anim).catch(() => [runner.anim]).then(frames => (runner.frames = frames)));
+        loading.set(runner.id, decode(runner.anim).then(frames => (runner.frames = frames), () => {
+          loading.delete(runner.id);
+          return [runner.anim];
+        }));
       }
       return loading.get(runner.id);
     },
