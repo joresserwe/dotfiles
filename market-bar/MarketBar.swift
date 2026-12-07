@@ -80,6 +80,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var outsideClicks: Any?
     var toneWatch: NSKeyValueObservation?
     var ready: Set<ObjectIdentifier> = []
+    let barHome = NSPoint(x: -20000, y: -20000)
 
     init(_ options: Options) {
         self.options = options
@@ -114,13 +115,17 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         item.autosaveName = "market"
         guard let button = item.button else { return }
         bar = makeWebView("bar")
-        barWindow = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 800, height: 22),
+        barWindow = NSWindow(contentRect: NSRect(origin: barHome, size: NSSize(width: 800, height: 22)),
                              styleMask: .borderless, backing: .buffered, defer: false)
         barWindow.isOpaque = false
         barWindow.backgroundColor = .clear
         barWindow.ignoresMouseEvents = true
         barWindow.contentView = bar
         barWindow.orderBack(nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(sendBarHome),
+                                               name: NSWindow.didMoveNotification, object: barWindow)
+        NotificationCenter.default.addObserver(self, selector: #selector(sendBarHome),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
         button.imagePosition = .imageOnly
         button.target = self
         button.action = #selector(clicked)
@@ -128,6 +133,10 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         toneWatch = button.observe(\.effectiveAppearance, options: [.initial, .new]) { [weak self] button, _ in
             DispatchQueue.main.async { self?.sendTone(button) }
         }
+    }
+
+    @objc func sendBarHome() {
+        if barWindow.frame.origin != barHome { barWindow.setFrameOrigin(barHome) }
     }
 
     func sendTone(_ button: NSStatusBarButton) {
