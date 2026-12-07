@@ -257,12 +257,12 @@ IsCloaked(hwnd) {
 
 GlazeFocus(hwnd) {
     gw := '"C:\Program Files\glzr.io\GlazeWM\cli\glazewm.exe"'
-    out := A_Temp "\winkey-glazewm-windows.json"
+    out := A_Temp "\winkey-glazewm-workspaces.json"
     try {
-        RunWait(A_ComSpec ' /c "' gw ' query windows > "' out '""', , "Hide")
-        for chunk in StrSplit(FileRead(out, "UTF-8"), '{"type":"window"')
-            if InStr(chunk, '"handle":' hwnd ",") && RegExMatch(chunk, '"id":"([0-9a-f-]+)"', &m)
-                return RunWait(gw " command focus --container-id " m[1], , "Hide") = 0
+        RunWait(A_ComSpec ' /c "' gw ' query workspaces > "' out '""', , "Hide")
+        for chunk in StrSplit(FileRead(out, "UTF-8"), '{"type":"workspace"')
+            if InStr(chunk, '"handle":' hwnd ",") && RegExMatch(chunk, '"name":"([^"]+)"', &m)
+                return RunWait(gw ' command focus --workspace "' m[1] '"', , "Hide") = 0
     }
     return false
 }
@@ -450,7 +450,7 @@ SessionFocus(hwnd) {
         hwnd := 0
     if !hwnd {
         hwnd := sessLastLocal
-        if !(hwnd && WinExist("ahk_id " hwnd))
+        if !(hwnd && WinExist(hwnd))
             hwnd := TopLocalWindow()
         if !hwnd {
             DbgLog("SESSION focus local: no window")
@@ -497,6 +497,8 @@ CursorInto(hwnd) {
 }
 
 TopLocalWindow() {
+    hidden := DetectHiddenWindows(true)
+    top := 0, elsewhere := 0
     for hwnd in WinGetList() {
         try {
             if !DllCall("IsWindowVisible", "Ptr", hwnd) || WinGetTitle(hwnd) = ""
@@ -504,13 +506,16 @@ TopLocalWindow() {
                 continue
             if WinGetClass(hwnd) ~= "^(Progman|WorkerW|Shell_TrayWnd|Shell_SecondaryTrayWnd|AutoHotkeyGUI)$"
                 continue
-            cloaked := 0
-            DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", hwnd, "UInt", 14, "UInt*", &cloaked, "UInt", 4)
-            if !cloaked
-                return hwnd
+            if !IsCloaked(hwnd) {
+                top := hwnd
+                break
+            }
+            if !elsewhere && !(WinGetClass(hwnd) ~= "^(ApplicationFrameWindow|Windows\.UI\.Core\.CoreWindow)$")
+                elsewhere := hwnd
         }
     }
-    return 0
+    DetectHiddenWindows(hidden)
+    return top || elsewhere
 }
 
 MonitorOf(hwnd) => DllCall("MonitorFromWindow", "Ptr", hwnd, "UInt", 2, "Ptr")
