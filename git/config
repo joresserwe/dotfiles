@@ -22,25 +22,29 @@
 	line-numbers-right-format = "{np:^4}│ "
 [diff]
 # tool = vscode
-	tool = diffview
+	tool = nvimdiff
+[difftool]
+	prompt = false
 [difftool "vscode"]
 	cmd = code --wait --diff $LOCAL $REMOTE
-[difftool "diffview"]
-	cmd = nvim -n -c "DiffviewOpen" "$LOCAL" "$REMOTE"
+[difftool "difftastic"]
+	cmd = difft "$MERGED" "$LOCAL" "abcdef1" "100644" "$REMOTE" "abcdef2" "100644"
 [pager]
 	log = false
 	branch = false
+	difftool = true
 [merge]
 #	tool = vscode
-	tool = diffview
+	tool = nvimdiff
 	conflictstyle = zdiff3
 [mergetool]
 	keepBackup = false
 [mergetool "vscode"]
 	cmd = code --wait $MERGED	
-[mergetool "diffview"]
-	cmd = nvim -n -c "DiffviewOpen" "$MERGE"
 [alias]
+	dft = -c diff.external=difft diff
+	dlog = -c diff.external=difft log -p --ext-diff
+	dshow = -c diff.external=difft show --ext-diff
 	hist = log --graph --all --pretty=format:'%C(yellow)[%ad]%C(reset) %C(green)[%h]%C(reset) | %C(white)%s %C(bold red){{%an}}%C(reset) %C(blue)%d%C(reset)' --date=short
 	co = checkout
 	br = branch

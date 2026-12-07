@@ -16,6 +16,8 @@ brew "bottom"
 brew "curl"
 # Syntax-highlighting pager for git and diff output
 brew "git-delta"
+# Structural diff that understands syntax
+brew "difftastic"
 brew "duckdb"
 # Read and write EXIF metadata (yazi "Show EXIF" opener)
 brew "exiftool"
