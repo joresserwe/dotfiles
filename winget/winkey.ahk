@@ -255,6 +255,18 @@ IsCloaked(hwnd) {
     return cloaked
 }
 
+GlazeFocus(hwnd) {
+    gw := '"C:\Program Files\glzr.io\GlazeWM\cli\glazewm.exe"'
+    out := A_Temp "\winkey-glazewm-windows.json"
+    try {
+        RunWait(A_ComSpec ' /c "' gw ' query windows > "' out '""', , "Hide")
+        for chunk in StrSplit(FileRead(out, "UTF-8"), '{"type":"window"')
+            if InStr(chunk, '"handle":' hwnd ",") && RegExMatch(chunk, '"id":"([0-9a-f-]+)"', &m)
+                return RunWait(gw " command focus --container-id " m[1], , "Hide") = 0
+    }
+    return false
+}
+
 IsTilon(hwnd) {
     try return WinGetClass(hwnd) = "DStation9_AccordD"
     return false
@@ -445,6 +457,8 @@ SessionFocus(hwnd) {
             return false
         }
     }
+    if IsCloaked(hwnd)
+        GlazeFocus(hwnd)
     if WinGetMinMax(hwnd) = -1
         WinRestore(hwnd)
     ; A fullscreen session left behind on the target's monitor keeps covering
