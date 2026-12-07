@@ -271,6 +271,7 @@ defaults write com.apple.finder AppleShowAllFiles -bool true
 defaults write com.apple.finder FXPreferredViewStyle -string clmv
 defaults write com.apple.WindowManager EnableTiledWindowMargins -bool false
 defaults write com.apple.WindowManager HideDesktop -bool true
+defaults write com.apple.WindowManager EnableStandardClickToShowDesktop -bool false
 
 hiddenbar_prefs="$HOME/Library/Preferences/com.dwarvesv.minimalbar"
 if ! {
