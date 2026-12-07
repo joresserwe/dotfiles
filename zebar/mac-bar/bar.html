@@ -697,6 +697,19 @@
           setActive(target);
         }, []);
 
+        useEffect(() => {
+          const el = active && targets[active][1].current;
+          if (!el) return;
+          const observer = new ResizeObserver(() => {
+            queue.current = queue.current.then(async () => {
+              if (shown.current !== active || !base.current) return;
+              await zebar.currentWidget().window.tauri.setSize({ ...base.current, height: Math.ceil((el.offsetTop + el.offsetHeight + 8) * window.devicePixelRatio) });
+            }).catch(() => {});
+          });
+          observer.observe(el);
+          return () => observer.disconnect();
+        }, [active]);
+
         const holding = useRef(false);
         const request = useCallback((open, delay) => {
           if (holding.current) return;
