@@ -177,7 +177,7 @@ alt-shift-w = []
 alt-shift-x = []
 alt-shift-y = []
 # Restore the most recently minimized window (pairs with alt-shift-m below;
-# mirrors Windows f13+shift+z). UNTESTED on a real mac yet.
+# mirrors Windows f13+shift+z).
 alt-shift-z = 'exec-and-forget "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/restore-min.sh"'
 alt-tab = []
 alt-shift-tab = []
