@@ -35,7 +35,7 @@
 | **Menu bar** | macOS: `usage-bar` (CPU/RAM/GPU; click for the zebar system activity and process panel) &middot; optional: `market-bar` (market gauge) |
 | **Keyboard** | macOS: `karabiner` (Right Option &rarr; Hyper, Caps Lock &rarr; Ctrl) &middot; WinOS: `AutoHotkey` (`winkey.ahk`: Hyper layer, window jump) |
 | **Dev** | `git` `lazygit` `mise` `pnpm` `claude code` &middot; optional: `codex` `antigravity cli` `kiro cli` `bitwarden cli` (+ app on macOS) `gcloud` `wrangler` `oci` |
-| **Utility** | macOS: `raycast` `macshot` (`Alt+Shift+S` region capture; built-in `Cmd+Shift+3/4/5` turned off) `wallpaperkiller` &middot; optional: `mac-care` (Mole, Malwarebytes, KnockKnock, BlockBlock), `guard` (per-process connection capture with threat-list, beacon and decoy-file alerts, watches its own tools and the startup items, weekly Telegram summary and `/guard` bot command; LuLu, RansomWhere, KnockKnock, BlockBlock, osv-scanner) &middot; WinOS: `Flow Launcher` `ShareX` |
+| **Utility** | macOS: `raycast` `macshot` (`Alt+Shift+S` region capture; built-in `Cmd+Shift+3/4/5` turned off) `wallpaperkiller` &middot; optional: `mac-care` (Mole, Malwarebytes, KnockKnock, BlockBlock; `clean` also drops dead startup items and the privacy permissions of removed apps), `guard` (per-process connection capture with threat-list, beacon and decoy-file alerts, watches its own tools and the startup items, weekly Telegram summary and `/guard` bot command; LuLu, RansomWhere, KnockKnock, BlockBlock, osv-scanner) &middot; WinOS: `Flow Launcher` `ShareX` |
 | **Browser** | `surfingkeys` |
 
 <details>

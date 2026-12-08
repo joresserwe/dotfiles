@@ -21,7 +21,9 @@ BlockBlock, Malwarebytes).
   scan              update XProtect, list non-Apple startup items with
                     KnockKnock (+ marks items new since the last scan),
                     then open Malwarebytes for an on-demand scan
-  clean [--dry-run] delete caches, logs and leftovers (mo clean)
+  clean [--dry-run] remove startup items that no longer run anything and
+                    the privacy permissions of apps that are gone, then
+                    delete caches, logs and leftovers (mo clean)
   uninstall [APP...] [--dry-run]
                     remove apps with their leftovers (mo uninstall), after
                     resetting the privacy permissions (Screen Recording,
@@ -110,6 +112,124 @@ cmd_scan() {
     log_skip "Malwarebytes not installed"
   fi
   print_manual_steps
+}
+
+TCC_DBS=(
+  "$HOME/Library/Application Support/com.apple.TCC/TCC.db"
+  "/Library/Application Support/com.apple.TCC/TCC.db"
+)
+
+stale_agents() {
+  local plist program
+  for plist in "$HOME"/Library/LaunchAgents/*.plist; do
+    [ -f "$plist" ] || continue
+    case "${plist##*/}" in com.apple.*) continue ;; esac
+    if /usr/libexec/PlistBuddy -c 'Print :BundleProgram' "$plist" >/dev/null 2>&1; then continue; fi
+    program="$(/usr/libexec/PlistBuddy -c 'Print :Program' "$plist" 2>/dev/null)" \
+      || program="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$plist" 2>/dev/null)" \
+      || program=""
+    if [ -z "$program" ]; then
+      printf '%s\tempty, runs nothing\n' "$plist"
+    elif [[ "$program" == /* && "$program" != /Volumes/* && ! -e "$program" ]]; then
+      printf '%s\tprogram is gone: %s\n' "$plist" "$program"
+    fi
+  done
+}
+
+clean_agents() {
+  local dry="$1" found plist reason label name
+  log_step "Startup items that no longer run anything"
+  found="$(stale_agents)"
+  if [ -z "$found" ]; then
+    log_skip "none"
+    return 0
+  fi
+  while IFS=$'\t' read -r plist reason; do
+    printf '    %s  (%s)\n' "${plist##*/}" "$reason"
+  done <<<"$found"
+  if [ "$dry" = 1 ] || ! ask "    Move these to the Trash?"; then return 0; fi
+  while IFS=$'\t' read -r plist reason; do
+    label="$(/usr/libexec/PlistBuddy -c 'Print :Label' "$plist" 2>/dev/null)" || label="${plist##*/}"
+    launchctl bootout "gui/$(id -u)/${label%.plist}" 2>/dev/null
+    name="${plist##*/}"
+    if mv "$plist" "$HOME/.Trash/${name%.plist}.$(date +%Y%m%d-%H%M%S).plist"; then
+      log_done "trashed $name"
+    else
+      log_skip "could not move $name"
+    fi
+  done <<<"$found"
+}
+
+without_app() {
+  [ $# -gt 0 ] || return 0
+  osascript -l JavaScript -e 'ObjC.import("AppKit")
+    function run(argv) {
+      const ws = $.NSWorkspace.sharedWorkspace
+      return argv.filter(id => ws.URLForApplicationWithBundleIdentifier(id).isNil()).join("\n")
+    }' "$@"
+}
+
+vendor_of() { awk -F. '{ print tolower($1 "." $2) }' <<<"$1"; }
+
+clean_permissions() {
+  local dry="$1" db rows="" part kind client services id vendors unknown
+  local ids=() gone=() paths=()
+  log_step "Privacy permissions of apps that are gone"
+  for db in "${TCC_DBS[@]}"; do
+    if ! part="$(sqlite3 -readonly -separator $'\t' "$db" \
+      "SELECT client_type, client, group_concat(DISTINCT replace(service, 'kTCCService', '')) FROM access GROUP BY 1, 2" 2>/dev/null)"; then
+      log_manual "Privacy permissions: the list is readable only with Full Disk Access for this terminal; turn it on, run mac-care clean again, then turn it off"
+      return 0
+    fi
+    rows+="$part"$'\n'
+  done
+  while IFS=$'\t' read -r kind client services; do
+    [ -n "$client" ] || continue
+    if [ "$kind" = 0 ]; then
+      case "$client" in com.apple.*) ;; *) ids+=("$client"$'\t'"$services") ;; esac
+    elif [[ "$client" == /* && ! -e "$client" ]]; then
+      paths+=("$client"$'\t'"$services")
+    fi
+  done <<<"$rows"
+  vendors="$(app_entries | cut -f3 | while IFS= read -r id; do vendor_of "$id"; done | sort -u)"
+  unknown="$(without_app $(printf '%s\n' ${ids[@]+"${ids[@]}"} | cut -f1 | sort -u))"
+  for part in ${ids[@]+"${ids[@]}"}; do
+    id="${part%%$'\t'*}"
+    grep -qxF "$id" <<<"$unknown" || continue
+    grep -qxF "$(vendor_of "$id")" <<<"$vendors" && continue
+    [ -z "$(mdfind "kMDItemCFBundleIdentifier == '$id'" 2>/dev/null | head -1)" ] || continue
+    gone+=("$part")
+  done
+  if [ ${#gone[@]} -eq 0 ] && [ ${#paths[@]} -eq 0 ]; then
+    log_skip "none"
+    return 0
+  fi
+  for part in ${gone[@]+"${gone[@]}"}; do
+    printf '    %s  (%s)\n' "${part%%$'\t'*}" "${part#*$'\t'}"
+  done
+  for part in ${paths[@]+"${paths[@]}"}; do
+    log_manual "Privacy permissions: ${part%%$'\t'*} is gone but only the - button in System Settings > Privacy & Security removes it (${part#*$'\t'})"
+  done
+  if [ ${#gone[@]} -eq 0 ] || [ "$dry" = 1 ] || ! ask "    Remove the permissions of these apps?"; then return 0; fi
+  for part in "${gone[@]}"; do
+    id="${part%%$'\t'*}"
+    if tccutil reset All "$id" >/dev/null 2>&1; then
+      log_done "reset $id"
+    else
+      log_skip "tccutil: could not reset $id"
+    fi
+  done
+}
+
+cmd_clean() {
+  local a dry=0
+  for a in "$@"; do
+    if [ "$a" = --dry-run ]; then dry=1; fi
+  done
+  clean_agents "$dry"
+  clean_permissions "$dry"
+  print_manual_steps
+  exec mo clean "$@"
 }
 
 app_entries() {
@@ -205,7 +325,7 @@ cmd="${1:-status}"
 case "$cmd" in
   status) cmd_status ;;
   scan) cmd_scan ;;
-  clean) need_mo; exec mo clean "$@" ;;
+  clean) need_mo; cmd_clean "$@" ;;
   uninstall) need_mo; cmd_uninstall "$@" ;;
   disk) need_mo; exec mo analyze "$@" ;;
   optimize) need_mo; exec mo optimize "$@" ;;
