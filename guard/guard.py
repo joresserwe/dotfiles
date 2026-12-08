@@ -751,7 +751,9 @@ class Watcher:
 
     def check_startup(self):
         for key, value, change, detail in startup_changes() or []:
-            self.alert("MEDIUM", "startup", f"{key}|{value}", f"{change} startup item: {detail}")
+            state, _, reason = change.partition(": ")
+            self.alert("MEDIUM", "startup", f"{key}|{value}",
+                       f"{state} startup item: {detail}" + (f" ({reason})" if reason else ""))
 
     def digest_due(self):
         last = self.db.execute("SELECT value FROM meta WHERE key='digest'").fetchone()
@@ -976,9 +978,9 @@ def startup_changes():
         return None
     changes = []
     for key, value in persistence_snapshot().items():
-        if previous.get(key) != value:
+        if not same_state(previous.get(key), value):
             name, command, signer = persistence_row(key, value)
-            changes.append((key, value, "new" if key not in previous else "changed",
+            changes.append((key, value, change_reason(previous.get(key), value),
                             " ".join(part for part in (name, command, f"[{signer}]" if signer else "") if part)))
     return changes
 
@@ -1182,6 +1184,71 @@ def file_digest(path):
         return None
 
 
+SCRIPT_SUFFIXES = {".sh", ".py", ".js", ".mjs", ".ts", ".rb", ".pl", ".lua", ".applescript", ".scpt"}
+
+
+def git_clean(path):
+    top = run(["git", "-C", str(path.parent), "rev-parse", "--show-toplevel"]).stdout.strip()
+    if not top or run(["git", "-C", top, "ls-files", "--error-unmatch", "--", str(path)]).returncode != 0:
+        return False
+    return not run(["git", "-C", top, "status", "--porcelain", "--", str(path)]).stdout.strip()
+
+
+def content_mark(path):
+    try:
+        real = Path(path).resolve(strict=True)
+    except OSError:
+        return None
+    if git_clean(real):
+        return "git-clean"
+    return file_digest(real)
+
+
+def launch_target(data, program, sig):
+    candidates = []
+    if program and sig not in TRUSTED_SIGS:
+        candidates.append(Path(program))
+    if Path(program).name in INTERPRETERS:
+        folder = data.get("WorkingDirectory")
+        for argument in (data.get("ProgramArguments") or [])[1:]:
+            for token in re.findall(r"""[^\s"';&|<>()=]+""", str(argument)):
+                token = token.replace("$HOME", str(HOME)).replace("${HOME}", str(HOME))
+                path = Path(token).expanduser()
+                if not path.is_absolute():
+                    if not folder or path.suffix not in SCRIPT_SUFFIXES:
+                        continue
+                    path = Path(folder) / path
+                if not path.is_file():
+                    continue
+                if path.suffix in SCRIPT_SUFFIXES or (
+                        os.access(path, os.X_OK) and signature(str(path))[0] not in TRUSTED_SIGS):
+                    candidates.append(path)
+    marks = [mark for mark in (content_mark(path) for path in dict.fromkeys(candidates)) if mark]
+    if not marks:
+        return ""
+    if all(mark == "git-clean" for mark in marks):
+        return "git-clean"
+    return hashlib.sha256(" ".join(marks).encode()).hexdigest()[:16]
+
+
+def same_state(previous, value):
+    if previous == value:
+        return True
+    if previous is None:
+        return False
+    if " target=" not in previous and value.partition(" target=")[0] == previous:
+        return True
+    return value == "git-clean" and re.fullmatch(r"[0-9a-f]{16}", previous) is not None
+
+
+def change_reason(previous, value):
+    if previous is None:
+        return "new"
+    if previous.partition(" target=")[0] == value.partition(" target=")[0]:
+        return "changed: the program or script it runs was modified"
+    return "changed"
+
+
 def launch_items():
     items = {}
     folders = [HOME / "Library/LaunchAgents", Path("/Library/LaunchAgents"), Path("/Library/LaunchDaemons")]
@@ -1193,7 +1260,9 @@ def launch_items():
                 data = {}
             program = data.get("Program") or (data.get("ProgramArguments") or [""])[0]
             sig, detail = signature(program) if program else ("gone", "")
-            items[str(plist)] = f"{file_digest(plist)} {program} [{describe_sig(sig, detail)}]"
+            target = launch_target(data, program, sig)
+            items[str(plist)] = (f"{file_digest(plist)} {program} [{describe_sig(sig, detail)}]"
+                                 + (f" target={target}" if target else ""))
     return items
 
 
@@ -1210,7 +1279,7 @@ def persistence_snapshot():
         zdotdir / ".zshrc", zdotdir / ".zprofile", HOME / ".bash_profile", HOME / ".bashrc",
     ]
     for path in watched:
-        digest = file_digest(path)
+        digest = content_mark(path)
         if digest:
             snapshot[f"file:{path}"] = digest
     sudoers = Path("/etc/sudoers.d")
@@ -1265,7 +1334,7 @@ def short_path(path, width):
 
 
 def persistence_row(key, value):
-    match = re.match(r"^(\w+) (.*?) ?\[(\w+)(?: \((.*)\))?\]$", value)
+    match = re.match(r"^(\w+) (.*?) ?\[(\w+)(?: \((.*)\))?\](?: target=\S+)?$", value)
     kind, _, target = key.partition(":")
     if not match:
         return short_path(target, 44) if "/" in target else key, "", ""
@@ -1282,17 +1351,24 @@ def persistence_row(key, value):
     return name, command, "script" if command.startswith(f"{Path(program).name}: ") else signer
 
 
-def check_persistence(accept):
+def check_persistence(accept, show_all):
     current = persistence_snapshot()
     try:
         previous = json.loads(BASELINE.read_text())
     except (OSError, ValueError):
         previous = None
     print(f"==> Startup items and system hooks ({len(current)})")
-    rows = {key: persistence_row(key, value) for key, value in current.items()}
+    flags, notes = {}, {}
+    for key, value in current.items():
+        if previous is None or same_state(previous.get(key), value):
+            flags[key] = " "
+        else:
+            flags[key] = "+" if key not in previous else "~"
+            notes[key] = change_reason(previous.get(key), value).partition(": ")[2]
+    listed = [key for key in current if previous is None or show_all or flags[key] != " "]
+    rows = {key: persistence_row(key, current[key]) for key in listed}
     name_width = max((len(row[0]) for row in rows.values()), default=0)
     program_width = max((len(row[1]) for row in rows.values()), default=0)
-    changes = 0
     remaining = dict(rows)
     for prefix, title in PERSISTENCE_GROUPS:
         members = {key: row for key, row in remaining.items() if key.startswith(prefix)}
@@ -1301,17 +1377,12 @@ def check_persistence(accept):
         print(f"    {title} ({len(members)})")
         for key, (name, program, signer) in members.items():
             del remaining[key]
-            flag = " "
-            if previous is not None and key not in previous:
-                flag = "+"
-            elif previous is not None and previous[key] != current[key]:
-                flag = "~"
-            changes += flag != " "
-            print(f"      {flag} {name:<{name_width}}  {program:<{program_width}}  {signer}".rstrip())
+            note = f"  ({notes[key]})" if notes.get(key) else ""
+            print(f"      {flags[key]} {name:<{name_width}}  {program:<{program_width}}  {signer}{note}".rstrip())
     removed = [key for key in previous or {} if key not in current]
     for key in removed:
         print(f"      - {key.partition(':')[2]}")
-    changes += len(removed)
+    changes = len(removed) + sum(flag != " " for flag in flags.values())
     if previous is None:
         print("    first run: review the list above, then record it with: guard check --accept")
     elif changes:
@@ -1429,7 +1500,7 @@ def check_packages(paths):
 def cmd_check(args):
     check_network()
     check_packages(args.deps)
-    check_persistence(args.accept)
+    check_persistence(args.accept, args.all)
     print("==> Not covered here")
     print("    login items, browser extensions, kernel and system extensions: open KnockKnock")
     return 0
@@ -1445,6 +1516,7 @@ def main():
     report.add_argument("--all", action="store_true", help="include LOW entries")
     check = commands.add_parser("check", help="one-off infection triage")
     check.add_argument("--accept", action="store_true", help="record the current startup items as known")
+    check.add_argument("--all", action="store_true", help="list every startup item, not only the changed ones")
     check.add_argument("--deps", action="append", default=[], metavar="DIR",
                        help="project folder whose lockfiles to scan (repeatable)")
     commands.add_parser("update-lists", help="download the threat lists now")
