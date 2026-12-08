@@ -301,7 +301,7 @@ brew bundle install --verbose --file "$DOTFILES_PATH/brew/Brewfile"
 # `|| true`: cleanup (without --force) exits nonzero whenever removal
 # candidates exist — fatal under set -e
 brew bundle cleanup --file "$DOTFILES_PATH/brew/Brewfile" </dev/null || true
-apps_wrangler_login
+apps_logins
 
 create_link "$DOTFILES_PATH/git/config" "$XDG_CONFIG_HOME/git/config"
 create_link "$DOTFILES_PATH/git/ignore" "$XDG_CONFIG_HOME/git/ignore"
