@@ -90,6 +90,24 @@ class MacCommands(unittest.IsolatedAsyncioTestCase):
             [reply] = await self.command(cmd)
             self.assertTrue("기본 출력 장치" in reply["text"] or "출력 장치가" in reply["text"])
 
+    async def test_guard_views(self):
+        if not bot.macos.GUARD.exists():
+            self.skipTest("guard is not installed")
+        seen = []
+
+        async def fake_run(*argv, **kwargs):
+            seen.append(argv[1:])
+            return 0, "보안 요약".encode(), b""
+
+        with patch.object(bot, "run", fake_run):
+            for text, view in [("/guard", ("brief",)), ("/guard check", ("check",)), ("/guard help", ("guide",))]:
+                [reply] = await self.command(text)
+                self.assertEqual(reply["text"], "보안 요약")
+                self.assertEqual(seen[-1], view)
+            [reply] = await self.command("/guard rm")
+            self.assertIn("사용법", reply["text"])
+            self.assertEqual(len(seen), 3)
+
     async def test_power_requires_confirmation(self):
         for cmd in ("off", "restart", "sleep"):
             [reply] = await self.command("/" + cmd)

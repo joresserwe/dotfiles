@@ -471,6 +471,19 @@ async def cmd_volume(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keys)
 
 
+@owner_only
+async def cmd_guard(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    typing = asyncio.create_task(keep_typing(update, ctx))
+    try:
+        text = await macos.guard(run, " ".join(ctx.args))
+    except (RuntimeError, TimeoutError) as e:
+        await update.effective_message.reply_text(f"⚠️ {e or '시간이 너무 오래 걸려 멈췄어요'}")
+        return
+    finally:
+        typing.cancel()
+    await reply_long(update, text)
+
+
 SESSION_STATES = {
     "busy": (0, "🔵", "작업 중"),
     "waiting": (1, "🟠", "응답 필요"),
@@ -884,6 +897,8 @@ COMMANDS = [
 if MAC:
     COMMANDS = [(c, d.replace("PC", "Mac")) for c, d in COMMANDS]
     COMMANDS.extend([("start", "시작 안내"), ("help", "명령 목록"), ("vol", "볼륨 조절")])
+    if macos.GUARD.exists():
+        COMMANDS.append(("guard", "보안 상태 (/guard report, check, help)"))
 else:
     COMMANDS.append(("wakemac", "Mac 깨우기 (처음엔 /wakemac IP MAC)"))
 
@@ -982,6 +997,8 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("btw", cmd_btw))
     if not MAC:
         app.add_handler(CommandHandler("wakemac", cmd_wakemac))
+    elif macos.GUARD.exists():
+        app.add_handler(CommandHandler("guard", cmd_guard))
     for action in POWER:
         app.add_handler(CommandHandler(action, power_command(action)))
     app.add_handler(CallbackQueryHandler(on_callback))

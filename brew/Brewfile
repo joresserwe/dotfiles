@@ -159,8 +159,15 @@ if OS.mac?
   if dotfiles_apps.include?("maccare")
     brew "mole"
     cask "malwarebytes"
+  end
+  if dotfiles_apps.include?("maccare") || dotfiles_apps.include?("guard")
     cask "knockknock"
     cask "blockblock"
+  end
+  if dotfiles_apps.include?("guard")
+    brew "osv-scanner"
+    cask "lulu"
+    cask "ransomwhere"
   end
   if dotfiles_apps.include?("market")
     brew "age"

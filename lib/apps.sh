@@ -5,7 +5,7 @@ DOTFILES_SELECT=0
 apps_all() {
   printf '%s\n' codex antigravity kiro telegram bitwarden gcloud wrangler oci
   if [ -n "${WSL_DISTRO_NAME:-}" ]; then printf '%s\n' market; fi
-  if [ "$(detect_os)" = darwin ]; then printf '%s\n' market maccare rustdesk-lid; fi
+  if [ "$(detect_os)" = darwin ]; then printf '%s\n' market maccare rustdesk-lid guard; fi
 }
 
 apps_describe() {
@@ -29,6 +29,7 @@ apps_describe() {
       else echo "market gauge for zebar (asks for its password)"; fi ;;
     maccare) echo "mac-care: Mole, Malwarebytes, KnockKnock, BlockBlock" ;;
     rustdesk-lid) echo "Use a 4K virtual display and keep the MacBook awake during incoming RustDesk desktop sessions" ;;
+    guard) echo "guard: connection capture + alerts, LuLu, RansomWhere, KnockKnock, BlockBlock, osv-scanner" ;;
   esac
 }
 
@@ -99,6 +100,7 @@ _apps_detect() {
     market) [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key" ] ;;
     maccare) [ -L "$HOME/.local/bin/mac-care" ] || [ -d /Applications/KnockKnock.app ] ;;
     rustdesk-lid) [ -f /Library/LaunchDaemons/com.dotfiles.rustdesk-lid.plist ] ;;
+    guard) [ -f /Library/LaunchDaemons/com.dotfiles.guard-capture.plist ] ;;
     *) return 1 ;;
   esac
 }
@@ -448,7 +450,10 @@ _apps_remove_maccare() {
   local c
   rm -f "$HOME/.local/bin/mac-care"
   _apps_brew_remove formula mole "$1"
-  for c in malwarebytes knockknock blockblock; do _apps_brew_remove cask "$c" "$1"; done
+  _apps_brew_remove cask malwarebytes "$1"
+  if ! app_enabled guard; then
+    for c in knockknock blockblock; do _apps_brew_remove cask "$c" "$1"; done
+  fi
   if [ "$1" = 1 ]; then
     rm -rf "$HOME/.config/mole" "$HOME/.cache/mole" \
       "$HOME/Library/Logs/mole" "${XDG_STATE_HOME:-$HOME/.local/state}/mac-care"
@@ -460,6 +465,27 @@ _apps_remove_rustdesk-lid() {
   sh "$DOTFILES_PATH/rustdesk-lid/setup-displays.sh" uninstall || return 1
   sh "$DOTFILES_PATH/rustdesk-lid/setup.sh" uninstall \
     || log_manual "RustDesk lid service: removal failed; run sh \"$DOTFILES_PATH/rustdesk-lid/setup.sh\" uninstall"
+}
+
+_apps_remove_guard() {
+  local c
+  sh "$DOTFILES_PATH/guard/setup-agent.sh" uninstall || true
+  if [ "$1" = 1 ]; then
+    sh "$DOTFILES_PATH/guard/setup.sh" uninstall --purge
+  else
+    sh "$DOTFILES_PATH/guard/setup.sh" uninstall
+  fi || log_manual "guard: capture service removal failed; run sh \"$DOTFILES_PATH/guard/setup.sh\" uninstall"
+  rm -f "$HOME/.local/bin/guard"
+  _apps_brew_remove formula osv-scanner "$1"
+  for c in lulu ransomwhere; do _apps_brew_remove cask "$c" "$1"; done
+  if ! app_enabled maccare; then
+    for c in knockknock blockblock; do _apps_brew_remove cask "$c" "$1"; done
+  fi
+  if [ "$1" = 1 ]; then
+    rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/guard" "${XDG_CACHE_HOME:-$HOME/.cache}/guard-osv" \
+      "$HOME/Documents/aaa-records"
+  fi
+  log_done "guard removed (capture service, analyzer, LuLu, RansomWhere, osv-scanner)"
 }
 
 _apps_clipboard_cleanup() {

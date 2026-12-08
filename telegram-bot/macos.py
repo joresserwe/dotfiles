@@ -12,6 +12,14 @@ INBOX = HOME / "Documents/telegram-inbox"
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "telegram-bot/config.json"
 STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "telegram-bot"
 REPO = Path(__file__).resolve().parent.parent
+GUARD = HOME / ".local/bin/guard"
+GUARD_VIEWS = {
+    "": ["brief"],
+    "status": ["status"],
+    "report": ["report", "--days", "7"],
+    "check": ["check"],
+    "help": ["guide"],
+}
 
 POWER = {
     "sleep": ("잠자기로 전환할까요", "🌙 Mac을 재워요", ["/usr/bin/pmset", "sleepnow"]),
@@ -29,6 +37,14 @@ async def checked(run, *argv, **kwargs):
     if rc:
         raise RuntimeError((err or out).decode(errors="replace").strip() or f"{argv[0]}: exit {rc}")
     return out
+
+
+async def guard(run, arg):
+    view = GUARD_VIEWS.get(arg.strip().lower())
+    if view is None:
+        raise RuntimeError("사용법: /guard [status|report|check|help]")
+    out = await checked(run, str(GUARD), *view, timeout=300)
+    return out.decode(errors="replace")
 
 
 async def volume(run, arg):

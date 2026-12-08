@@ -484,6 +484,22 @@ fi
 if app_enabled maccare; then
 	create_link "$DOTFILES_PATH/bin/mac-care" "$HOME/.local/bin/mac-care"
 fi
+if app_enabled guard; then
+	create_link "$DOTFILES_PATH/bin/guard" "$HOME/.local/bin/guard"
+	if sh "$DOTFILES_PATH/guard/setup.sh" install; then
+		sh "$DOTFILES_PATH/guard/setup-agent.sh" install \
+			|| log_manual "guard: analyzer failed to load; run sh \"$DOTFILES_PATH/guard/setup-agent.sh\" install"
+	else
+		log_manual "guard: capture service installation failed; run sh \"$DOTFILES_PATH/guard/setup.sh\" install"
+	fi
+	if guard_steps=$("$HOME/.local/bin/guard" steps); then
+		while IFS= read -r guard_step; do
+			[[ -z "$guard_step" ]] || add_manual "$guard_step"
+		done <<<"$guard_steps"
+	else
+		log_manual "guard: could not list the remaining setup steps; run guard status"
+	fi
+fi
 
 # Telegram: the macOS command bot and a settings-sync reminder.
 if app_enabled telegram; then
