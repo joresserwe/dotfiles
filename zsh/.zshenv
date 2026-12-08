@@ -86,6 +86,10 @@ export DOTNET_GENERATE_ASPNET_CERTIFICATE=false
 
 export GNUPGHOME="$XDG_DATA_HOME/gnupg"
 
+export OCI_CLI_CONFIG_FILE="$XDG_CONFIG_HOME/oci/config"
+export OCI_CONFIG_FILE="$OCI_CLI_CONFIG_FILE"
+export OCI_CLI_RC_FILE="$XDG_CONFIG_HOME/oci/oci_cli_rc"
+
 # node REPL history — defaults to ~/.node_repl_history; the parent dir must
 # already exist or node silently disables history persistence
 export NODE_REPL_HISTORY="$XDG_STATE_HOME/node/repl_history"

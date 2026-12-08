@@ -224,10 +224,50 @@ apps_logins() {
     && ! grep -q '^oauth_token' "${XDG_CONFIG_HOME:-$HOME/.config}/.wrangler/config/default.toml" 2>/dev/null; then
     _apps_login Cloudflare wrangler login
   fi
-  if app_enabled oci && [ ! -f "${OCI_CLI_CONFIG_FILE:-$HOME/.oci/config}" ]; then
-    _apps_login "Oracle Cloud (pick your home region)" oci setup bootstrap --profile-name DEFAULT
+  if app_enabled oci; then
+    _apps_oci_relocate
+    if [ ! -f "$(_apps_oci_config)" ]; then
+      _apps_login "Oracle Cloud (pick your home region)" \
+        oci setup bootstrap --profile-name DEFAULT --config-location "$(_apps_oci_config)"
+      _apps_oci_relocate
+    fi
   fi
   return 0
+}
+
+_apps_oci_config() {
+  printf '%s\n' "${OCI_CLI_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/oci/config}"
+}
+
+_apps_oci_relocate() {
+  local old="$HOME/.oci" cfg keys p
+  [ -d "$old" ] || return 0
+  cfg="$(_apps_oci_config)"
+  keys="${XDG_DATA_HOME:-$HOME/.local/share}/oci"
+  mkdir -p "$(dirname "$cfg")" "$keys" && chmod 700 "$(dirname "$cfg")" "$keys" || return 0
+  if [ -f "$old/config" ] && [ ! -e "$cfg" ]; then mv "$old/config" "$cfg"; fi
+  if [ -f "$old/oci_cli_rc" ] && [ ! -e "${OCI_CLI_RC_FILE:-$(dirname "$cfg")/oci_cli_rc}" ]; then
+    mv "$old/oci_cli_rc" "${OCI_CLI_RC_FILE:-$(dirname "$cfg")/oci_cli_rc}"
+  fi
+  for p in "$old"/sessions/*/; do
+    [ -d "$p" ] || continue
+    p="$(basename "$p")"
+    if [ -e "$keys/$p" ]; then
+      log_manual "oci: $keys/$p already exists, so $old/sessions/$p was left in place"
+      continue
+    fi
+    mv "$old/sessions/$p" "$keys/$p"
+  done
+  rmdir "$old/sessions" 2>/dev/null || true
+  if [ -f "$cfg" ] && grep -q -e "$old/sessions/" -e '~/.oci/sessions/' "$cfg"; then
+    sed -e "s|$old/sessions/|$keys/|g" -e "s|~/.oci/sessions/|$keys/|g" "$cfg" >"$cfg.tmp" \
+      && mv "$cfg.tmp" "$cfg" && chmod 600 "$cfg"
+  fi
+  if rmdir "$old" 2>/dev/null; then
+    log_done "oci: moved ~/.oci to $(dirname "$cfg") and $keys"
+  else
+    log_manual "oci: $old still holds files that were not moved"
+  fi
 }
 
 _apps_login() {
@@ -432,7 +472,9 @@ _apps_remove_wrangler() {
 
 _apps_remove_oci() {
   _apps_brew_remove formula oci-cli "$1"
-  if [ "$1" = 1 ]; then rm -rf "$HOME/.oci"; fi
+  if [ "$1" = 1 ]; then
+    rm -rf "$HOME/.oci" "$(dirname "$(_apps_oci_config)")" "${XDG_DATA_HOME:-$HOME/.local/share}/oci"
+  fi
   log_done "oci removed$([ "$1" = 1 ] && printf ' (its API key stays registered in the Oracle Cloud console)')"
 }
 
