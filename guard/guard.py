@@ -1054,7 +1054,7 @@ def setup_steps():
     if not BASELINE.exists():
         steps.append("Full Disk Access: System Settings > Privacy & Security > Full Disk Access > turn on "
                      "BlockBlock, RansomWhere and KnockKnock; RansomWhere cannot watch files without it")
-        steps.append("KnockKnock: open it, turn off VirusTotal in its settings, press Scan and review "
+        steps.append("KnockKnock: open it, press Scan and review "
                      "login items, browser extensions and system extensions")
         steps.append("LuLu alerts: allow what matches something you just did; for ssh or curl pick the "
                      "endpoint scope; block when unsure (undo it under Rules)")

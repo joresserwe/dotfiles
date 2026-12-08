@@ -275,12 +275,25 @@ defaults write com.apple.WindowManager HideDesktop -bool true
 defaults write com.apple.WindowManager EnableStandardClickToShowDesktop -bool false
 
 hiddenbar_prefs="$HOME/Library/Preferences/com.dwarvesv.minimalbar"
+# pinnedSections: 1 = hidden behind the arrow, 0 = always shown
+hiddenbar_pins=()
+for pin in \
+	app.simpledisplay:1 bobko.aerospace:0 com.apple.TextInputMenuAgent:0 com.apple.UIKitSystemApp:0 \
+	com.apple.chronod:0 com.apple.controlcenter:1 com.apple.photolibraryd:0 com.apple.sharingd:0 \
+	com.apple.universalcontrol:0 com.bitwarden.desktop:1 com.carriez.rustdesk:0 com.dotfiles.market-bar:0 \
+	com.dotfiles.usage-bar:0 com.kyome.Neo.RunCat:0 com.lwouis.alt-tab-macos:1 com.macpaw.CleanMyMac5.Menu:1 \
+	com.microsoft.OneDrive-mac:1 com.objective-see.lulu.app:1 com.p5sys.jump.connect:1 \
+	com.pilotmoon.scroll-reverser:1 com.raycast.macos:1 com.sw33tlie.macshot.macshot:1 \
+	ru.keepcoder.Telegram:1 sandimax.Wallper:1; do
+	hiddenbar_pins+=("${pin%:*}" -int "${pin##*:}")
+done
 if ! {
 	defaults write "$hiddenbar_prefs" isAutoStart -int 1 &&
 		defaults write "$hiddenbar_prefs" isShowPreferences -int 0 &&
-		defaults write "$hiddenbar_prefs" numberOfSecondForAutoHide -int 30
+		defaults write "$hiddenbar_prefs" numberOfSecondForAutoHide -int 30 &&
+		defaults write "$hiddenbar_prefs" pinnedSections -dict-add "${hiddenbar_pins[@]}"
 } 2>/dev/null && (( ${new_apps[(Ie)Hidden Bar]} )); then
-	add_manual "Hidden Bar: in Preferences, turn on launch at login and set auto-hide to 30s"
+	add_manual "Hidden Bar: in Preferences, turn on launch at login, set auto-hide to 30s, and hide the icons pinned in install.sh"
 fi
 
 defaults write com.pilotmoon.scroll-reverser InvertScrollingOn -int 1
@@ -483,6 +496,13 @@ if app_enabled codex; then
 fi
 if app_enabled maccare; then
 	create_link "$DOTFILES_PATH/bin/mac-care" "$HOME/.local/bin/mac-care"
+fi
+if app_enabled maccare || app_enabled guard; then
+	defaults write com.objective-see.KnockKnock disableVTQueries -bool true
+	defaults write com.objective-see.KnockKnock alwaysRunAsRoot -bool true
+	defaults write com.objective-see.KnockKnock showTrustedItems -bool false
+	defaults write com.objective-see.KnockKnock startAtLogin -bool false
+	defaults write com.objective-see.KnockKnock noUpdateCheck -bool false
 fi
 if app_enabled guard; then
 	create_link "$DOTFILES_PATH/bin/guard" "$HOME/.local/bin/guard"
