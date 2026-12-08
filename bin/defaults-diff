@@ -32,6 +32,10 @@ STATE_DIR = os.path.join(
 )
 SNAPSHOT = os.path.join(STATE_DIR, "snapshot.json")
 LAST = os.path.join(STATE_DIR, "last.txt")
+USER_PREFS = os.path.expanduser("~/Library/Preferences")
+# Domains whose `defaults <domain>` resolves to an empty leftover sandbox
+# container while the app keeps its settings in ~/Library/Preferences.
+by_path = set()
 
 # Domains that churn on their own (caches, usage counters, sync state) and
 # never hold a setting worth scripting. Matched as regexes against the domain.
@@ -139,17 +143,26 @@ def to_jsonable(value):
     return {"unknown": repr(value)}
 
 
-def export(domain, current_host):
-    flag = ["-currentHost"] if current_host else []
-    raw = run(["defaults"] + flag + ["export", domain, "-"])
-    if not raw:
-        return {}
+def load_plist(raw):
     try:
         data = plistlib.loads(raw)
     except Exception:
         return {}
-    if not isinstance(data, dict):
-        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def export(domain, current_host):
+    flag = ["-currentHost"] if current_host else []
+    data = load_plist(run(["defaults"] + flag + ["export", domain, "-"]))
+    path = os.path.join(USER_PREFS, domain + ".plist")
+    if not data and not current_host and domain != "NSGlobalDomain" and os.path.isfile(path):
+        try:
+            with open(path, "rb") as f:
+                data = load_plist(f.read())
+        except OSError:
+            data = {}
+        if data:
+            by_path.add(domain)
     return {k: to_jsonable(v) for k, v in data.items() if not ignored_key(k)}
 
 
@@ -177,9 +190,17 @@ def sh_quote(s):
     return "'" + s.replace("'", "'\\''") + "'"
 
 
+def domain_arg(scope, domain):
+    if domain == "NSGlobalDomain":
+        return "-g"
+    if scope == "user" and domain in by_path:
+        return '"$HOME/Library/Preferences/{}"'.format(domain)
+    return sh_quote(domain)
+
+
 def write_cmd(scope, domain, key, v):
     host = "-currentHost " if scope == "currentHost" else ""
-    dom = "-g" if domain == "NSGlobalDomain" else sh_quote(domain)
+    dom = domain_arg(scope, domain)
     prefix = "defaults {}write {} {}".format(host, dom, sh_quote(key))
     (kind, val), = v.items()
     if kind == "bool":
@@ -196,7 +217,7 @@ def write_cmd(scope, domain, key, v):
 
 def delete_cmd(scope, domain, key):
     host = "-currentHost " if scope == "currentHost" else ""
-    dom = "-g" if domain == "NSGlobalDomain" else sh_quote(domain)
+    dom = domain_arg(scope, domain)
     return "defaults {}delete {} {}".format(host, dom, sh_quote(key))
 
 
