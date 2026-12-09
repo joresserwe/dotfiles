@@ -18,6 +18,7 @@ from bisect import bisect_right
 from pathlib import Path
 
 HOME = Path.home()
+DOTFILES = Path(__file__).resolve().parent.parent
 
 
 def xdg(name, fallback):
@@ -1204,7 +1205,7 @@ def content_mark(path):
     return file_digest(real)
 
 
-def launch_target(data, program, sig):
+def launch_files(data, program, sig):
     candidates = []
     if program and sig not in TRUSTED_SIGS:
         candidates.append(Path(program))
@@ -1223,7 +1224,11 @@ def launch_target(data, program, sig):
                 if path.suffix in SCRIPT_SUFFIXES or (
                         os.access(path, os.X_OK) and signature(str(path))[0] not in TRUSTED_SIGS):
                     candidates.append(path)
-    marks = [mark for mark in (content_mark(path) for path in dict.fromkeys(candidates)) if mark]
+    return list(dict.fromkeys(candidates))
+
+
+def launch_target(data, program, sig):
+    marks = [mark for mark in (content_mark(path) for path in launch_files(data, program, sig)) if mark]
     if not marks:
         return ""
     if all(mark == "git-clean" for mark in marks):
@@ -1333,6 +1338,43 @@ def short_path(path, width):
     return path if len(path) <= width else "…" + path[1 - width:]
 
 
+def signer_label(sig, detail):
+    if sig == "other":
+        return f"self-signed: {detail}"
+    return SIG_LABELS.get(sig) or re.sub(r" \(\w+\)$", "", detail) or sig
+
+
+def committed(path):
+    blob = run(["git", "hash-object", "--no-filters", "--", str(path)]).stdout.strip()
+    listing = run(["git", "-C", str(DOTFILES), "ls-tree", "-r", "HEAD"]).stdout
+    return bool(blob) and any(line.split()[2:3] == [blob] for line in listing.splitlines())
+
+
+def file_owner(path):
+    try:
+        real = Path(path).resolve(strict=True)
+    except OSError:
+        return 3, SIG_LABELS["gone"]
+    if DOTFILES in real.parents:
+        return (0, "dotfiles") if git_clean(real) else (4, "dotfiles, NOT AS COMMITTED")
+    if committed(real):
+        return 0, "dotfiles"
+    if real.suffix in SCRIPT_SUFFIXES:
+        return 1, "script"
+    return 2, signer_label(*signature(str(real)))
+
+
+def launch_owner(plist, program, sig):
+    try:
+        data = plistlib.loads(Path(plist).read_bytes())
+    except Exception:
+        return ""
+    files = launch_files(data, program, sig)
+    if Path(program).name in INTERPRETERS:
+        files = [path for path in files if path != Path(program)]
+    return max(file_owner(path) for path in files)[1] if files else ""
+
+
 def persistence_row(key, value):
     match = re.match(r"^(\w+) (.*?) ?\[(\w+)(?: \((.*)\))?\](?: target=\S+)?$", value)
     kind, _, target = key.partition(":")
@@ -1340,15 +1382,16 @@ def persistence_row(key, value):
         return short_path(target, 44) if "/" in target else key, "", ""
     program, sig, detail = match.group(2), match.group(3), match.group(4) or ""
     name = Path(target).name.removesuffix(".plist")
-    signer = SIG_LABELS.get(sig) or re.sub(r" \(\w+\)$", "", detail) or sig
+    signer = signer_label(sig, detail)
     if sig == "gone" and not program:
         signer = "empty, runs nothing"
-    if sig == "other":
-        signer = f"self-signed: {detail}"
+    if kind == "helper" and sig not in TRUSTED_SIGS:
+        return name, "", file_owner(target)[1]
     if kind != "launch" or not program:
         return name, "", signer
     command = launch_command(target, program, 60)
-    return name, command, "script" if command.startswith(f"{Path(program).name}: ") else signer
+    fallback = "script" if command.startswith(f"{Path(program).name}: ") else signer
+    return name, command, launch_owner(target, program, sig) or fallback
 
 
 def check_persistence(accept, show_all):
