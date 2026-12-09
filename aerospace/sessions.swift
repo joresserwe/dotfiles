@@ -17,6 +17,7 @@ struct Entry {
 func run(_ path: String, _ arguments: [String]) -> String? {
     let process = Process()
     let output = Pipe()
+    let exited = DispatchSemaphore(value: 0)
     var environment = ProcessInfo.processInfo.environment
     environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (environment["PATH"] ?? "/usr/bin:/bin")
     process.environment = environment
@@ -24,9 +25,10 @@ func run(_ path: String, _ arguments: [String]) -> String? {
     process.arguments = arguments
     process.standardOutput = output
     process.standardError = FileHandle.nullDevice
+    process.terminationHandler = { _ in exited.signal() }
     guard (try? process.run()) != nil else { return nil }
     let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
+    exited.wait()
     guard process.terminationStatus == 0 else { return nil }
     return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
 }
