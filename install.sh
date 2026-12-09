@@ -162,6 +162,17 @@ fi
 echo "Configuring karabiner..."
 # copied (not symlinked) — the app overwrites symlinks on save.
 cp "$DOTFILES_PATH/karabiner/karabiner.json" "$XDG_CONFIG_HOME/karabiner/karabiner.json"
+grab_label=com.dotfiles.rustdesk-grab
+grab_plist="$HOME/Library/LaunchAgents/$grab_label.plist"
+mkdir -p "$HOME/Library/LaunchAgents"
+if ! cmp -s "$DOTFILES_PATH/karabiner/$grab_label.plist" "$grab_plist"; then
+	launchctl bootout "gui/$(id -u)/$grab_label" 2>/dev/null || true
+	install -m 644 "$DOTFILES_PATH/karabiner/$grab_label.plist" "$grab_plist"
+fi
+if ! launchctl print "gui/$(id -u)/$grab_label" >/dev/null 2>&1; then
+	launchctl bootstrap "gui/$(id -u)" "$grab_plist" \
+		|| log_manual "karabiner: RustDesk key agent failed to load — re-run this script"
+fi
 
 # -----------------------------------------------------------------------------------------------
 
@@ -470,6 +481,22 @@ if ! grep -qs '^auth.*pam_tid\.so' /etc/pam.d/sudo_local; then
 fi
 ensure_dir "$HOME/.local/bin"
 /usr/bin/swiftc "$DOTFILES_PATH/aerospace/cycle.swift" -o "$HOME/.local/bin/aerospace-cycle" || exit 1
+if [ ! -x "$HOME/.local/bin/aerospace-sessions" ] \
+	|| [ "$DOTFILES_PATH/aerospace/sessions.swift" -nt "$HOME/.local/bin/aerospace-sessions" ]; then
+	/usr/bin/swiftc "$DOTFILES_PATH/aerospace/sessions.swift" -o "$HOME/.local/bin/aerospace-sessions" || exit 1
+fi
+sessions_label=com.dotfiles.aerospace-sessions
+sessions_plist="$HOME/Library/LaunchAgents/$sessions_label.plist"
+if ! cmp -s "$DOTFILES_PATH/aerospace/$sessions_label.plist" "$sessions_plist"; then
+	launchctl bootout "gui/$(id -u)/$sessions_label" 2>/dev/null || true
+	install -m 644 "$DOTFILES_PATH/aerospace/$sessions_label.plist" "$sessions_plist"
+fi
+if launchctl print "gui/$(id -u)/$sessions_label" >/dev/null 2>&1; then
+	launchctl kickstart -k "gui/$(id -u)/$sessions_label"
+else
+	launchctl bootstrap "gui/$(id -u)" "$sessions_plist" \
+		|| log_manual "aerospace: session picker agent failed to load — re-run this script"
+fi
 create_link "$DOTFILES_PATH/aerospace/yazi-pick/yazi-pick" "$HOME/.local/bin/yazi-pick"
 create_link "$DOTFILES_PATH/bin/term-spawn" "$HOME/.local/bin/term-spawn"
 create_link "$DOTFILES_PATH/bin/diskhogs" "$HOME/.local/bin/diskhogs"
