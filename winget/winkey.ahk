@@ -957,9 +957,7 @@ JumpToWindow(idx) {
 ~F13 & a::JumpToWindow(1)
 ~F13 & s:: {
     if GetKeyState("Shift", "P") {
-        MarkHotkey("ShareXRegion")
-        Run('"' A_ProgramFiles '\ShareX\ShareX.exe" -RectangleRegion')
-        return
+        return ShareX("-RectangleRegion")
     }
     JumpToWindow(2)
 }
@@ -978,6 +976,17 @@ JumpToWindow(idx) {
         WinActivate(hwnd)
 }
 #HotIf
+
+#HotIf !sessPicking && !sessTrigger && !sessForward && GetKeyState("F13")
+^!s::ShareX("-RectangleRegion")
+^!v::ShareX("-ScreenRecorder")
+^!+v::ShareX("-ScreenRecorderGIF")
+#HotIf
+
+ShareX(task) {
+    MarkHotkey("ShareX" task)
+    Run('"' A_ProgramFiles '\ShareX\ShareX.exe" ' task)
+}
 
 HideZebarFromAltTab() {
     for hwnd in WinGetList("ahk_exe zebar.exe") {
