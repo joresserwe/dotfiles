@@ -1,0 +1,9 @@
+[Unit]
+Description=dotfiles guard nftables block list
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/dotfiles-guard/block.sh
+
+[Install]
+WantedBy=multi-user.target

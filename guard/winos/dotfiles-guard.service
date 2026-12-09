@@ -1,0 +1,13 @@
+[Unit]
+Description=dotfiles guard analyzer
+
+[Service]
+ExecStart=/usr/bin/python3 -I -B %E/.dotfiles/guard/winos/linux.py watch
+StandardOutput=append:%S/guard/watch.log
+StandardError=inherit
+Restart=always
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=default.target

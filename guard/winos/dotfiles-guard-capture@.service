@@ -1,0 +1,10 @@
+[Unit]
+Description=dotfiles guard capture (%i)
+
+[Service]
+ExecStart=/usr/local/libexec/dotfiles-guard/capture.sh %i
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

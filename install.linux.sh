@@ -450,6 +450,27 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
   else
     log_skip "Kiro image clipboard: systemd not running"
   fi
+
+  if app_enabled guard; then
+    if sh "$DOTFILES_PATH/guard/winos/setup.sh" install; then
+      ensure_dir "$XDG_STATE_HOME/guard"
+      create_link "$DOTFILES_PATH/guard/winos/guard" "$HOME/.local/bin/guard"
+      create_link "$DOTFILES_PATH/guard/winos/dotfiles-guard.service" \
+        "$XDG_CONFIG_HOME/systemd/user/dotfiles-guard.service"
+      if [[ ! -f "$XDG_STATE_HOME/guard/canary.json" ]]; then
+        "$HOME/.local/bin/guard" --wsl init || log_manual "guard (WSL): first setup failed; run guard --wsl init"
+      fi
+      systemctl --user daemon-reload || true
+      systemctl --user enable dotfiles-guard.service >/dev/null 2>&1 || true
+      if systemctl --user restart dotfiles-guard.service; then
+        log_done "guard (WSL): connection tracer, DNS capture, nftables block list and analyzer running"
+      else
+        log_manual "guard (WSL): analyzer did not start; see systemctl --user status dotfiles-guard.service"
+      fi
+    else
+      log_manual "guard (WSL): capture services not installed; run sh \"$DOTFILES_PATH/guard/winos/setup.sh\" install"
+    fi
+  fi
 else
   log_skip "WSL helpers: not running under WSL"
 fi
@@ -1151,6 +1172,24 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
       fi
       if win_home="$(_apps_win_home)" && [[ ! -f "$win_home/AppData/Local/telegram-bot/config.json" ]]; then
         log_manual "telegram-bot: not connected yet, run $DOTFILES_PATH/telegram-bot/setup.sh"
+      fi
+    fi
+
+    if app_enabled guard; then
+      guard_out="$(powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+        -File "${dotfiles_win}\\guard\\winos\\setup.ps1" install </dev/null 2>&1 | tr -d '\r' || true)"
+      printf '%s\n' "$guard_out" | sed 's/^/    /'
+      if [[ "$guard_out" == *"guard: ready"* ]]; then
+        log_done "guard (Windows): Sysmon, Defender rules, firewall block list and analyzer task 'dotfiles-guard'"
+      else
+        log_manual "guard (Windows): setup did not finish; run powershell -ExecutionPolicy Bypass -File ${dotfiles_win}\\guard\\winos\\setup.ps1 from an elevated terminal"
+      fi
+      if [[ -x "$HOME/.local/bin/guard" ]] && guard_steps="$("$HOME/.local/bin/guard" steps 2>/dev/null)"; then
+        while IFS= read -r guard_step; do
+          [[ -z "$guard_step" ]] || add_manual "$guard_step"
+        done <<<"$guard_steps"
+      else
+        log_manual "guard: could not list the remaining setup steps; run guard status"
       fi
     fi
 

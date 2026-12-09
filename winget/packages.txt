@@ -27,4 +27,4 @@ ajeetdsouza.zoxide
 OpenJS.NodeJS.LTS
 
 Telegram.TelegramDesktop @telegram
-astral-sh.uv @telegram
+astral-sh.uv @telegram,guard

@@ -1,0 +1,9 @@
+[Unit]
+Description=Reload the dotfiles guard block list when it changes
+
+[Path]
+PathChanged=@BLOCK_FILE@
+Unit=dotfiles-guard-block.service
+
+[Install]
+WantedBy=multi-user.target

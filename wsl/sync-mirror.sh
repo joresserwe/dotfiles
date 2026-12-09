@@ -44,7 +44,7 @@ fi
 rm -f "$wslconfig_tmp"
 
 # rsync without perms/owner flags — drvfs rejects chmod/chown metadata.
-for d in glazewm winget claude surfingkeys telegram-bot; do
+for d in glazewm winget claude surfingkeys telegram-bot guard; do
   rsync -rlt --delete "$DOTFILES_PATH/$d/" "$mirror/$d/" || status=1
 done
 

@@ -57,6 +57,14 @@ if MAC:
 else:
     APP_DIR = Path(os.environ["LOCALAPPDATA"]) / "telegram-bot"
     CONFIG_FILE = APP_DIR / "config.json"
+    GUARD_SETUP = APP_DIR.parent / "guard" / "setup.json"
+    GUARD_VIEWS = {
+        "": ["brief"],
+        "status": ["status"],
+        "report": ["report", "--days", "7"],
+        "check": ["check"],
+        "help": ["guide"],
+    }
 STATE_FILE = APP_DIR / "state.json"
 MIRROR = Path(__file__).resolve().parent.parent
 AHK = Path(r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe")
@@ -471,11 +479,33 @@ async def cmd_volume(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keys)
 
 
+async def winos_guard(arg: str) -> str:
+    view = GUARD_VIEWS.get(arg.strip().lower())
+    if view is None:
+        raise RuntimeError("사용법: /guard [status|report|check|help]")
+    sides = [("Windows", [sys.executable, "-I", "-B", str(MIRROR / "guard/winos/windows.py"), *view])]
+    if view != ["guide"]:
+        sides.append(("WSL", [
+            "wsl.exe", "-d", CFG["wsl_distro"], "-e", "/usr/bin/python3", "-I", "-B",
+            f"{CFG['wsl_dotfiles']}/guard/winos/linux.py", *view,
+        ]))
+    results = await asyncio.gather(*(run(*argv, timeout=300) for _, argv in sides), return_exceptions=True)
+    parts = []
+    for (label, _), result in zip(sides, results):
+        if isinstance(result, BaseException):
+            text = f"⚠️ {result or '시간이 너무 오래 걸려 멈췄어요'}"
+        else:
+            rc, out, err = result
+            text = (out or err).decode("utf-8", "replace").strip() or f"exit {rc}"
+        parts.append(text if view == ["brief"] or len(sides) == 1 else f"■ {label}\n{text}")
+    return "\n\n".join(parts)
+
+
 @owner_only
 async def cmd_guard(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     typing = asyncio.create_task(keep_typing(update, ctx))
     try:
-        text = await macos.guard(run, " ".join(ctx.args))
+        text = await (macos.guard(run, " ".join(ctx.args)) if MAC else winos_guard(" ".join(ctx.args)))
     except (RuntimeError, TimeoutError) as e:
         await update.effective_message.reply_text(f"⚠️ {e or '시간이 너무 오래 걸려 멈췄어요'}")
         return
@@ -901,6 +931,8 @@ if MAC:
         COMMANDS.append(("guard", "보안 상태 (/guard report, check, help)"))
 else:
     COMMANDS.append(("wakemac", "Mac 깨우기 (처음엔 /wakemac IP MAC)"))
+    if GUARD_SETUP.exists():
+        COMMANDS.append(("guard", "보안 상태 (/guard report, check, help)"))
 
 
 @owner_only
@@ -997,6 +1029,8 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("btw", cmd_btw))
     if not MAC:
         app.add_handler(CommandHandler("wakemac", cmd_wakemac))
+        if GUARD_SETUP.exists():
+            app.add_handler(CommandHandler("guard", cmd_guard))
     elif macos.GUARD.exists():
         app.add_handler(CommandHandler("guard", cmd_guard))
     for action in POWER:

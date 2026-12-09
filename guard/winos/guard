@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+side=both
+case "${1:-}" in
+  --wsl) side=wsl; shift ;;
+  --windows) side=windows; shift ;;
+esac
+command="${1:-status}"
+case "$command" in
+  status | report | check | brief | steps | update-lists | init) ;;
+  *) side=wsl ;;
+esac
+
+windows_ready() {
+  local mirror python
+  mirror="$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/mirror-path" 2>/dev/null)" || return 1
+  python="$(jq -r '.python // empty' "$(dirname "$mirror")/AppData/Local/guard/setup.json" 2>/dev/null)" || return 1
+  [ -n "$python" ] || return 1
+  windows_python="$(wslpath -u "$python")"
+  windows_analyzer="$(wslpath -w "$mirror/guard/winos/windows.py")"
+  [ -x "$windows_python" ]
+}
+
+heading() {
+  case "$command" in brief | steps) return 0 ;; esac
+  [ "$side" = both ] || return 0
+  printf '\033[1m── %s ──\033[0m\n' "$1"
+}
+
+rc=0
+if [ "$side" != windows ]; then
+  heading WSL
+  /usr/bin/python3 -I -B "$here/linux.py" "$@" || rc=$?
+fi
+if [ "$side" != wsl ]; then
+  if windows_ready; then
+    [ "$side" = both ] && echo
+    heading Windows
+    (cd "$(dirname "$windows_python")" && "$windows_python" -I -B "$windows_analyzer" "$@" </dev/null) | tr -d '\r' || rc=$?
+  else
+    echo "guard: the Windows side is not installed (run install.linux.sh from an elevated terminal)" >&2
+    rc=1
+  fi
+fi
+exit "$rc"

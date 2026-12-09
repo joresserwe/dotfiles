@@ -30,4 +30,8 @@ unzip
 # in this repo uses wslview — clipboard/browser interop goes through clip.exe.
 zsh
 age @market
+clang @guard
+libbpf-dev @guard
+nftables @guard
+tcpdump @guard
 xdg-user-dirs

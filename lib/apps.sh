@@ -4,7 +4,7 @@ DOTFILES_SELECT=0
 
 apps_all() {
   printf '%s\n' codex antigravity kiro telegram bitwarden gcloud wrangler oci
-  if [ -n "${WSL_DISTRO_NAME:-}" ]; then printf '%s\n' market; fi
+  if [ -n "${WSL_DISTRO_NAME:-}" ]; then printf '%s\n' market guard; fi
   if [ "$(detect_os)" = darwin ]; then printf '%s\n' market maccare rustdesk-lid guard; fi
 }
 
@@ -29,7 +29,9 @@ apps_describe() {
       else echo "market gauge for zebar (asks for its password)"; fi ;;
     maccare) echo "mac-care: Mole, Malwarebytes, KnockKnock, BlockBlock" ;;
     rustdesk-lid) echo "Use a 4K virtual display and keep the MacBook awake during incoming RustDesk desktop sessions" ;;
-    guard) echo "guard: connection capture + alerts, LuLu, RansomWhere, KnockKnock, BlockBlock, osv-scanner" ;;
+    guard)
+      if [ -n "${WSL_DISTRO_NAME:-}" ]; then echo "guard: connection capture + alerts on WSL and Windows, Sysmon, block lists, osv-scanner"
+      else echo "guard: connection capture + alerts, LuLu, RansomWhere, KnockKnock, BlockBlock, osv-scanner"; fi ;;
   esac
 }
 
@@ -100,7 +102,7 @@ _apps_detect() {
     market) [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key" ] ;;
     maccare) [ -L "$HOME/.local/bin/mac-care" ] || [ -d /Applications/KnockKnock.app ] ;;
     rustdesk-lid) [ -f /Library/LaunchDaemons/com.dotfiles.rustdesk-lid.plist ] ;;
-    guard) [ -f /Library/LaunchDaemons/com.dotfiles.guard-capture.plist ] ;;
+    guard) [ -f /Library/LaunchDaemons/com.dotfiles.guard-capture.plist ] || [ -f /etc/default/dotfiles-guard ] ;;
     *) return 1 ;;
   esac
 }
@@ -509,8 +511,39 @@ _apps_remove_rustdesk-lid() {
     || log_manual "RustDesk lid service: removal failed; run sh \"$DOTFILES_PATH/rustdesk-lid/setup.sh\" uninstall"
 }
 
+_apps_remove_guard_wsl() {
+  local ids purge=() flag=()
+  if [ "$1" = 1 ]; then purge=(-Purge) flag=(--purge); fi
+  systemctl --user disable --now dotfiles-guard.service >/dev/null 2>&1 || true
+  rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/dotfiles-guard.service" "$HOME/.local/bin/guard"
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  sh "$DOTFILES_PATH/guard/winos/setup.sh" uninstall "${flag[@]}" \
+    || log_manual "guard: capture service removal failed; run sh \"$DOTFILES_PATH/guard/winos/setup.sh\" uninstall"
+  if command -v powershell.exe >/dev/null 2>&1; then
+    powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+      -File "$(wslpath -w "$DOTFILES_PATH/guard/winos/setup.ps1")" uninstall "${purge[@]}" </dev/null 2>&1 \
+      | tr -d '\r' | sed 's/^/    /'
+    if [ "${PIPESTATUS[0]}" != 0 ]; then
+      log_manual "guard: the Windows side was not removed; re-run from an elevated terminal"
+    fi
+  fi
+  ids="$(_apps_orphans "$DOTFILES_PATH/winget/packages.txt" guard | paste -sd, -)"
+  if [ -n "$ids" ]; then _apps_win -Packages "$ids" || log_manual "guard: winget could not remove $ids"; fi
+  _apps_brew_remove formula osv-scanner "$1"
+  _apps_apt_remove guard
+  if [ "$1" = 1 ]; then
+    rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/guard" "${XDG_CACHE_HOME:-$HOME/.cache}/guard-osv" \
+      "$HOME/Documents/aaa-records"
+  fi
+  log_done "guard removed (WSL capture services and analyzer, Windows analyzer, Sysmon, firewall block list)"
+}
+
 _apps_remove_guard() {
   local c
+  if [ -n "${WSL_DISTRO_NAME:-}" ]; then
+    _apps_remove_guard_wsl "$1"
+    return 0
+  fi
   sh "$DOTFILES_PATH/guard/setup-agent.sh" uninstall || true
   if [ "$1" = 1 ]; then
     sh "$DOTFILES_PATH/guard/setup.sh" uninstall --purge

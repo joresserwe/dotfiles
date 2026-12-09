@@ -24,7 +24,7 @@ if (-not $src -or -not (Test-Path -LiteralPath $src)) {
   exit 0  # WSL down or var unset — keep serving the existing mirror
 }
 
-foreach ($d in 'glazewm', 'winget', 'claude', 'surfingkeys', 'telegram-bot') {
+foreach ($d in 'glazewm', 'winget', 'claude', 'surfingkeys', 'telegram-bot', 'guard') {
   robocopy "$src\$d" "$dst\$d" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
 }
 # profile.js is written into the mirror by install.linux.sh from WSL-side

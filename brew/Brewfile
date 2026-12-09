@@ -81,6 +81,7 @@ if OS.linux?
   brew "tmux"
   # Plugin manager for tmux
   brew "tpm"
+  brew "osv-scanner" if dotfiles_apps.include?("guard")
 end
 # Display directories as trees (with optional color/HTML output)
 brew "tree"
