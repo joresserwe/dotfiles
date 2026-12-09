@@ -51,6 +51,7 @@ INTERPRETERS = {
     "python.exe", "pythonw.exe", "py.exe", "uv.exe", "node.exe",
     "autohotkey.exe", "autohotkey32.exe", "autohotkey64.exe",
 }
+LAUNCHERS = INTERPRETERS | {"rundll32.exe", "regsvr32.exe"}
 SESSION_SUFFIX_RE = re.compile(r"_[0-9a-f]{4,8}$")
 COM_CLASS_RE = re.compile(r"^com (?=\{[^}]+\}$)|^com \{[^}]+\} ")
 ROTATING_NAME_RE = re.compile(r"\{[0-9A-Fa-f-]{36}\}|(?<=-)\d{12,}(?=-)")
@@ -969,6 +970,15 @@ class Watcher(base.Watcher):
             self.alert("MEDIUM", "health:sysmon-config", "sysmon-config", "the Sysmon configuration was changed")
         else:
             super().handle(event)
+
+    def check_startup(self):
+        for key, value, change, detail in core.startup_changes() or []:
+            state, _, reason = change.partition(": ")
+            programs, _, _ = launched(value.partition(" target=")[0])
+            routine = (key.startswith("service:") and _owners.get(key) == OWNER_LABELS["system"][1]
+                       and not any(os.path.basename(p).lower() in LAUNCHERS for p in programs))
+            self.alert("LOW" if routine else "MEDIUM", "startup", f"{key}|{value}",
+                       f"{state} startup item: {detail}" + (f" ({reason})" if reason else ""))
 
     def toast(self, heading, body):
         powershell(

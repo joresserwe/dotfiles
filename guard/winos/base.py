@@ -35,6 +35,22 @@ def allow_entries():
     return {line.strip() for line in lines if line.strip() and not line.startswith("#")}
 
 
+def fold(value):
+    return value.lower() if FOLD_PATHS else value
+
+
+_find_beacons = core.find_beacons
+
+
+def find_beacons(db, window):
+    accepted = {fold(entry) for entry in allow_entries() if "|" in entry}
+    return [finding for finding in _find_beacons(db, window)
+            if fold(f"{finding['path'] or finding['proc']}|{finding['target']}") not in accepted]
+
+
+core.find_beacons = find_beacons
+
+
 class Blocklist(core.Blocklist):
     def __init__(self):
         super().__init__()
@@ -67,7 +83,7 @@ class Blocklist(core.Blocklist):
         ranges.sort()
         self.hosts4, self.hosts6, self.ranges, self.names = hosts4, hosts6, ranges, names
         self.starts = [r[0] for r in ranges]
-        allow = allow_entries()
+        allow = {entry for entry in allow_entries() if "|" not in entry}
         self.allow = {a.lower() for a in allow if not is_path(a)}
         self.allow_prefixes = tuple(a.lower() if FOLD_PATHS else a for a in allow if is_path(a))
 
