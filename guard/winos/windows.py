@@ -52,6 +52,13 @@ INTERPRETERS = {
     "autohotkey.exe", "autohotkey32.exe", "autohotkey64.exe",
 }
 SESSION_SUFFIX_RE = re.compile(r"_[0-9a-f]{4,8}$")
+COM_CLASS_RE = re.compile(r"^com (?=\{[^}]+\}$)|^com \{[^}]+\} ")
+ROTATING_NAME_RE = re.compile(r"\{[0-9A-Fa-f-]{36}\}|(?<=-)\d{12,}(?=-)")
+MICROSOFT_PUBLISHERS = ("8wekyb3d8bbwe", "cw5n1h2txyewy")
+OWNER_LABELS = {
+    "system": (0, "part of Windows"), "microsoft": (1, "Microsoft"), "unknown": (4, "signature not readable"),
+    "gone": (5, "file missing"), "unsigned": (6, "NOT SIGNED"), "invalid": (7, "BAD SIGNATURE"),
+}
 
 
 def real(path):
@@ -687,11 +694,16 @@ def split_command(command):
     return parts[0], " ".join(parts[1:])
 
 
+def located(path):
+    if "\\" in path:
+        return path
+    inbox = WINDIR / "System32" / path
+    return str(inbox) if inbox.is_file() else ""
+
+
 def file_mark(path):
-    if "\\" not in path:
-        inbox = WINDIR / "System32" / path
-        path = str(inbox) if inbox.is_file() else path
-    if "\\" not in path:
+    path = located(path)
+    if not path:
         return ""
     if not os.path.isfile(path):
         return "missing"
@@ -703,25 +715,77 @@ def file_mark(path):
     return core.content_mark(path) or "missing"
 
 
-def command_target(command):
-    marks = []
+def class_server(clsid):
+    root = winreg.HKEY_CLASSES_ROOT
+    packages = registry_keys(root, rf"PackagedCom\ClassIndex\{clsid}")
+    if packages:
+        parts = sorted(packages)[-1].split("_")
+        return f"package {parts[0]}_{parts[-1]}"
+    for kind in ("InprocServer32", "LocalServer32"):
+        server = registry_value(root, rf"CLSID\{clsid}\{kind}", "")
+        if server:
+            return str(server)
+    return ""
+
+
+def launched(command):
+    programs, scripts, packages = [], [], []
     for action in command.split(" ; "):
-        if not action or action.startswith("com {"):
+        if action.startswith("com {"):
+            action = action.partition("} ")[2]
+            if action.startswith("package "):
+                packages.append(action[8:])
+                continue
+        if not action:
             continue
         program, rest = split_command(action)
-        marks.append(file_mark(program))
+        programs.append(program)
         if os.path.basename(program).lower() in INTERPRETERS:
             for script in dict.fromkeys(SCRIPT_PATH_RE.findall(os.path.expandvars(rest))):
                 script = script[script.rfind(":\\") - 1:]
                 if os.path.isfile(script):
-                    marks.append(core.content_mark(script) or "missing")
-    return ",".join(mark for mark in marks if mark)
+                    scripts.append(script)
+    return programs, scripts, packages
 
 
 def tracked(command, *libraries):
-    marks = [command_target(command)] + [file_mark(expand(library)) for library in libraries]
+    programs, scripts, _ = launched(command)
+    marks = [file_mark(program) for program in programs]
+    marks += [core.content_mark(script) or "missing" for script in scripts]
+    marks += [file_mark(expand(library)) for library in libraries]
     target = ",".join(mark for mark in marks if mark)
     return VERSION_RE.sub(r"\\*\\", " | ".join([command, *libraries])) + (f" target={target}" if target else "")
+
+
+def owner(command, *libraries):
+    programs, scripts, packages = launched(command)
+    found = []
+    for family in packages:
+        if (WINDIR / "SystemApps" / family).is_dir():
+            found.append(OWNER_LABELS["system"])
+        elif family.endswith(MICROSOFT_PUBLISHERS):
+            found.append(OWNER_LABELS["microsoft"])
+        else:
+            found.append((3, "app package"))
+    for program in programs + [expand(library) for library in libraries]:
+        program = located(program)
+        if program.lower().endswith(".lnk"):
+            found.append((3, "shortcut"))
+        elif program:
+            kind, detail = signature(program)
+            found.append(OWNER_LABELS.get(kind) or (2, f"signed: {detail}"))
+    for script in scripts:
+        if signature(script)[0] == "system":
+            found.append(OWNER_LABELS["system"])
+        elif MIRROR not in Path(script).parents:
+            found.append((3, "script"))
+        elif mirror_clean(script):
+            found.append((2, "dotfiles"))
+        else:
+            found.append((6, "dotfiles, NOT AS COMMITTED"))
+    if command.startswith("com {") and not found:
+        found.append((4, "handler not registered"))
+    return max(found) if found else (0, "")
 
 
 def task_command(path):
@@ -734,11 +798,20 @@ def task_command(path):
     if actions:
         return " ; ".join(html.unescape(" ".join(part for part in action if part)) for action in actions)
     handler = re.search(r"<ClassId>(.*?)</ClassId>", text)
-    return f"com {handler.group(1)}" if handler else ""
+    return f"com {handler.group(1)} {class_server(handler.group(1))}".rstrip() if handler else ""
+
+
+_owners = {}
 
 
 def persistence_snapshot():
-    snapshot = {}
+    snapshot, merged = {}, {}
+
+    def launch(key, command, *libraries):
+        merged.setdefault(key, set()).add((tracked(command, *libraries), owner(command, *libraries)))
+        snapshot[key] = " ;; ".join(sorted(value for value, _ in merged[key]))
+        _owners[key] = max(rated for _, rated in merged[key])[1]
+
     current, machine = winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE
     run_keys = [
         ("HKCU", current, r"Software\Microsoft\Windows\CurrentVersion\Run"),
@@ -752,7 +825,7 @@ def persistence_snapshot():
     ]
     for hive, root, key in run_keys:
         for name, data in registry_values(root, key).items():
-            snapshot[f"run:{hive}\\{key}\\{name}"] = tracked(str(data))
+            launch(f"run:{hive}\\{key}\\{name}", str(data))
 
     startup = r"Microsoft\Windows\Start Menu\Programs\Startup"
     for folder in (ROAMING / startup, PROGRAM_DATA / startup):
@@ -768,7 +841,7 @@ def persistence_snapshot():
             path = Path(folder) / name
             command = task_command(path)
             if command is not None:
-                snapshot["task:\\" + str(path.relative_to(tasks))] = tracked(command)
+                launch("task:\\" + ROTATING_NAME_RE.sub("*", str(path.relative_to(tasks))), command)
 
     services = r"SYSTEM\CurrentControlSet\Services"
     names = registry_keys(machine, services)
@@ -781,7 +854,7 @@ def persistence_snapshot():
         if image is None or start is None or start > 2:
             continue
         library = registry_value(machine, rf"{services}\{name}\Parameters", "ServiceDll")
-        snapshot[f"service:{name}"] = tracked(str(image), *([str(library)] if library else []))
+        launch(f"service:{name}", str(image), *([str(library)] if library else []))
 
     logon = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
     for name in ("Shell", "Userinit"):
@@ -832,11 +905,10 @@ def persistence_row(key, value):
     if kind == "startup":
         return Path(target).name, "", ""
     name = target.rsplit("\\", 1)[-1] if kind in ("run", "task") else target
-    command = value.partition(" target=")[0].replace(str(HOME), "~")
+    command = COM_CLASS_RE.sub("COM: ", value.partition(" target=")[0]).replace(str(HOME), "~")
     if len(command) > 80:
         command = command[:79] + "…"
-    folder = target.rsplit("\\", 1)[0].lstrip("\\") if kind == "task" and target.count("\\") > 1 else ""
-    return name[:44], command, folder[:40]
+    return name[:44], command, _owners.get(key, "")
 
 
 core.persistence_snapshot = persistence_snapshot
