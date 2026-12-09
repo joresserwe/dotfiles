@@ -236,7 +236,7 @@ func watch() throws {
                 if remote {
                     wasRemote = true
                     releaseAt = nil
-                } else if wasRemote {
+                } else if wasRemote && lidClosed() {
                     let deadline = releaseAt ?? Date(timeIntervalSinceNow: releaseDelay)
                     releaseAt = deadline
                     if deadline.timeIntervalSinceNow > 0 { schedule(deadline.timeIntervalSinceNow); return }
