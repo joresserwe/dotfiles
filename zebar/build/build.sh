@@ -40,9 +40,15 @@ if ! command -v pnpm >/dev/null 2>&1 && ! have_esbuild; then
 fi
 
 mkdir -p "$cache" || exit 1
+deps_ok=1
 if ! cmp -s "$here/package.json" "$cache/package.json" || ! have_esbuild; then
   cp "$here/package.json" "$cache/package.json" || exit 1
-  CI=1 pnpm install --dir "$cache" --ignore-workspace --ignore-scripts </dev/null
+  if ! CI=1 pnpm install --dir "$cache" --ignore-workspace --ignore-scripts \
+    --no-frozen-lockfile </dev/null; then
+    rm -f "$cache/package.json"
+    deps_ok=0
+    say "web-build: dependency install failed (offline?) — keeping existing vendor bundles"
+  fi
 fi
 
 if ! have_esbuild; then
@@ -54,12 +60,15 @@ status=0
 common=(--target=chrome120,safari17 --define:process.env.NODE_ENV='"production"')
 
 bundle() { # bundle <outfile> <entry source>
+  stale "$1" "${deps[@]}" || return 0
+  [ "$deps_ok" = 1 ] || { status=1; return; }
   printf '%s' "$2" > "$cache/entry.js" || { status=1; return; }
   "$esbuild" "$cache/entry.js" --bundle --format=iife --minify \
     "${common[@]}" --outfile="$1" || status=1
 }
 
 compile() { # compile <outfile> <jsx entry>
+  stale "$1" "$2" "${deps[@]}" || return 0
   "$esbuild" "$2" --loader:.jsx=jsx --jsx=transform --format=iife \
     "${common[@]}" --outfile="$1" || status=1
 }
