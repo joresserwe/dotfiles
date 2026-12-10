@@ -7,7 +7,7 @@ ZSH="${ZSH:-$XDG_CONFIG_HOME/zsh/oh-my-zsh}"
 # shellcheck source=../lib/common.sh
 source "$DOTFILES_PATH/lib/common.sh"
 
-DEFAULT_STEPS="os brew mise pnpm uv omz yazi tmux nvim fonts gcloud codex codex-plugins kiro claude agy"
+DEFAULT_STEPS="os brew mise pnpm uv web omz yazi tmux nvim fonts gcloud codex codex-plugins kiro claude agy"
 EXTRA_STEPS="winget"
 
 usage() {
@@ -81,6 +81,17 @@ step_pnpm() {
 step_uv() {
   have uv || { log_skip "uv not found"; return 0; }
   run uv tool upgrade --all
+}
+
+step_web() {
+  local pkg="$DOTFILES_PATH/zebar/build/package.json"
+  [ -f "$pkg" ] || { log_skip "zebar/build/package.json not found"; return 0; }
+  if have ncu; then
+    run ncu --packageFile "$pkg" || true
+  else
+    log_skip "ncu not found (pnpm global npm-check-updates)"
+  fi
+  run "$DOTFILES_PATH/zebar/build/build.sh" || return 1
 }
 
 step_omz() {
