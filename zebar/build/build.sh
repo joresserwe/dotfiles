@@ -7,6 +7,13 @@ macbar="$dotfiles/zebar/mac-bar"
 marketbar="$dotfiles/market-bar"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles/web-build"
 esbuild="$cache/node_modules/.bin/esbuild"
+fonts="$cache/fonts"
+pretendard_version=1.3.9
+pretendard="$fonts/pretendard-$pretendard_version.woff2"
+pretendard_url="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v$pretendard_version/packages/pretendard/dist/web/variable/woff2/PretendardVariable.woff2"
+nerd_css="$fonts/nerd-webfont.css"
+nerd_font="$fonts/nerd-symbols.woff2"
+nerd_url=https://www.nerdfonts.com/assets
 
 say() { printf '%s\n' "$*" >&2; }
 
@@ -28,7 +35,10 @@ if ! stale "$macbar/vendor.js" "${deps[@]}" \
   && ! stale "$macbar/bar.js" "$macbar/bar.jsx" "${deps[@]}" \
   && ! stale "$macbar/market.js" "$macbar/market.jsx" "${deps[@]}" \
   && ! stale "$marketbar/vendor.js" "${deps[@]}" \
-  && ! stale "$marketbar/market-bar.js" "$marketbar/market-bar.jsx" "${deps[@]}"; then
+  && ! stale "$marketbar/market-bar.js" "$marketbar/market-bar.jsx" "${deps[@]}" \
+  && ! stale "$macbar/pretendard.woff2" "$pretendard" "$here/build.sh" \
+  && ! stale "$macbar/nerd-font.css" "$nerd_css" "$here/build.sh" \
+  && ! stale "$macbar/nerd-font.woff2" "$nerd_font" "$here/build.sh"; then
   exit 0
 fi
 
@@ -39,7 +49,7 @@ if ! command -v pnpm >/dev/null 2>&1 && ! have_esbuild; then
   exit 0
 fi
 
-mkdir -p "$cache" || exit 1
+mkdir -p "$cache" "$fonts" || exit 1
 deps_ok=1
 if ! cmp -s "$here/package.json" "$cache/package.json" || ! have_esbuild; then
   cp "$here/package.json" "$cache/package.json" || exit 1
@@ -73,6 +83,10 @@ compile() { # compile <outfile> <jsx entry>
     "${common[@]}" --outfile="$1" || status=1
 }
 
+fetch() { # fetch <outfile> <url>
+  curl -fsSL --connect-timeout 5 --max-time 120 -o "$1.part" "$2" && mv "$1.part" "$1"
+}
+
 bundle "$macbar/vendor.js" "
 import React from 'react';
 import { createRoot } from 'react-dom/client';
@@ -89,6 +103,35 @@ import { createRoot } from 'react-dom/client';
 window.barVendor = { React, createRoot };
 "
 compile "$marketbar/market-bar.js" "$marketbar/market-bar.jsx"
+
+if [ ! -s "$pretendard" ]; then
+  fetch "$pretendard" "$pretendard_url" \
+    || say "web-build: Pretendard download failed (offline?) — keeping existing font"
+fi
+if [ -s "$pretendard" ]; then
+  if stale "$macbar/pretendard.woff2" "$pretendard" "$here/build.sh"; then
+    cp "$pretendard" "$macbar/pretendard.woff2" || status=1
+  fi
+elif [ ! -f "$macbar/pretendard.woff2" ]; then
+  status=1
+fi
+
+if [ ! -s "$nerd_css" ] || [ ! -s "$nerd_font" ]; then
+  fetch "$nerd_font" "$nerd_url/fonts/Symbols-2048-em%20Nerd%20Font%20Complete.woff2" \
+    && fetch "$nerd_css" "$nerd_url/css/webfont.css" \
+    || say "web-build: Nerd Font download failed (offline?) — keeping existing icon font"
+fi
+if [ -s "$nerd_css" ] && [ -s "$nerd_font" ]; then
+  if stale "$macbar/nerd-font.woff2" "$nerd_font" "$here/build.sh"; then
+    cp "$nerd_font" "$macbar/nerd-font.woff2" || status=1
+  fi
+  if stale "$macbar/nerd-font.css" "$nerd_css" "$here/build.sh"; then
+    sed 's#url("[^"]*")#url("./nerd-font.woff2")#' "$nerd_css" \
+      > "$macbar/nerd-font.css" || status=1
+  fi
+elif [ ! -f "$macbar/nerd-font.css" ] || [ ! -f "$macbar/nerd-font.woff2" ]; then
+  status=1
+fi
 
 [ "$status" = 0 ] && say "web-build: bundles written"
 exit "$status"

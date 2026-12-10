@@ -13,7 +13,7 @@
       "focused": false,
       "resizable": false,
       "transparent": true,
-      "includeFiles": ["*.html", "*.css", "*.js", "*.jsx", "*.txt", "market.json", "quotes.json", "quotes-hist.json", "gpu-usage.ps1", "task-processes.ps1", "task-windows.cs", "task-wsl.py", "wallpaper-palette.ps1", "watch-state.ahk"],
+      "includeFiles": ["*.html", "*.css", "*.js", "*.jsx", "*.woff2", "*.txt", "market.json", "quotes.json", "quotes-hist.json", "gpu-usage.ps1", "task-processes.ps1", "task-windows.cs", "task-wsl.py", "wallpaper-palette.ps1", "watch-state.ahk"],
       "caching": { "defaultDuration": 604800, "rules": [] },
       "privileges": {
         "shellCommands": [
@@ -44,7 +44,7 @@
       "focused": false,
       "resizable": false,
       "transparent": true,
-      "includeFiles": ["*.html", "*.css", "*.js", "*.jsx", "market.json", "quotes.json", "quotes-hist.json"],
+      "includeFiles": ["*.html", "*.css", "*.js", "*.jsx", "*.woff2", "market.json", "quotes.json", "quotes-hist.json"],
       "caching": { "defaultDuration": 604800, "rules": [] },
       "privileges": { "shellCommands": [] },
       "presets": [

@@ -57,6 +57,9 @@ zebar/.marketplace/
 zebar/mac-bar/vendor.js
 zebar/mac-bar/bar.js
 zebar/mac-bar/market.js
+zebar/mac-bar/nerd-font.css
+zebar/mac-bar/nerd-font.woff2
+zebar/mac-bar/pretendard.woff2
 market-bar/vendor.js
 market-bar/market-bar.js
 
