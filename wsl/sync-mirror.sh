@@ -48,6 +48,8 @@ for d in glazewm winget claude surfingkeys telegram-bot guard; do
   rsync -rlt --delete "$DOTFILES_PATH/$d/" "$mirror/$d/" || status=1
 done
 
+"$DOTFILES_PATH/zebar/build/build.sh" || status=1
+
 # profile.js is regenerated from WSL-side state that the Windows-side sync
 # cannot read, ime-state.txt and session-state.txt are written into the mirror
 # by winkey.ahk — both syncs must exclude them from deletion.

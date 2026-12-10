@@ -54,6 +54,12 @@ tacky-borders/tacky-borders.log
 zebar/errors.log
 zebar/.marketplace/
 
+zebar/mac-bar/vendor.js
+zebar/mac-bar/bar.js
+zebar/mac-bar/market.js
+market-bar/vendor.js
+market-bar/market-bar.js
+
 # nvim runtime sandbox (XDG dirs redirected under build/ for testing)
 /build/
 

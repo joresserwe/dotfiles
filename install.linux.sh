@@ -1434,6 +1434,18 @@ if command -v playwright-cli >/dev/null 2>&1; then
   log_done "playwright-cli browser: chromium"
 fi
 
+# esbuild runs on the node Phase 3 installs, so this cannot join the Phase 2
+# mirror sync.
+"$DOTFILES_PATH/zebar/build/build.sh" \
+  || log_manual "zebar bundles: build failed, run $DOTFILES_PATH/zebar/build/build.sh"
+if [ -f "$DOTFILES_PATH/zebar/mac-bar/vendor.js" ] && [ -f "$DOTFILES_PATH/zebar/mac-bar/bar.js" ]; then
+  bash "$DOTFILES_PATH/wsl/sync-mirror.sh" \
+    || log_skip "mirror sync after bundle build reported errors — non-fatal"
+  log_done "zebar bundles built and mirrored"
+else
+  log_manual "zebar bundles missing — the bar stays blank until $DOTFILES_PATH/zebar/build/build.sh succeeds"
+fi
+
 log_done "Phase 3 complete"
 
 # ============================================================================

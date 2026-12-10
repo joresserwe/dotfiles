@@ -7,6 +7,7 @@ dotfiles=$(dirname "$here")
 
 case "${1:-install}" in
 	install)
+		"$dotfiles/zebar/build/build.sh"
 		menubar_app_install MarketBar com.dotfiles.market-bar "$here/MarketBar.swift" \
 			--web "$here" --web "$dotfiles/zebar/mac-bar" \
 			--data "${XDG_DATA_HOME:-$HOME/.local/share}/market-gauge/bar"
