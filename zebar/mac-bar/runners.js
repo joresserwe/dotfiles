@@ -76,10 +76,15 @@ window.barRunners = (() => {
     if (box.right < 0) Object.assign(box, { left: 0, top: 0, right: raw[0].width - 1, bottom: raw[0].height - 1 });
     const width = box.right - box.left + 1, height = box.bottom - box.top + 1;
     const scale = Math.min(1, FRAME_HEIGHT / height);
+    const scaledW = Math.max(1, Math.round(width * scale)), scaledH = Math.max(1, Math.round(height * scale));
     return Promise.all(raw.map(source => {
-      const canvas = new OffscreenCanvas(Math.round(width * scale), Math.round(height * scale));
-      canvas.getContext('2d').drawImage(source, box.left, box.top, width, height, 0, 0, canvas.width, canvas.height);
-      return canvas.convertToBlob({ type: 'image/png' }).then(blob => URL.createObjectURL(blob));
+      const canvas = new OffscreenCanvas(scaledW, scaledH);
+      canvas.getContext('2d').drawImage(source, box.left, box.top, width, height, 0, 0, scaledW, scaledH);
+      source.width = source.height = 0;
+      return canvas.convertToBlob({ type: 'image/png' }).then(blob => {
+        canvas.width = canvas.height = 0;
+        return URL.createObjectURL(blob);
+      });
     }));
   }
 
@@ -91,7 +96,9 @@ window.barRunners = (() => {
     load(id) {
       const runner = get(id);
       if (runner.frames) {
-        if (!runner.preloaded) runner.preloaded = runner.frames.map(url => Object.assign(new Image(), { src: url }));
+        if (!runner.preloaded && runner.frames[0] && !runner.frames[0].startsWith('blob:')) {
+          runner.preloaded = runner.frames.map(url => Object.assign(new Image(), { src: url }));
+        }
         return Promise.resolve(runner.frames);
       }
       if (!loading.has(runner.id)) {

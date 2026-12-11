@@ -34,6 +34,7 @@ stale() { # stale <outfile> <input...>
 if ! stale "$macbar/vendor.js" "${deps[@]}" \
   && ! stale "$macbar/bar.js" "$macbar/bar.jsx" "${deps[@]}" \
   && ! stale "$macbar/market.js" "$macbar/market.jsx" "${deps[@]}" \
+  && ! stale "$macbar/ai.js" "$macbar/ai.jsx" "${deps[@]}" \
   && ! stale "$marketbar/vendor.js" "${deps[@]}" \
   && ! stale "$marketbar/market-bar.js" "$marketbar/market-bar.jsx" "${deps[@]}" \
   && ! stale "$macbar/pretendard.woff2" "$pretendard" "$here/build.sh" \
@@ -114,6 +115,7 @@ window.barVendor = { React, createRoot, invoke, zebar };
 "
 compile "$macbar/bar.js" "$macbar/bar.jsx"
 compile "$macbar/market.js" "$macbar/market.jsx"
+compile "$macbar/ai.js" "$macbar/ai.jsx"
 
 bundle "$marketbar/vendor.js" "
 import React from 'react';

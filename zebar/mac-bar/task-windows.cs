@@ -170,7 +170,7 @@ public sealed class TaskWindows {
         }
         return list;
     }
-    private Meta NewMeta(int id,long created,string name,bool sessionZero) {
+    private Meta NewMeta(int id,long created,string name,bool sessionZero,List<int> needProject) {
         var m=new Meta{created=created,birth=created.ToString(CultureInfo.InvariantCulture),group=name+"#"+id,path="",project="",sessionZero=sessionZero};
         var h=OpenProcess(0x1000,false,id);
         if(h!=IntPtr.Zero)try{
@@ -178,16 +178,22 @@ public sealed class TaskWindows {
             if(QueryFullProcessImageName(h,0,path,ref size))m.path=path.ToString();
         }finally{CloseHandle(h);}
         if(m.path.Length>0&&!Regex.IsMatch(name,@"^(svchost|dllhost|rundll32|msedgewebview2|javaw?|node|codex|claude)$",RegexOptions.IgnoreCase))m.group=m.path;
-        if(Regex.IsMatch(name,@"^(javaw?|node|codex|claude)$",RegexOptions.IgnoreCase)){
-            try {using(var q=new ManagementObjectSearcher("SELECT CommandLine FROM Win32_Process WHERE ProcessId="+id))
+        if(Regex.IsMatch(name,@"^(javaw?|node|codex|claude)$",RegexOptions.IgnoreCase))needProject.Add(id);
+        return m;
+    }
+    private void ResolveProjects(List<int> pids) {
+        for(int i=0;i<pids.Count;i+=64){
+            var chunk=pids.Skip(i).Take(64);
+            try {using(var q=new ManagementObjectSearcher("SELECT ProcessId, CommandLine FROM Win32_Process WHERE ProcessId IN ("+String.Join(",",chunk)+")"))
                 using(var list=q.Get()){foreach(ManagementObject item in list){using(item){
+                    int id=Convert.ToInt32(item["ProcessId"]);
+                    Meta m;if(!meta.TryGetValue(id,out m))continue;
                     var cmd=Convert.ToString(item["CommandLine"]);
                     m.project=ProjectLabel(cmd);
                     if(m.project.Length==0){var jar=Regex.Match(cmd,@"(?i)-jar\s+""?([^""]+?\.jar)\b");if(jar.Success)m.project=Path.GetFileName(jar.Groups[1].Value);}
                 }}}
             }catch{}
         }
-        return m;
     }
     private void IconFor(string path){
         if(path.Length==0||icons.ContainsKey(path))return;
@@ -212,11 +218,11 @@ public sealed class TaskWindows {
     }
     public string Sample(bool full){
         var now=clock.Elapsed.TotalSeconds;
-        if(now-lastTitles>(full?2:8)){ReadTitles();lastTitles=now;}
-        if(now-lastPorts>(full?2:8)){try{ReadPorts();}catch{}lastPorts=now;}
+        if(full && now-lastTitles>2){ReadTitles();lastTitles=now;}
+        if(full && now-lastPorts>2){try{ReadPorts();}catch{}lastPorts=now;}
         var processesNow=ReadProcesses();var ticks=clock.Elapsed.Ticks;
-        var current=new Dictionary<string,long>();var graphics=new Dictionary<string,CounterSample>();
-        var byPid=new Dictionary<int,double>();var byEngine=new Dictionary<string,double>();
+        var current=new Dictionary<string,long>(processesNow.Count);var graphics=new Dictionary<string,CounterSample>();
+        var byPid=full?new Dictionary<int,double>():null;var byEngine=new Dictionary<string,double>();
         var gpuPrev=history.Count==0?null:history.Last().gpu;
         while(history.Count>1 && now-history.ElementAt(1).at>=5)history.Dequeue();
         var older=history.Count==0?null:history.Peek();
@@ -233,21 +239,27 @@ public sealed class TaskWindows {
                 }
                 if(engine==null)continue;
                 graphics[inst.InstanceName]=inst.Sample;
-                CounterSample old; int id=engine.Item1;
-                if(older!=null && older.gpu.TryGetValue(inst.InstanceName,out old) || gpuPrev!=null && gpuPrev.TryGetValue(inst.InstanceName,out old)){
-                    double v=Delta(old,inst.Sample)??0;double former;byPid.TryGetValue(id,out former);byPid[id]=Math.Max(former,v);
+                CounterSample old;
+                if(full){
+                    int id=engine.Item1;
+                    if(older!=null && older.gpu.TryGetValue(inst.InstanceName,out old) || gpuPrev!=null && gpuPrev.TryGetValue(inst.InstanceName,out old)){
+                        double v=Delta(old,inst.Sample)??0;double former;byPid.TryGetValue(id,out former);byPid[id]=Math.Max(former,v);
+                    }
                 }
                 if(gpuPrev!=null && gpuPrev.TryGetValue(inst.InstanceName,out old)){
                     var k=engine.Item2;double sum;byEngine.TryGetValue(k,out sum);byEngine[k]=sum+(Delta(old,inst.Sample)??0);gpuOk=true;
                 }
             }
         }catch{}
-        var rows=new List<object[]>();var alive=new HashSet<int>();
+        List<object[]> rows=full?new List<object[]>(processesNow.Count):null;
+        List<int> needProject=full?new List<int>():null;
+        var alive=new HashSet<int>();
         foreach(var p in processesNow){
             int id=p.pid;if(id<=0)continue;
             string identity=id+"/"+p.created;current[identity]=p.cpu;alive.Add(id);
+            if(!full)continue;
             Meta m;string name=p.name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)?p.name.Substring(0,p.name.Length-4):p.name;
-            if(!meta.TryGetValue(id,out m)||m.created!=p.created)meta[id]=m=NewMeta(id,p.created,name,p.session==0);
+            if(!meta.TryGetValue(id,out m)||m.created!=p.created)meta[id]=m=NewMeta(id,p.created,name,p.session==0,needProject);
             string title;titles.TryGetValue(id,out title);
             long old;double? cpu=older!=null&&ticks>older.ticks&&older.cpu.TryGetValue(identity,out old)?(double?)Math.Max(0,100.0*(p.cpu-old)/((ticks-older.ticks)*(double)cores)):null;
             double value;double? pg=byPid.TryGetValue(id,out value)?Math.Min(100,value):gpuOk?(double?)0:null;
@@ -256,12 +268,18 @@ public sealed class TaskWindows {
             rows.Add(new object[]{name,m.group==m.path?null:m.group,id,kind,cpu.HasValue?(double?)Math.Round(cpu.Value,2):null,p.privateBytes/GiB,pg.HasValue?(double?)Math.Round(pg.Value,1):null,m.birth,title,m.project,m.path,ports});
         }
         if(full){
+            if(needProject.Count>0){
+                ResolveProjects(needProject);
+                foreach(var r in rows){Meta m;if(meta.TryGetValue((int)r[2],out m))r[9]=m.project;}
+            }
             var missing=rows.Where(r=>!icons.ContainsKey((string)r[10])&&((string)r[10]).Length>0)
                 .OrderByDescending(r=>Convert.ToDouble(r[5])+Convert.ToDouble(r[4])+Convert.ToDouble(r[6]))
                 .Select(r=>(string)r[10]).Distinct(StringComparer.OrdinalIgnoreCase).Take(5);
             foreach(var path in missing.ToArray())IconFor(path);
         }
-        foreach(var id in meta.Keys.Where(k=>!alive.Contains(k)).ToArray())meta.Remove(id);
+        if(meta.Count>0){
+            foreach(var id in meta.Keys.Where(k=>!alive.Contains(k)).ToArray())meta.Remove(id);
+        }
         history.Enqueue(new Snapshot{at=now,ticks=ticks,cpu=current,gpu=graphics});
         var memory=mem.ReadCategory();
         double standby=MemoryValue(memory,"Standby Cache Core Bytes")+MemoryValue(memory,"Standby Cache Normal Priority Bytes")+MemoryValue(memory,"Standby Cache Reserve Bytes");

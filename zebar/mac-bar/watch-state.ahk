@@ -11,9 +11,11 @@ changes := DllCall("FindFirstChangeNotificationW", "Str", A_ScriptDir, "Int", fa
 if changes = -1
     ExitApp(1)
 stdin := DllCall("GetStdHandle", "Int", -10, "Ptr")
+buf := Buffer(64)
 count := 0
-if !DllCall("ReadFile", "Ptr", stdin, "Ptr", Buffer(1), "UInt", 1, "UInt*", &count, "Ptr", 0) || !count
+if !DllCall("ReadFile", "Ptr", stdin, "Ptr", buf, "UInt", 1, "UInt*", &count, "Ptr", 0) || !count
     ExitApp()
+lastBeat := A_TickCount
 previous := ""
 loop {
     ; A rename can signal before the writer releases its handle.
@@ -32,9 +34,20 @@ loop {
             Sleep(10)
     }
     loop {
-        result := DllCall("WaitForSingleObject", "Ptr", changes, "UInt", 15000)
-        ; Zebar's stdin pipe closes even when a forced restart skips pagehide.
-        if !DllCall("PeekNamedPipe", "Ptr", stdin, "Ptr", 0, "UInt", 0, "Ptr", 0, "Ptr", 0, "Ptr", 0)
+        result := DllCall("WaitForSingleObject", "Ptr", changes, "UInt", 10000)
+        ; Zebar's stdin pipe closes on restart, or goes silent if a destroyed WebView leaks the handle.
+        avail := 0
+        if !DllCall("PeekNamedPipe", "Ptr", stdin, "Ptr", 0, "UInt", 0, "Ptr", 0, "UInt*", &avail, "Ptr", 0)
+            ExitApp()
+        if avail > 0 {
+            while avail > 0 {
+                chunk := avail > 64 ? 64 : avail
+                if !DllCall("ReadFile", "Ptr", stdin, "Ptr", buf, "UInt", chunk, "UInt*", &count, "Ptr", 0) || !count
+                    ExitApp()
+                avail -= count
+            }
+            lastBeat := A_TickCount
+        } else if (A_TickCount - lastBeat > 35000)
             ExitApp()
         if result = 0
             break

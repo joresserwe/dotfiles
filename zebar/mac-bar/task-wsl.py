@@ -174,10 +174,14 @@ def snapshot():
                     root = anc
             anc = stats[anc][0]
         if now - item["measured"] >= PSS_EVERY:
-            match = re.search(r"^Pss:\s+(\d+)", read(f"/proc/{pid}/smaps_rollup"), re.M)
-            item["pss"] = int(match[1])/1024 if match else None
-            item["pss_rss"] = rss
-            item["measured"] = now - random.uniform(0, PSS_EVERY) if not item["measured"] else now
+            if rss < 16:
+                item["pss"] = None
+                item["measured"] = now
+            else:
+                match = re.search(r"^Pss:\s+(\d+)", read(f"/proc/{pid}/smaps_rollup"), re.M)
+                item["pss"] = int(match[1])/1024 if match else None
+                item["pss_rss"] = rss
+                item["measured"] = now - random.uniform(0, PSS_EVERY) if not item["measured"] else now
         key = item["birth"], pid
         cpu = round(100*(ticks[key]-old[key])/((now-then)*HZ*CORES), 2) if key in old and now > then else None
         row = {k:item[k] for k in ("pid", "birth", "name", "project")}

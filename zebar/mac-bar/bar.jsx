@@ -19,7 +19,9 @@ const SOFT_RENDER = (() => {
 if (SOFT_RENDER) document.documentElement.classList.add('soft-render');
 
 const statsInterval = SOFT_RENDER ? 2000 : 1000;
-const PINNED = zebar.currentWidget().name === 'market';
+const AI_BAR_ENABLED = window.DOTFILES_AI_BAR !== false;
+const WIDGET_NAME = zebar.currentWidget().name;
+const PINNED = WIDGET_NAME === 'market' || WIDGET_NAME === 'ai';
 const providers = PINNED ? null : zebar.createProviderGroup({
   glazewm: { type: 'glazewm' },
   network: { type: 'network', refreshInterval: statsInterval },
@@ -32,7 +34,12 @@ const providers = PINNED ? null : zebar.createProviderGroup({
   date: { type: 'date', formatting: 'yyyy년 M월 d일 (EEE) HH:mm', locale: 'ko' },
 });
 
-createRoot(document.getElementById('root')).render(PINNED ? <PinnedMarket /> : <App />);
+const { MARKET_POLL_MS, QUOTES_POLL_MS, useJson, MarketBoundary, MarketStat, MarketPanel, useBarItems } = window.createMarketKit(React);
+const { AiBoundary, AiStat, AiPanel, useAiSettings, useAiUsage } = window.createAiKit(React, { zebar, invoke, softRender: SOFT_RENDER });
+
+createRoot(document.getElementById('root')).render(
+  WIDGET_NAME === 'market' ? <PinnedMarket /> : WIDGET_NAME === 'ai' ? <PinnedAi /> : <App />,
+);
 
 function networkIcon(n) {
   const t = n.defaultInterface?.type;
@@ -49,7 +56,7 @@ function networkIcon(n) {
 }
 
 const BATTERY_BOLT = 'M12.4 1 7.4 6.9h3.2L9.6 11l5-5.9h-3.2Z';
-function BatteryIcon({ percent, charging }) {
+const BatteryIcon = React.memo(function BatteryIcon({ percent, charging }) {
   const level = Math.max(0, Math.min(100, percent)) / 100;
   return (
     <svg className="battery-icon" width="21" height="10" viewBox="0 0 25 12" aria-hidden="true">
@@ -67,7 +74,7 @@ function BatteryIcon({ percent, charging }) {
       {charging && <path className="bolt" d={BATTERY_BOLT} />}
     </svg>
   );
-}
+});
 
 function weatherIcon(w) {
   switch (w.status) {
@@ -198,43 +205,56 @@ const SPARK_SAMPLES = 30;
 const SPARK_W = 44;
 const SPARK_H = 14;
 
-function Sparkline({ reading, color, tick }) {
+function sparkPoint(value, slot) {
+  const x = slot / (SPARK_SAMPLES - 1) * SPARK_W;
+  const y = SPARK_H - Math.min(100, Math.max(0, value)) / 100 * SPARK_H;
+  return `${x.toFixed(1)},${y.toFixed(1)}`;
+}
+
+const Sparkline = React.memo(function Sparkline({ reading, color, tick }) {
   const [samples, setSamples] = useState([]);
   useEffect(() => {
     if (reading.usage == null) return;
-    const sample = { tick: Math.floor(performance.now() / statsInterval), value: reading.usage };
+    const sampleTick = Math.floor(performance.now() / statsInterval);
+    const value = reading.usage;
     const limit = SPARK_SAMPLES * statsInterval / 1000 + 2;
-    setSamples(prev => [...prev, sample].slice(-limit));
-  }, [reading]);
-
-  const point = (value, slot) => {
-    const x = slot / (SPARK_SAMPLES - 1) * SPARK_W;
-    const y = SPARK_H - Math.min(100, Math.max(0, value)) / 100 * SPARK_H;
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  };
+    setSamples(prev => {
+      const last = prev[prev.length - 1];
+      if (last && last.tick === sampleTick && last.value === value) return prev;
+      const next = last && last.tick === sampleTick ? [...prev.slice(0, -1), { tick: sampleTick, value }] : [...prev, { tick: sampleTick, value }];
+      return next.length > limit ? next.slice(-limit) : next;
+    });
+  }, [reading, tick]);
 
   // Only draw closed sampling intervals, so staggered provider events cannot move an existing point.
-  const first = tick - SPARK_SAMPLES;
-  const slots = new Map();
-  for (const sample of samples) {
-    if (sample.tick < tick) slots.set(sample.tick, sample.value);
-  }
-  const pts = [];
-  let previous;
-  for (const [at, value] of slots) {
-    if (at >= first) {
-      if (!pts.length && previous && at > first) pts.push(previous);
-      pts.push(point(value, at - first));
+  const pathD = useMemo(() => {
+    const first = tick - SPARK_SAMPLES;
+    const slots = new Map();
+    for (const sample of samples) {
+      if (sample.tick < tick) slots.set(sample.tick, sample.value);
     }
-    previous = point(value, at - first);
-  }
-  if (!pts.length) return null;
+    const pts = [];
+    let previous;
+    let lastValue;
+    for (const [at, value] of slots) {
+      if (at >= first) {
+        if (!pts.length && previous && at > first) pts.push(previous);
+        pts.push(sparkPoint(value, at - first));
+      }
+      previous = sparkPoint(value, at - first);
+      lastValue = value;
+    }
+    if (!pts.length && previous) pts.push(sparkPoint(lastValue, 0));
+    return pts.length ? `M ${pts.join(' L ')} H ${SPARK_W}` : '';
+  }, [samples, tick]);
+
+  if (!pathD) return null;
   return (
     <svg className="usage-history" viewBox={`0 -1 ${SPARK_W} ${SPARK_H + 2}`} preserveAspectRatio="none" aria-hidden="true">
-      <path d={`M ${pts.join(' L ')} H ${SPARK_W}`} fill="none" stroke={color} strokeWidth="1.2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+      <path d={pathD} fill="none" stroke={color} strokeWidth="1.2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
     </svg>
   );
-}
+});
 
 const baseUsageColors = {
   CPU: 'rgb(140, 190, 255)',
@@ -242,7 +262,7 @@ const baseUsageColors = {
   GPU: 'rgb(212, 162, 255)',
 };
 
-function UsageStat({ name, reading, children, tick }) {
+const UsageStat = React.memo(function UsageStat({ name, reading, children, tick }) {
   if (!reading) return null;
   const percent = Math.round(reading.usage);
   const color = baseUsageColors[name];
@@ -255,7 +275,7 @@ function UsageStat({ name, reading, children, tick }) {
       <Sparkline tick={tick} reading={reading} color={color} />
     </span>
   );
-}
+});
 
 function useGpu() {
   const [gpu, setGpu] = useState(null);
@@ -268,7 +288,7 @@ function useGpu() {
 
     function display(usage) {
       if (usage === null || (Number.isFinite(usage) && usage >= 0 && usage <= 100)) {
-        setGpu(usage === null ? null : { usage });
+        setGpu(prev => (usage === null ? (prev === null ? prev : null) : (prev && prev.usage === usage ? prev : { usage })));
       }
     }
     channel.onmessage = event => display(event.data);
@@ -282,6 +302,8 @@ function useGpu() {
       const cwd = zebar.currentWidget().htmlPath.replace(/[^\\/]+$/, '');
       let sampler;
       let sampled = false;
+      let paceTimer = null;
+      const extraDelay = Math.max(0, statsInterval - 1000);
       try {
         sampler = await zebar.shellSpawn('powershell.exe',
           ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', '.\\gpu-usage.ps1'], { cwd });
@@ -290,6 +312,10 @@ function useGpu() {
         const pid = sampler.processId;
         const ended = new Promise(resolve => {
           const next = () => invoke('shell_write', { pid, buffer: '\n' }).catch(resolve);
+          const scheduleNext = () => {
+            if (extraDelay > 0) paceTimer = setTimeout(next, extraDelay);
+            else next();
+          };
           sampler.onExit(() => { sampler = null; resolve(); });
           sampler.onStdout(line => {
             if (signal.aborted || !line.trim()) return;
@@ -298,12 +324,13 @@ function useGpu() {
               sampled = true;
               publish(usage);
             }
-            next();
+            scheduleNext();
           });
           next();
         });
         await Promise.race([ended, stopped]);
       } finally {
+        clearTimeout(paceTimer);
         if (sampler) await invoke('shell_kill', { pid: sampler.processId }).catch(() => {});
       }
       return sampled;
@@ -406,19 +433,53 @@ function useWallpaperPalette() {
 function useWatchedFile(name, parse) {
   const [value, setValue] = useState(null);
   useEffect(() => {
+    const topic = `dotfiles.mac-bar.watch:${name}`;
+    const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(topic) : null;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const stopped = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
     let closed = false;
-    let watcher;
-    let timer;
+    let watcher = null;
+    let timer = null;
+    let heartbeat = null;
     let polling = false;
-    function update(text) {
-      const v = parse(text.trim());
-      if (!closed && v !== undefined) setValue(v);
-      return v !== undefined;
+    let latestRaw = '';
+
+    function applyRaw(raw) {
+      const trimmed = raw.trim();
+      if (!trimmed) return false;
+      const v = parse(trimmed);
+      if (!closed && v !== undefined) {
+        if (trimmed !== latestRaw) {
+          latestRaw = trimmed;
+          setValue(v);
+        }
+        return true;
+      }
+      return false;
     }
+
+    function publishRaw(raw) {
+      const trimmed = raw.trim();
+      const prevRaw = latestRaw;
+      if (applyRaw(trimmed) && trimmed !== prevRaw) {
+        channel?.postMessage({ kind: 'state', raw: trimmed });
+      }
+      return parse(trimmed) !== undefined;
+    }
+
+    if (channel) {
+      channel.onmessage = ({ data: msg }) => {
+        if (!msg || closed) return;
+        if (msg.kind === 'state' && typeof msg.raw === 'string') applyRaw(msg.raw);
+        else if (msg.kind === 'hello' && latestRaw) channel.postMessage({ kind: 'state', raw: latestRaw });
+      };
+    }
+
     async function poll() {
       try {
         const r = await fetch(`./${name}`, { cache: 'no-store' });
-        if (r.ok) update(await r.text());
+        if (r.ok) publishRaw(await r.text());
       } catch { /* AHK may still be starting. */ }
       if (!closed) timer = setTimeout(poll, 400);
     }
@@ -426,13 +487,14 @@ function useWatchedFile(name, parse) {
       if (closed || polling) return;
       polling = true;
       clearTimeout(timer);
+      clearInterval(heartbeat);
       if (watcher) invoke('shell_kill', { pid: watcher.processId }).catch(() => {});
       watcher = null;
       poll();
     }
-    function stop() {
-      closed = true;
+    function killWatcher() {
       clearTimeout(timer);
+      clearInterval(heartbeat);
       if (watcher) invoke('shell_kill', { pid: watcher.processId }).catch(() => {});
       watcher = null;
     }
@@ -441,23 +503,44 @@ function useWatchedFile(name, parse) {
       const child = await zebar.shellSpawn('C:\\Program Files\\AutoHotkey\\v2\\AutoHotkey64.exe',
         ['/ErrorStdOut', '.\\watch-state.ahk', name], { cwd });
       watcher = child;
-      if (closed) { stop(); return; }
+      if (closed) { killWatcher(); return; }
       let received = false;
+      const pid = child.processId;
       child.onStdout(line => {
-        if (update(line)) received = true;
+        if (publishRaw(line)) received = true;
       });
       child.onExit(() => {
+        clearInterval(heartbeat);
         watcher = null;
         if (closed || polling) return;
-        if (received) timer = setTimeout(start, 4000);
+        if (received) timer = setTimeout(startLeader, 4000);
         else fallback();
       });
-      await invoke('shell_write', { pid: child.processId, buffer: '\n' });
+      await invoke('shell_write', { pid, buffer: '\n' });
+      heartbeat = setInterval(() => invoke('shell_write', { pid, buffer: '\n' }).catch(() => {}), 10000);
     }
-    function start() {
+    function startLeader() {
       connect().catch(fallback);
     }
-    start();
+
+    if (navigator.locks && channel) {
+      navigator.locks.request(topic, { signal }, async () => {
+        startLeader();
+        await stopped;
+        killWatcher();
+      }).catch(() => {});
+      channel.postMessage({ kind: 'hello' });
+    } else {
+      startLeader();
+    }
+
+    function stop() {
+      if (closed) return;
+      closed = true;
+      killWatcher();
+      controller.abort();
+      channel?.close();
+    }
     window.addEventListener('pagehide', stop);
     return () => { window.removeEventListener('pagehide', stop); stop(); };
   }, [name, parse]);
@@ -466,10 +549,10 @@ function useWatchedFile(name, parse) {
 
 const parseIme = s => (s === 'KO' || s === 'EN' ? s : undefined);
 
-function ImeBadge() {
+const ImeBadge = React.memo(function ImeBadge() {
   const ime = useWatchedFile('ime-state.txt', parseIme);
   return ime && <span className={`ime divider-left ime-${ime.toLowerCase()}`}>{ime}</span>;
-}
+});
 
 const parseSessions = s => {
   try {
@@ -482,7 +565,7 @@ const parseSessions = s => {
 
 const SESSION_ICONS = { T: 'nf-md-cloud', R: 'nf-md-monitor_share' };
 
-function SessionStrip() {
+const SessionStrip = React.memo(function SessionStrip() {
   const state = useWatchedFile('session-state.txt', parseSessions);
   if (!state?.items.length) return null;
   const entries = [
@@ -500,10 +583,10 @@ function SessionStrip() {
       ))}
     </div>
   );
-}
+});
 
 const CAT_MIN_FPS = 4;
-const CAT_MAX_FPS = SOFT_RENDER ? 10 : 30;
+const CAT_MAX_FPS = SOFT_RENDER ? 6 : 30;
 const CAT_HUE_DEG_PER_MS = 0.12;
 
 const RUNNER_KEY = 'mac-bar.runner';
@@ -557,18 +640,19 @@ function useRunnerFrames(id) {
 function RunnerSprite({ id, frame }) {
   const runner = window.barRunners.get(id);
   const frames = useRunnerFrames(id);
+  const hueStyle = runner.tint && !SOFT_RENDER
+    ? { '--cat-hue': `${(Math.floor((performance.now() * CAT_HUE_DEG_PER_MS) / 6) * 6) % 360}deg` }
+    : undefined;
   return <img className={runner.tint ? 'runcat' : 'runner-img'} alt=""
-    style={runner.tint ? { '--cat-hue': `${Math.round(performance.now() * CAT_HUE_DEG_PER_MS) % 360}deg` } : undefined}
+    style={hueStyle}
     src={frames[frame % frames.length]} />;
 }
 
-function RunnerPanel({ panelRef, open, left, runner, onChoose, onEnter, onLeave }) {
+const RunnerPanel = React.memo(function RunnerPanel({ panelRef, open, left, runner, onChoose, onEnter, onLeave }) {
   const [frame, setFrame] = useState(0);
-  const [opened, setOpened] = useState(open);
   useEffect(() => {
     if (!open) return;
-    setOpened(true);
-    const id = setInterval(() => setFrame(f => f + 1), 90);
+    const id = setInterval(() => setFrame(f => f + 1), SOFT_RENDER ? 160 : 90);
     return () => clearInterval(id);
   }, [open]);
   return (
@@ -577,7 +661,7 @@ function RunnerPanel({ panelRef, open, left, runner, onChoose, onEnter, onLeave 
       onPointerEnter={onEnter} onPointerLeave={onLeave}>
       <div className="runner-head"><strong>러너</strong><span>CPU를 많이 쓸수록 빨리 움직여요</span></div>
       <div className="runner-grid" role="radiogroup" aria-label="러너 선택">
-        {opened && window.barRunners.list.map(r => (
+        {open && window.barRunners.list.map(r => (
           <button key={r.id} role="radio" aria-checked={r.id === runner} className="runner-option" onClick={() => onChoose(r.id)}>
             <RunnerSprite id={r.id} frame={frame} />
             <span>{r.name}</span>
@@ -586,9 +670,9 @@ function RunnerPanel({ panelRef, open, left, runner, onChoose, onEnter, onLeave 
       </div>
     </section>
   );
-}
+});
 
-function RunCat({ cpuUsage, runner, triggerRef, open, onEnter, onLeave, onClick }) {
+const RunCat = React.memo(function RunCat({ cpuUsage, runner, triggerRef, open, onEnter, onLeave, onClick }) {
   const [tick, setTick] = useState(0);
   const frameMs = useRef(0);
   const load = Math.min(100, Math.max(0, cpuUsage ?? 0)) / 100;
@@ -596,7 +680,7 @@ function RunCat({ cpuUsage, runner, triggerRef, open, onEnter, onLeave, onClick 
   useEffect(() => {
     let id;
     const step = () => {
-      setTick(t => t + 1);
+      if (!document.hidden) setTick(t => t + 1);
       id = setTimeout(step, frameMs.current);
     };
     id = setTimeout(step, frameMs.current);
@@ -608,18 +692,21 @@ function RunCat({ cpuUsage, runner, triggerRef, open, onEnter, onLeave, onClick 
       <RunnerSprite id={runner} frame={tick} />
     </button>
   );
-}
-
-const { MARKET_POLL_MS, QUOTES_POLL_MS, useJson, MarketBoundary, MarketStat, MarketPanel, useBarItems } = window.createMarketKit(React);
+});
 
 const HOVER_OPEN_MS = 150;
 const HOVER_CLOSE_MS = 200;
-
-const PIN_LOCK = 'dotfiles.mac-bar.market-pin';
-const PIN_WARM = 'dotfiles.mac-bar.market-pin-warm';
-const PIN_SHOW = 'dotfiles.mac-bar.market-pin-show';
 const PIN_READY_MS = 8000;
-const PIN_SPOT = 'mac-bar.market.pin-spot';
+
+function pinSpec(kind) {
+  return {
+    widget: kind,
+    lock: `dotfiles.mac-bar.${kind}-pin`,
+    warm: `dotfiles.mac-bar.${kind}-pin-warm`,
+    show: `dotfiles.mac-bar.${kind}-pin-show`,
+    spot: `mac-bar.${kind}.pin-spot`,
+  };
+}
 
 async function isHeld(name) {
   const { held } = await navigator.locks.query();
@@ -632,12 +719,12 @@ function post(name, message) {
   channel.close();
 }
 
-function readSpot() {
-  try { return JSON.parse(localStorage.getItem(PIN_SPOT)); } catch { return null; }
+function readSpot(spec) {
+  try { return JSON.parse(localStorage.getItem(spec.spot)); } catch { return null; }
 }
 
-function saveSpot(spot) {
-  try { localStorage.setItem(PIN_SPOT, JSON.stringify(spot)); } catch {}
+function saveSpot(spec, spot) {
+  try { localStorage.setItem(spec.spot, JSON.stringify(spot)); } catch {}
 }
 
 function useHoverPanel() {
@@ -645,11 +732,18 @@ function useHoverPanel() {
   const [left, setLeft] = useState(0);
   const trigger = useRef(null);
   const panel = useRef(null);
+  const aiTrigger = useRef(null);
+  const aiPanel = useRef(null);
   const taskTrigger = useRef(null);
   const taskPanel = useRef(null);
   const runnerTrigger = useRef(null);
   const runnerPanel = useRef(null);
-  const targets = { market: [trigger, panel], tasks: [taskTrigger, taskPanel], runner: [runnerTrigger, runnerPanel] };
+  const targets = {
+    market: [trigger, panel],
+    ai: [aiTrigger, aiPanel],
+    tasks: [taskTrigger, taskPanel],
+    runner: [runnerTrigger, runnerPanel],
+  };
   const shown = useRef(null);
   const wanted = useRef(null);
   const base = useRef(null);
@@ -660,7 +754,7 @@ function useHoverPanel() {
     const win = zebar.currentWidget().window;
     let target = wanted.current;
     if (target === shown.current) return;
-    if (target === 'market' && await isHeld(PIN_LOCK)) target = null;
+    if ((target === 'market' || target === 'ai') && await isHeld(pinSpec(target).lock)) target = null;
     if (target) {
       const box = targets[target][0].current?.getBoundingClientRect();
       const el = targets[target][1].current;
@@ -713,20 +807,25 @@ function useHoverPanel() {
     }, delay);
   }, [apply]);
 
-  const enter = useCallback(() => request('market', HOVER_OPEN_MS), [request]);
+  const enterMarket = useCallback(() => request('market', HOVER_OPEN_MS), [request]);
+  const showMarket = useCallback(() => request('market', 0), [request]);
+  const enterAi = useCallback(() => request('ai', HOVER_OPEN_MS), [request]);
+  const showAi = useCallback(() => request('ai', 0), [request]);
   const leave = useCallback(() => request(null, HOVER_CLOSE_MS), [request]);
-  const show = useCallback(() => request('market', 0), [request]);
   const enterTasks = useCallback(() => request('tasks', HOVER_OPEN_MS), [request]);
   const showTasks = useCallback(() => request('tasks', 0), [request]);
   const enterRunner = useCallback(() => request('runner', HOVER_OPEN_MS), [request]);
   const showRunner = useCallback(() => request('runner', 0), [request]);
   const close = useCallback(() => request(null, 0), [request]);
-  const pin = useCallback(async () => {
-    const box = panel.current.getBoundingClientRect();
+  const pinKind = useCallback(async kind => {
+    const spec = pinSpec(kind);
+    const el = targets[kind][1].current;
+    if (!el) return;
+    const box = el.getBoundingClientRect();
     const at = await zebar.currentWidget().window.tauri.outerPosition();
     const scale = window.devicePixelRatio;
-    saveSpot({ right: Math.round(at.x + box.right * scale), y: Math.round(at.y + box.top * scale) });
-    const channel = new BroadcastChannel(PIN_LOCK);
+    saveSpot(spec, { right: Math.round(at.x + box.right * scale), y: Math.round(at.y + box.top * scale) });
+    const channel = new BroadcastChannel(spec.lock);
     const ready = new Promise(resolve => {
       channel.onmessage = resolve;
       setTimeout(resolve, PIN_READY_MS);
@@ -734,8 +833,8 @@ function useHoverPanel() {
     clearTimeout(timer.current);
     holding.current = true;
     try {
-      if (await isHeld(PIN_WARM)) post(PIN_SHOW, 'show');
-      else await zebar.startWidgetPreset('market', 'pinned');
+      if (await isHeld(spec.warm)) post(spec.show, 'show');
+      else await zebar.startWidgetPreset(spec.widget, 'pinned');
       await ready;
     } finally {
       channel.close();
@@ -743,6 +842,8 @@ function useHoverPanel() {
       request(null, 60);
     }
   }, [request]);
+  const pinMarket = useCallback(() => pinKind('market'), [pinKind]);
+  const pinAi = useCallback(() => pinKind('ai'), [pinKind]);
   useEffect(() => {
     const onKey = e => { if (e.key === 'Escape') close(); };
     window.addEventListener('keydown', onKey);
@@ -753,31 +854,56 @@ function useHoverPanel() {
       document.documentElement.removeEventListener('pointerleave', leave);
     };
   }, [close, leave]);
-  return { visible: active === 'market', tasksVisible: active === 'tasks', runnerVisible: active === 'runner', left, trigger, panel,
-    taskTrigger, taskPanel, runnerTrigger, runnerPanel, enter, leave, show, pin, enterTasks, showTasks, enterRunner, showRunner, close };
+  return {
+    visible: active === 'market',
+    aiVisible: active === 'ai',
+    tasksVisible: active === 'tasks',
+    runnerVisible: active === 'runner',
+    left,
+    trigger,
+    panel,
+    aiTrigger,
+    aiPanel,
+    taskTrigger,
+    taskPanel,
+    runnerTrigger,
+    runnerPanel,
+    enterMarket,
+    showMarket,
+    pinMarket,
+    enterAi,
+    showAi,
+    pinAi,
+    leave,
+    enterTasks,
+    showTasks,
+    enterRunner,
+    showRunner,
+    close,
+  };
 }
 
-function PinnedMarket() {
+function usePinnedWindow(kind, initialReady = true) {
+  const spec = useMemo(() => pinSpec(kind), [kind]);
   const [hidden, setHidden] = useState(false);
-  const quotes = useJson(hidden ? null : './quotes.json', QUOTES_POLL_MS);
-  const market = useJson(hidden ? null : './market.json', MARKET_POLL_MS, quotes?.market);
-  const [items, toggleItem] = useBarItems();
+  const [ready, setReady] = useState(initialReady);
   const [shown, setShown] = useState(false);
-  const [settled, setSettled] = useState(false);
   const root = useRef(null);
-  const spot = useRef(readSpot());
+  const spot = useRef(undefined);
+  if (spot.current === undefined) spot.current = readSpot(spec);
 
   useEffect(() => {
-    navigator.locks.request(PIN_WARM, () => new Promise(() => {})).catch(() => {});
-  }, []);
+    navigator.locks.request(spec.warm, () => new Promise(() => {})).catch(() => {});
+  }, [spec]);
   useEffect(() => {
     if (hidden) return;
     let release;
-    navigator.locks.request(PIN_LOCK, () => new Promise(resolve => { release = resolve; })).catch(() => {});
+    navigator.locks.request(spec.lock, () => new Promise(resolve => { release = resolve; })).catch(() => {});
     return () => release?.();
-  }, [hidden]);
+  }, [hidden, spec]);
 
   const place = useCallback(async () => {
+    if (!root.current) return;
     const win = zebar.currentWidget().window.tauri;
     const scale = window.devicePixelRatio;
     const width = Math.ceil(root.current.offsetWidth * scale);
@@ -792,16 +918,16 @@ function PinnedMarket() {
   }, []);
 
   useEffect(() => {
-    if (!market || !settled) return;
+    if (!ready) return;
     let alive = true;
     (async () => {
       await place().catch(() => {});
       if (!alive) return;
       setShown(true);
-      setTimeout(() => post(PIN_LOCK, 'ready'), 80);
+      setTimeout(() => post(spec.lock, 'ready'), 80);
     })();
     return () => { alive = false; };
-  }, [!!market, settled, place]);
+  }, [ready, place, spec]);
 
   useEffect(() => {
     const observer = new ResizeObserver(() => { place().catch(() => {}); });
@@ -810,7 +936,7 @@ function PinnedMarket() {
   }, [place]);
 
   const drag = useCallback(e => {
-    if (e.button !== 0 || e.target.closest('button') || !spot.current) return;
+    if (e.button !== 0 || e.target.closest('button, input, label') || !spot.current) return;
     const start = { screenX: e.screenX, screenY: e.screenY, ...spot.current };
     const target = e.currentTarget;
     target.setPointerCapture(e.pointerId);
@@ -832,30 +958,43 @@ function PinnedMarket() {
       target.removeEventListener('pointermove', move);
       target.removeEventListener('pointerup', end);
       target.removeEventListener('pointercancel', end);
-      saveSpot(spot.current);
+      saveSpot(spec, spot.current);
       place().catch(() => {});
     };
     target.addEventListener('pointermove', move);
     target.addEventListener('pointerup', end);
     target.addEventListener('pointercancel', end);
-  }, [place]);
+  }, [place, spec]);
 
   useEffect(() => {
-    const channel = new BroadcastChannel(PIN_SHOW);
+    const channel = new BroadcastChannel(spec.show);
     channel.onmessage = async () => {
-      spot.current = readSpot();
+      spot.current = readSpot(spec);
       setHidden(false);
       await place().catch(() => {});
       await zebar.currentWidget().window.tauri.show().catch(() => {});
-      setTimeout(() => post(PIN_LOCK, 'ready'), 80);
+      setTimeout(() => post(spec.lock, 'ready'), 80);
     };
     return () => channel.close();
-  }, [place]);
+  }, [place, spec]);
 
   const unpin = useCallback(() => {
     const win = zebar.currentWidget().window.tauri;
     win.hide().then(() => setHidden(true), () => win.close());
   }, []);
+
+  return { hidden, shown, setReady, root, drag, unpin };
+}
+
+function PinnedMarket() {
+  const [settled, setSettled] = useState(false);
+  const { hidden, shown, setReady, root, drag, unpin } = usePinnedWindow('market', false);
+  const quotes = useJson(hidden ? null : './quotes.json', QUOTES_POLL_MS);
+  const market = useJson(hidden ? null : './market.json', MARKET_POLL_MS, quotes?.market);
+  const [items, toggleItem] = useBarItems();
+  useEffect(() => {
+    if (market && settled) setReady(true);
+  }, [!!market, settled, setReady]);
   return (
     <div ref={root} className={`mk-pin ${shown ? 'shown' : ''}`}>
       {market && (
@@ -863,6 +1002,34 @@ function PinnedMarket() {
           <MarketPanel market={market} quotes={quotes} items={items} onToggleItem={toggleItem} visible left={0} pinned onPin={unpin} onDrag={drag} onSettled={setSettled} />
         </MarketBoundary>
       )}
+    </div>
+  );
+}
+
+function PinnedAi() {
+  const { hidden, shown, root, drag, unpin } = usePinnedWindow('ai', true);
+  const [settings, updateSettings] = useAiSettings();
+  const { providers: aiProviders, lastRefreshAt, refreshing, refresh, refreshIfStale } = useAiUsage({ leader: false });
+  useEffect(() => {
+    if (!hidden) refreshIfStale();
+  }, [hidden, refreshIfStale]);
+  return (
+    <div ref={root} className={`mk-pin ai-pin ${shown ? 'shown' : ''}`}>
+      <AiBoundary>
+        <AiPanel
+          providers={aiProviders}
+          lastRefreshAt={lastRefreshAt}
+          refreshing={refreshing}
+          settings={settings}
+          onUpdateSettings={updateSettings}
+          onRefresh={refresh}
+          visible={!hidden}
+          left={0}
+          pinned
+          onPin={unpin}
+          onDrag={drag}
+        />
+      </AiBoundary>
     </div>
   );
 }
@@ -914,10 +1081,30 @@ function TaskView({ host, open, close, enter, leave }) {
   return <iframe title="시스템 활동 및 프로세스" ref={iframe} src="./task-monitor.html" />;
 }
 
+const CPU_ICON = <i className="nf nf-oct-cpu"></i>;
+const MEM_ICON = <i className="nf nf-fae-chip"></i>;
+const GPU_ICON = (
+  <svg width="17" height="13" viewBox="0 0 24 18" fill="currentColor" aria-hidden="true">
+    <path d="M1 1h3v2h17a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H4v2H2V3H1Z
+             M12 8.5a3.5 3.5 0 1 0-7 0 3.5 3.5 0 0 0 7 0
+             M21 8.5a3.5 3.5 0 1 0-7 0 3.5 3.5 0 0 0 7 0" fillRule="evenodd" />
+    <path id="gpu-fan" d="M8.5 8.5Q6 8 7 6q2-1 1.5 2.5Q10 6.5 11 8.5q0 2-2.5 0Q9.5 11 7.5 11q-1.5-1 1-2.5Z" />
+    <use href="#gpu-fan" x="9" />
+    <path d="M6 15h3v2H6zm4 0h7v2h-7z" />
+  </svg>
+);
+
 function App() {
   const [out, setOut] = useState(providers.outputMap);
   useEffect(() => {
-    if (!SOFT_RENDER) return providers.onOutput(() => setOut(providers.outputMap));
+    if (!SOFT_RENDER) {
+      let raf = 0;
+      const unsub = providers.onOutput(() => {
+        if (raf) return;
+        raf = requestAnimationFrame(() => { raf = 0; setOut(providers.outputMap); });
+      });
+      return () => { if (raf) cancelAnimationFrame(raf); if (typeof unsub === 'function') unsub(); };
+    }
     // glazewm emits an event per window-title change — a busy terminal
     // fires several per second, and every repaint is a CPU rasterize on
     // WARP. Trailing 250ms debounce caps renders at 4/s worst-case.
@@ -933,14 +1120,32 @@ function App() {
   useWallpaperPalette();
   const quotes = useJson('./quotes.json', QUOTES_POLL_MS);
   const market = useJson('./market.json', MARKET_POLL_MS, quotes?.market);
+  const [aiSettings, updateAiSettings] = useAiSettings();
+  const {
+    providers: aiProviders,
+    lastRefreshAt: aiLastRefreshAt,
+    refreshing: aiRefreshing,
+    refresh: aiRefresh,
+    refreshIfStale: aiRefreshIfStale,
+  } = useAiUsage({ leader: AI_BAR_ENABLED, enabled: AI_BAR_ENABLED });
   const hover = useHoverPanel();
+  const [marketWarm, setMarketWarm] = useState(false);
+  const [aiWarm, setAiWarm] = useState(false);
+  const enterMarket = useCallback(() => { setMarketWarm(true); hover.enterMarket(); }, [hover.enterMarket]);
+  const showMarket = useCallback(() => { setMarketWarm(true); hover.showMarket(); }, [hover.showMarket]);
+  const enterAi = useCallback(() => { setAiWarm(true); aiRefreshIfStale(); hover.enterAi(); }, [aiRefreshIfStale, hover.enterAi]);
+  const showAi = useCallback(() => { setAiWarm(true); aiRefreshIfStale(); hover.showAi(); }, [aiRefreshIfStale, hover.showAi]);
   const host = useMemo(() => window.taskMonitorHost ||= startTaskHost(zebar, invoke), []);
+  const enterTasks = useCallback(() => { host.warm(); hover.enterTasks(); }, [host, hover.enterTasks]);
+  const showTasks = useCallback(() => { host.warm(); hover.showTasks(); }, [host, hover.showTasks]);
   const [runner, chooseRunner] = useRunner();
   const tasksMounted = useRef(false);
   if (hover.tasksVisible) tasksMounted.current = true;
   const held = useRef(null);
   if (hover.visible || !held.current) held.current = quotes;
   const [items, toggleItem] = useBarItems();
+  const displayedWorkspace = out.glazewm?.displayedWorkspace;
+  const displayedWindows = useMemo(() => workspaceWindows(displayedWorkspace), [displayedWorkspace]);
   useEffect(() => writeJumpMap(out.glazewm), [out.glazewm]);
   const deadTray = useDeadTrayIcons((out.systray?.icons || []).map(i => i.id).join(','));
 
@@ -977,9 +1182,9 @@ function App() {
             {m.displayName ?? m.name}
           </button>
         ))}
-        {out.glazewm?.displayedWorkspace && workspaceWindows(out.glazewm.displayedWorkspace).length > 0 && (
+        {displayedWorkspace && displayedWindows.length > 0 && (
           <div className="windows">
-            {workspaceWindows(out.glazewm.displayedWorkspace).map((win, i) => (
+            {displayedWindows.map((win, i) => (
               <button
                 key={win.id}
                 className={`win ${win.hasFocus ? 'focused' : ''} ${win.state?.type === 'minimized' ? 'minimized' : ''}`}
@@ -990,7 +1195,7 @@ function App() {
                   out.glazewm.runCommand(`focus --container-id ${win.id}`);
                 }}
               >
-                {out.glazewm.displayedWorkspace.hasFocus && i < JUMP_HINTS.length && (
+                {displayedWorkspace.hasFocus && i < JUMP_HINTS.length && (
                   <span className="hint">{JUMP_HINTS[i]}</span>
                 )}
                 {win.processName.replace(/\.exe$/i, '')}
@@ -1017,28 +1222,28 @@ function App() {
         )}
         {out.cpu && <RunCat cpuUsage={out.cpu.usage} runner={runner} triggerRef={hover.runnerTrigger} open={hover.runnerVisible}
           onEnter={hover.enterRunner} onLeave={hover.leave} onClick={hover.showRunner} />}
-        {market && <MarketBoundary key={market.generated}><MarketStat market={market} quotes={quotes} items={items} triggerRef={hover.trigger} open={hover.visible} onEnter={hover.enter} onLeave={hover.leave} onClick={hover.show} /></MarketBoundary>}
+        {AI_BAR_ENABLED && (
+          <AiBoundary>
+            <AiStat
+              providers={aiProviders}
+              settings={aiSettings}
+              triggerRef={hover.aiTrigger}
+              open={hover.aiVisible}
+              onEnter={enterAi}
+              onLeave={hover.leave}
+              onClick={showAi}
+            />
+          </AiBoundary>
+        )}
+        {market && <MarketBoundary key={market.generated}><MarketStat market={market} quotes={quotes} items={items} triggerRef={hover.trigger} open={hover.visible} onEnter={enterMarket} onLeave={hover.leave} onClick={showMarket} /></MarketBoundary>}
         <ImeBadge />
         {(out.cpu || out.memory || gpu) && (
           <button ref={hover.taskTrigger} className="usage-group divider-left" aria-label="작업 관리자"
-            aria-expanded={hover.tasksVisible} aria-controls="task-panel" onPointerEnter={hover.enterTasks}
-            onPointerLeave={hover.leave} onClick={hover.showTasks}>
-            <UsageStat tick={usageTick} name="CPU" reading={out.cpu}>
-              <i className="nf nf-oct-cpu"></i>
-            </UsageStat>
-            <UsageStat tick={usageTick} name="Memory" reading={out.memory}>
-              <i className="nf nf-fae-chip"></i>
-            </UsageStat>
-            <UsageStat tick={usageTick} name="GPU" reading={gpu}>
-              <svg width="17" height="13" viewBox="0 0 24 18" fill="currentColor" aria-hidden="true">
-                <path d="M1 1h3v2h17a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H4v2H2V3H1Z
-                         M12 8.5a3.5 3.5 0 1 0-7 0 3.5 3.5 0 0 0 7 0
-                         M21 8.5a3.5 3.5 0 1 0-7 0 3.5 3.5 0 0 0 7 0" fillRule="evenodd" />
-                <path id="gpu-fan" d="M8.5 8.5Q6 8 7 6q2-1 1.5 2.5Q10 6.5 11 8.5q0 2-2.5 0Q9.5 11 7.5 11q-1.5-1 1-2.5Z" />
-                <use href="#gpu-fan" x="9" />
-                <path d="M6 15h3v2H6zm4 0h7v2h-7z" />
-              </svg>
-            </UsageStat>
+            aria-expanded={hover.tasksVisible} aria-controls="task-panel" onPointerEnter={enterTasks}
+            onPointerLeave={hover.leave} onClick={showTasks}>
+            <UsageStat tick={usageTick} name="CPU" reading={out.cpu}>{CPU_ICON}</UsageStat>
+            <UsageStat tick={usageTick} name="Memory" reading={out.memory}>{MEM_ICON}</UsageStat>
+            <UsageStat tick={usageTick} name="GPU" reading={gpu}>{GPU_ICON}</UsageStat>
           </button>
         )}
         {out.network && (
@@ -1103,6 +1308,25 @@ function App() {
       onPointerEnter={hover.enterTasks} onPointerLeave={hover.leave}>
       {tasksMounted.current && <TaskView host={host} open={hover.tasksVisible} close={hover.close} enter={hover.showTasks} leave={hover.leave} />}
     </section>
+    {AI_BAR_ENABLED && (
+      <AiBoundary>
+        <AiPanel
+          providers={aiProviders}
+          lastRefreshAt={aiLastRefreshAt}
+          refreshing={aiRefreshing}
+          settings={aiSettings}
+          onUpdateSettings={updateAiSettings}
+          onRefresh={aiRefresh}
+          visible={hover.aiVisible}
+          warm={aiWarm}
+          left={hover.left}
+          panelRef={hover.aiPanel}
+          onEnter={hover.enterAi}
+          onLeave={hover.leave}
+          onPin={hover.pinAi}
+        />
+      </AiBoundary>
+    )}
     {market && (
       <MarketBoundary key={market.generated}>
         <MarketPanel
@@ -1111,11 +1335,12 @@ function App() {
           items={items}
           onToggleItem={toggleItem}
           visible={hover.visible}
+          warm={marketWarm}
           left={hover.left}
           panelRef={hover.panel}
-          onEnter={hover.enter}
+          onEnter={hover.enterMarket}
           onLeave={hover.leave}
-          onPin={hover.pin}
+          onPin={hover.pinMarket}
         />
       </MarketBoundary>
     )}

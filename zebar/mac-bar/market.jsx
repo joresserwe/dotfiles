@@ -7,29 +7,114 @@ window.createMarketKit = function createMarketKit(React) {
 
   const ABSENT_POLL_MS = 10 * 60 * 1000;
 
+  function textStamp(text) {
+    if (!text) return '';
+    let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;
+    }
+    return `${text.length}:${h1.toString(36)}:${h2.toString(36)}`;
+  }
+
   function useJson(path, pollMs, version = 0) {
     const [data, setData] = useState(null);
-    const last = useRef('');
+    const cacheRef = useRef({ path: '', stamp: '', data: null });
+    const prevVer = useRef(version);
     useEffect(() => {
       if (!path) return;
+      if (cacheRef.current.path !== path) {
+        cacheRef.current = { path, stamp: '', data: null };
+      }
+      const topic = `dotfiles.mac-bar.json:${path}`;
+      const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(topic) : null;
+      const controller = new AbortController();
+      const { signal } = controller;
+      const stopped = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
       let alive = true;
-      let id;
-      async function load() {
+      let timer;
+      let wakeLeader = null;
+      let pendingPoke = false;
+
+      function apply(stamp, parsed) {
+        if (!alive || stamp === cacheRef.current.stamp) return;
+        cacheRef.current = { path, stamp, data: parsed };
+        setData(parsed);
+      }
+
+      async function fetchOnce() {
         let next = pollMs;
         try {
           const r = await fetch(path, { cache: 'no-store' });
           const text = r.ok ? await r.text() : '';
           if (!text) next = ABSENT_POLL_MS;
-          if (alive && text !== last.current) {
-            setData(text ? JSON.parse(text) : null);
-            last.current = text;
+          const stamp = textStamp(text);
+          if (alive && stamp !== cacheRef.current.stamp) {
+            const parsed = text ? JSON.parse(text) : null;
+            apply(stamp, parsed);
+            channel?.postMessage({ kind: 'data', stamp, data: parsed });
           }
         } catch {}
-        if (alive) id = setTimeout(load, next);
+        return next;
       }
-      load();
-      return () => { alive = false; clearTimeout(id); };
-    }, [path, pollMs, version]);
+
+      if (channel) {
+        channel.onmessage = ({ data: msg }) => {
+          if (!msg || !alive) return;
+          if (msg.kind === 'data') apply(msg.stamp, msg.data);
+          else if (msg.kind === 'hello' && cacheRef.current.stamp && cacheRef.current.data !== null) {
+            channel.postMessage({ kind: 'data', stamp: cacheRef.current.stamp, data: cacheRef.current.data });
+          } else if (msg.kind === 'poke') {
+            if (wakeLeader) wakeLeader();
+            else pendingPoke = true;
+          }
+        };
+      }
+
+      if (navigator.locks && channel) {
+        navigator.locks.request(topic, { signal }, async () => {
+          while (!signal.aborted) {
+            pendingPoke = false;
+            const waitMs = await fetchOnce();
+            if (pendingPoke || signal.aborted) continue;
+            await Promise.race([
+              stopped,
+              new Promise(resolve => {
+                wakeLeader = () => { clearTimeout(timer); resolve(); };
+                timer = setTimeout(resolve, waitMs);
+              }),
+            ]);
+            wakeLeader = null;
+          }
+        }).catch(() => {});
+        channel.postMessage({ kind: 'hello' });
+      } else {
+        const loop = async () => {
+          const next = await fetchOnce();
+          if (alive) timer = setTimeout(loop, next);
+        };
+        loop();
+      }
+
+      function stop() {
+        alive = false;
+        clearTimeout(timer);
+        controller.abort();
+        channel?.close();
+      }
+      window.addEventListener('pagehide', stop);
+      return () => { window.removeEventListener('pagehide', stop); stop(); };
+    }, [path, pollMs]);
+    useEffect(() => {
+      if (!path || !version) return;
+      if (prevVer.current && prevVer.current !== version && typeof BroadcastChannel === 'function') {
+        const ch = new BroadcastChannel(`dotfiles.mac-bar.json:${path}`);
+        ch.postMessage({ kind: 'poke', version });
+        ch.close();
+      }
+      prevVer.current = version;
+    }, [path, version]);
     return data;
   }
 
@@ -1196,7 +1281,10 @@ window.createMarketKit = function createMarketKit(React) {
 
   const SIDE_ROOM = 360;
 
-  const MarketPanel = React.memo(function MarketPanel({ market, quotes, items, onToggleItem, visible, left, panelRef, onEnter, onLeave, pinned, onPin, onDrag, onSettled }) {
+  const MarketPanel = React.memo(function MarketPanel({ market, quotes, items, onToggleItem, visible, warm, left, panelRef, onEnter, onLeave, pinned, onPin, onDrag, onSettled }) {
+    const [mounted, setMounted] = useState(() => Boolean(visible || pinned || warm));
+    const ready = mounted || Boolean(visible || pinned || warm);
+    useEffect(() => { if (visible || pinned || warm) setMounted(true); }, [visible, pinned, warm]);
     const [selected, setSelected] = useStored('index', market.indices.map(i => i.key), market.indices[0].key);
     const index = market.indices.find(i => i.key === selected) ?? market.indices[0];
     const [detail, setDetail] = useState(null);
@@ -1223,14 +1311,97 @@ window.createMarketKit = function createMarketKit(React) {
       return () => window.removeEventListener('keydown', back, true);
     }, [detail, settings, help]);
     useEffect(() => { helpApi.close(); }, [detail, selected]);
-    const histories = useJson(detail ? './quotes-hist.json' : null, MARKET_POLL_MS);
-    const picked = detail && quotesOf(quotes).find(q => q.key === detail);
-    const big = picked && withHistory(picked, histories);
-    const liveOf = i => quotesOf(quotes).find(q => q.key === `^${i.key}` && !q.stale);
-    const late = isStale(market.asof);
-    const closeDay = new Intl.DateTimeFormat('ko', { month: 'long', day: 'numeric', weekday: 'short', timeZone: 'UTC' }).format(new Date(`${market.asof}T00:00:00Z`));
+    const histories = useJson(ready && detail ? './quotes-hist.json' : null, MARKET_POLL_MS);
+
+    let body = null;
+    if (ready) {
+      const picked = detail && quotesOf(quotes).find(q => q.key === detail);
+      const big = picked && withHistory(picked, histories);
+      const liveOf = i => quotesOf(quotes).find(q => q.key === `^${i.key}` && !q.stale);
+      const late = isStale(market.asof);
+      const closeDay = new Intl.DateTimeFormat('ko', { month: 'long', day: 'numeric', weekday: 'short', timeZone: 'UTC' }).format(new Date(`${market.asof}T00:00:00Z`));
+      body = (
+        <HelpContext.Provider value={helpContext}>
+          <header className={`mk-head ${pinned ? 'mk-drag' : ''}`} onPointerDown={onDrag}>
+            {big ? <button className="mk-back" onClick={() => setDetail(null)}>← 시장 온도계</button> : <span>시장 온도계<Help id="guide" /></span>}
+            <span className="mk-date mk-when">
+              <Help id="badge"><span className={`mk-badge ${late ? 'late' : market.live ? 'live' : ''}`}>{late ? '갱신 지연' : market.live ? 'LIVE' : 'CLOSE'}</span></Help>
+              <span>{market.live && !late ? `${market.generated.slice(11, 16)} 기준` : closeDay}</span>
+              <button className="mk-pin-btn" aria-pressed={settings} title="바에 표시할 항목" aria-label="바에 표시할 항목" onClick={() => setSettings(v => !v)}>
+                <svg className="still" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h10v2H3zm14 0h4v2h-4zM3 16h4v2H3zm8 0h10v2H11zM13 3.5h3v7h-3zM7.500 13.500h3v7h-3z" /></svg>
+              </button>
+              <button className="mk-pin-btn" aria-pressed={!!pinned} title={pinned ? '고정 해제' : '화면에 고정'} aria-label={pinned ? '고정 해제' : '화면에 고정'} onClick={onPin}>
+                <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3H8v2l1 1v6l-3 3v2h5v5l1 1 1-1v-5h5v-2l-3-3V6l1-1Z" /></svg>
+              </button>
+            </span>
+          </header>
+
+          {settings && <BarSettings indices={market.indices} quotes={quotes} items={items} onToggle={onToggleItem} />}
+          <div className={`mk-body ${big ? 'detail' : ''}`}>
+          {big && <MarketBoundary key={big.key}><BigChart quote={big} /></MarketBoundary>}
+          <div className="mk-front">
+          <div className="mk-cols">
+            <div>
+              <h3 className="mk-scope">미국 시장 전체</h3>
+              <Meter axis="fear" value={index.fear} />
+              <Meter axis="crowd" value={index.crowd} />
+              <MoodChart index={index} />
+
+              <h2><span className="mk-title">공포·쏠림 구성<Help id="parts" /></span> <span>10년 중 순위 (100 = 최고)</span></h2>
+              <ul className="mk-parts">
+                {index.parts.map(part => (
+                  <li key={part.label} className={part.axis}>
+                    <span className="mk-part-name"><Help id={part.label}>{part.label}</Help></span>
+                    <span className="mk-part-val">{part.value}</span>
+                    <span className="mk-track"><span className="mk-fill" style={{ width: `${part.pct}%` }}></span></span>
+                    <span className="mk-part-pct">{part.pct}</span>
+                  </li>
+                ))}
+              </ul>
+
+              <h2><span className="mk-title">과거 비슷한 날<Help id="zones" /></span> <span>1년 뒤</span></h2>
+              <ZoneTable indices={market.indices} />
+            </div>
+
+            <div>
+              <h3 className="mk-scope">지수별</h3>
+              <div className="mk-tabs first" role="group" aria-label="지수">
+                {market.indices.map(i => (
+                  <button key={i.key} aria-pressed={i.key === index.key} className="mk-tab" onClick={() => setSelected(i.key)}>
+                    <span className="mk-tab-name">{i.name}</span>
+                    <span className="mk-tab-px">
+                      {(liveOf(i)?.price ?? i.close).toLocaleString('en-US', { maximumFractionDigits: 0 })}
+                      <small className={`mk-chg ${toneOf(liveOf(i)?.chg ?? i.chg)}`}>{formatDelta(liveOf(i)?.chg ?? i.chg, '%')}</small>
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <PeakLine peak={index.peak} />
+              {index.trend ? (
+                <>
+                  <OrbitDial trend={index.trend} />
+                  <OrbitChart index={index} other={market.indices.find(i => i !== index) ?? index} />
+                </>
+              ) : <p className="mk-absent">배당 자료가 없어 궤도를 계산할 수 없습니다.</p>}
+
+              <h2><span className="mk-title">위험 점검<Help id="signals" /></span> <span>1년 내 20% 하락 빈도</span></h2>
+              <SignalTable signals={index.signals} />
+            </div>
+          </div>
+          <footer>분위기 참고용이며 예측이 아닙니다 · 점수는 장중 10분마다 바뀌고 06:40에 확정</footer>
+          </div>
+          </div>
+          {help && (
+            <MarketBoundary key={help.id}>
+              <HelpCard help={help} context={{ index, market }} panel={box} />
+            </MarketBoundary>
+          )}
+          <MarketBoundary><QuoteSide quotes={quotes} flip={!pinned && left < SIDE_ROOM} detail={detail} onDetail={setDetail} /></MarketBoundary>
+        </HelpContext.Provider>
+      );
+    }
+
     return (
-      <HelpContext.Provider value={helpContext}>
       <section
         id="market-panel"
         ref={el => { box.current = el; if (panelRef) panelRef.current = el; }}
@@ -1240,83 +1411,8 @@ window.createMarketKit = function createMarketKit(React) {
         onPointerEnter={onEnter}
         onPointerLeave={onLeave}
       >
-        <header className={`mk-head ${pinned ? 'mk-drag' : ''}`} onPointerDown={onDrag}>
-          {big ? <button className="mk-back" onClick={() => setDetail(null)}>← 시장 온도계</button> : <span>시장 온도계<Help id="guide" /></span>}
-          <span className="mk-date mk-when">
-            <Help id="badge"><span className={`mk-badge ${late ? 'late' : market.live ? 'live' : ''}`}>{late ? '갱신 지연' : market.live ? 'LIVE' : 'CLOSE'}</span></Help>
-            <span>{market.live && !late ? `${market.generated.slice(11, 16)} 기준` : closeDay}</span>
-            <button className="mk-pin-btn" aria-pressed={settings} title="바에 표시할 항목" aria-label="바에 표시할 항목" onClick={() => setSettings(v => !v)}>
-              <svg className="still" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h10v2H3zm14 0h4v2h-4zM3 16h4v2H3zm8 0h10v2H11zM13 3.5h3v7h-3zM7.500 13.500h3v7h-3z" /></svg>
-            </button>
-            <button className="mk-pin-btn" aria-pressed={!!pinned} title={pinned ? '고정 해제' : '화면에 고정'} aria-label={pinned ? '고정 해제' : '화면에 고정'} onClick={onPin}>
-              <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3H8v2l1 1v6l-3 3v2h5v5l1 1 1-1v-5h5v-2l-3-3V6l1-1Z" /></svg>
-            </button>
-          </span>
-        </header>
-
-        {settings && <BarSettings indices={market.indices} quotes={quotes} items={items} onToggle={onToggleItem} />}
-        <div className={`mk-body ${big ? 'detail' : ''}`}>
-        {big && <MarketBoundary key={big.key}><BigChart quote={big} /></MarketBoundary>}
-        <div className="mk-front">
-        <div className="mk-cols">
-          <div>
-            <h3 className="mk-scope">미국 시장 전체</h3>
-            <Meter axis="fear" value={index.fear} />
-            <Meter axis="crowd" value={index.crowd} />
-            <MoodChart index={index} />
-
-            <h2><span className="mk-title">공포·쏠림 구성<Help id="parts" /></span> <span>10년 중 순위 (100 = 최고)</span></h2>
-            <ul className="mk-parts">
-              {index.parts.map(part => (
-                <li key={part.label} className={part.axis}>
-                  <span className="mk-part-name"><Help id={part.label}>{part.label}</Help></span>
-                  <span className="mk-part-val">{part.value}</span>
-                  <span className="mk-track"><span className="mk-fill" style={{ width: `${part.pct}%` }}></span></span>
-                  <span className="mk-part-pct">{part.pct}</span>
-                </li>
-              ))}
-            </ul>
-
-            <h2><span className="mk-title">과거 비슷한 날<Help id="zones" /></span> <span>1년 뒤</span></h2>
-            <ZoneTable indices={market.indices} />
-          </div>
-
-          <div>
-            <h3 className="mk-scope">지수별</h3>
-            <div className="mk-tabs first" role="group" aria-label="지수">
-              {market.indices.map(i => (
-                <button key={i.key} aria-pressed={i.key === index.key} className="mk-tab" onClick={() => setSelected(i.key)}>
-                  <span className="mk-tab-name">{i.name}</span>
-                  <span className="mk-tab-px">
-                    {(liveOf(i)?.price ?? i.close).toLocaleString('en-US', { maximumFractionDigits: 0 })}
-                    <small className={`mk-chg ${toneOf(liveOf(i)?.chg ?? i.chg)}`}>{formatDelta(liveOf(i)?.chg ?? i.chg, '%')}</small>
-                  </span>
-                </button>
-              ))}
-            </div>
-            <PeakLine peak={index.peak} />
-            {index.trend ? (
-              <>
-                <OrbitDial trend={index.trend} />
-                <OrbitChart index={index} other={market.indices.find(i => i !== index) ?? index} />
-              </>
-            ) : <p className="mk-absent">배당 자료가 없어 궤도를 계산할 수 없습니다.</p>}
-
-            <h2><span className="mk-title">위험 점검<Help id="signals" /></span> <span>1년 내 20% 하락 빈도</span></h2>
-            <SignalTable signals={index.signals} />
-          </div>
-        </div>
-        <footer>분위기 참고용이며 예측이 아닙니다 · 점수는 장중 10분마다 바뀌고 06:40에 확정</footer>
-        </div>
-        </div>
-        {help && (
-          <MarketBoundary key={help.id}>
-            <HelpCard help={help} context={{ index, market }} panel={box} />
-          </MarketBoundary>
-        )}
-        <MarketBoundary><QuoteSide quotes={quotes} flip={!pinned && left < SIDE_ROOM} detail={detail} onDetail={setDetail} /></MarketBoundary>
+        {body}
       </section>
-      </HelpContext.Provider>
     );
   });
 

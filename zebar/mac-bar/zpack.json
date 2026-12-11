@@ -13,11 +13,12 @@
       "focused": false,
       "resizable": false,
       "transparent": true,
-      "includeFiles": ["*.html", "*.css", "*.js", "*.jsx", "*.woff2", "*.txt", "market.json", "quotes.json", "quotes-hist.json", "gpu-usage.ps1", "task-processes.ps1", "task-windows.cs", "task-wsl.py", "wallpaper-palette.ps1", "watch-state.ahk"],
+      "includeFiles": ["*.html", "*.css", "*.js", "*.jsx", "*.woff2", "*.txt", "market.json", "quotes.json", "quotes-hist.json", "ai-usage.ps1", "ai-usage.py", "gpu-usage.ps1", "task-processes.ps1", "task-windows.cs", "task-wsl.py", "wallpaper-palette.ps1", "watch-state.ahk"],
       "caching": { "defaultDuration": 604800, "rules": [] },
       "privileges": {
         "shellCommands": [
           { "program": "C:\\Program Files\\AutoHotkey\\v2\\AutoHotkey64.exe", "argsRegex": "^/ErrorStdOut \\.\\\\watch-state\\.ahk (ime|session)-state\\.txt$" },
+          { "program": "powershell.exe", "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\.\\\\ai-usage\\.ps1$" },
           { "program": "powershell.exe", "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\.\\\\gpu-usage\\.ps1$" },
           { "program": "powershell.exe", "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\.\\\\task-processes\\.ps1$" },
           { "program": "powershell.exe", "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\.\\\\wallpaper-palette\\.ps1$" }
@@ -55,6 +56,30 @@
           "offsetY": "32px",
           "width": "850px",
           "height": "716px",
+          "monitorSelection": { "type": "primary" },
+          "dockToEdge": { "enabled": false, "edge": "top", "windowMargin": "0px" }
+        }
+      ]
+    },
+    {
+      "name": "ai",
+      "htmlPath": "./bar.html",
+      "zOrder": "top_most",
+      "shownInTaskbar": false,
+      "focused": false,
+      "resizable": false,
+      "transparent": true,
+      "includeFiles": ["*.html", "*.css", "*.js", "*.jsx", "*.woff2"],
+      "caching": { "defaultDuration": 604800, "rules": [] },
+      "privileges": { "shellCommands": [] },
+      "presets": [
+        {
+          "name": "pinned",
+          "anchor": "top_right",
+          "offsetX": "-20px",
+          "offsetY": "32px",
+          "width": "356px",
+          "height": "470px",
           "monitorSelection": { "type": "primary" },
           "dockToEdge": { "enabled": false, "edge": "top", "windowMargin": "0px" }
         }

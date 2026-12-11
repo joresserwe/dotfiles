@@ -4,20 +4,24 @@ function startTaskHost(zebar, invoke) {
   const visible = new Map();
   const actions = new Map();
   const icons = Object.create(null);
-  let codexIcon = '', history = [], latest = null, frame = null, isOpen = false;
+  let codexIcon = '', history = [], latest = null, frame = null, isOpen = false, warmUntil = 0;
   let leader = false, child = null, timer, watchdog, heartbeat, reading = false, generation = 0;
   const report = (text) => frame?.taskStatus?.(text);
-  const active = () => isOpen || [...visible.values()].some(t => Date.now() - t < 7000);
+  const active = () => isOpen || Date.now() < warmUntil || [...visible.values()].some(t => Date.now() - t < 7000);
   function deliver(data) {
-    if (frame && data) frame.taskUpdate?.(data, history, icons, codexIcon);
+    if (frame && Array.isArray(data?.windows?.rows)) frame.taskUpdate?.(data, history, icons, codexIcon);
   }
   function accept(data) {
-    Object.assign(icons, data.windows.icons);
+    if (data.windows.icons) Object.assign(icons, data.windows.icons);
     if (data.wsl.codexIcon) codexIcon = data.wsl.codexIcon;
-    latest = data;
     history = history.filter(p => p.t >= data.time - 30000);
     history.push({ t: data.time, values: data.windows.sample });
-    deliver(data);
+    if (Array.isArray(data.windows.rows)) {
+      latest = data;
+      deliver(data);
+    } else if (latest) {
+      latest = { ...latest, time: data.time, windows: { ...latest.windows, memory: data.windows.memory, sample: data.windows.sample } };
+    }
   }
   function finish(reply) {
     const pending = actions.get(reply.request);
@@ -58,7 +62,8 @@ function startTaskHost(zebar, invoke) {
           if(data.error){restart(data.error);return;}
           data.time=Date.now();
           accept(data);channel.postMessage({kind:'sample',data});
-          schedule(Math.max(0,(active()?1000:6000)-(performance.now()-host.lastSent)));
+          if(active()&&!Array.isArray(data.windows.rows))schedule(0);
+          else schedule(Math.max(0,(active()?1000:6000)-(performance.now()-host.lastSent)));
         });
       }
       host.lastSent=start;
@@ -81,14 +86,20 @@ function startTaskHost(zebar, invoke) {
     if(m.kind==='sample'&&!leader)accept(m.data);
     if(m.kind==='result')finish(m.data);
     if(m.kind==='error'&&!leader)report(m.message);
-    if(m.kind==='hello'&&leader&&latest)channel.postMessage({kind:'cache',to:m.client,latest,icons,codexIcon,history});
-    if(m.kind==='cache'&&m.to===client){Object.assign(icons,m.icons);codexIcon=m.codexIcon;history=m.history;latest=m.latest;deliver(latest);}
-    if(m.kind==='visible'){if(m.open)visible.set(m.client,Date.now());else visible.delete(m.client);if(leader&&m.immediate)schedule(0);}
+    if(m.kind==='hello'&&leader&&(latest||history.length))channel.postMessage({kind:'cache',to:m.client,latest,icons,codexIcon,history});
+    if(m.kind==='cache'&&m.to===client){Object.assign(icons,m.icons);codexIcon=m.codexIcon;history=m.history;if(m.latest)latest=m.latest;deliver(latest);}
+    if(m.kind==='visible'){if(m.open)visible.set(m.client,Date.now());else visible.delete(m.client);if(m.warm)warmUntil=Math.max(warmUntil,Date.now()+2000);if(leader&&m.immediate)schedule(0);}
     if(m.kind==='action'&&leader)write(m.data).catch(err=>channel.postMessage({kind:'result',data:{request:m.data.request,error:String(err)}}));
   };
   const host={
     connect(win){frame=win;deliver(latest);},
     action,
+    warm(){
+      if(isOpen||Date.now()<warmUntil-1000)return;
+      warmUntil=Date.now()+2000;
+      if(leader)schedule(0);
+      else channel.postMessage({kind:'visible',client,open:false,warm:true,immediate:true});
+    },
     visible(open){
       isOpen=open;if(!open)frame=null;
       clearInterval(heartbeat);

@@ -33,8 +33,10 @@ public static class WallpaperPalette {
         return sb.ToString();
     }
 
-    static List<double[]> Sample(Image img, RectangleF src, int w, int h) {
-        var pixels = new List<double[]>(w * h);
+    struct Rgb { public double R, G, B; }
+
+    static Rgb[] Sample(Image img, RectangleF src, int w, int h) {
+        var pixels = new Rgb[w * h];
         using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
         using (var g = Graphics.FromImage(bmp))
         using (var attrs = new ImageAttributes()) {
@@ -46,25 +48,27 @@ public static class WallpaperPalette {
             var raw = new byte[data.Stride * h];
             Marshal.Copy(data.Scan0, raw, 0, raw.Length);
             bmp.UnlockBits(data);
+            int idx = 0;
             for (int y = 0; y < h; y++)
                 for (int x = 0; x < w; x++) {
                     int i = y * data.Stride + x * 4;
-                    pixels.Add(new double[] { raw[i + 2] / 255.0, raw[i + 1] / 255.0, raw[i] / 255.0 });
+                    pixels[idx++] = new Rgb { R = raw[i + 2] / 255.0, G = raw[i + 1] / 255.0, B = raw[i] / 255.0 };
                 }
         }
         return pixels;
     }
 
-    static double[] ToHsl(double[] c) {
-        double max = Math.Max(c[0], Math.Max(c[1], c[2])), min = Math.Min(c[0], Math.Min(c[1], c[2]));
-        double l = (max + min) / 2, d = max - min, h = 0, s = 0;
+    static void ToHsl(Rgb c, out double h, out double s, out double l) {
+        double max = Math.Max(c.R, Math.Max(c.G, c.B)), min = Math.Min(c.R, Math.Min(c.G, c.B));
+        l = (max + min) / 2;
+        double d = max - min;
+        h = 0; s = 0;
         if (d > 1e-6) {
-            s = d / (1 - Math.Abs(2 * l - 1));
-            if (max == c[0]) h = 60 * (((c[1] - c[2]) / d + 6) % 6);
-            else if (max == c[1]) h = 60 * ((c[2] - c[0]) / d + 2);
-            else h = 60 * ((c[0] - c[1]) / d + 4);
+            s = Math.Min(1, d / (1 - Math.Abs(2 * l - 1)));
+            if (max == c.R) h = 60 * (((c.G - c.B) / d + 6) % 6);
+            else if (max == c.G) h = 60 * ((c.B - c.R) / d + 2);
+            else h = 60 * ((c.R - c.G) / d + 4);
         }
-        return new double[] { h, Math.Min(1, s), l };
     }
 
     static string FromHsl(double h, double s, double l) {
@@ -75,23 +79,27 @@ public static class WallpaperPalette {
         return string.Format("{0} {1} {2}", (int)Math.Round((r + m) * 255), (int)Math.Round((g + m) * 255), (int)Math.Round((b + m) * 255));
     }
 
-    static string Background(List<double[]> pixels) {
+    static string Background(Rgb[] pixels) {
         double r = 0, g = 0, b = 0;
-        foreach (var p in pixels) { r += p[0]; g += p[1]; b += p[2]; }
-        var hsl = ToHsl(new double[] { r / pixels.Count, g / pixels.Count, b / pixels.Count });
-        return FromHsl(hsl[0], Math.Min(0.45, hsl[1] * 1.5), 0.10);
+        foreach (var p in pixels) { r += p.R; g += p.G; b += p.B; }
+        double h, s, l;
+        ToHsl(new Rgb { R = r / pixels.Length, G = g / pixels.Length, B = b / pixels.Length }, out h, out s, out l);
+        return FromHsl(h, Math.Min(0.45, s * 1.5), 0.10);
     }
 
-    static string Accent(List<double[]> pixels) {
+    struct WeightedHue { public double H, S, W; }
+
+    static string Accent(Rgb[] pixels) {
         const int bins = 36;
         var weight = new double[bins];
-        var hsls = new List<double[]>(pixels.Count);
+        var hsls = new List<WeightedHue>(pixels.Length);
         foreach (var p in pixels) {
-            var hsl = ToHsl(p);
-            if (hsl[1] < 0.2 || hsl[2] < 0.1 || hsl[2] > 0.92) continue;
-            double w = hsl[1] * (1 - Math.Abs(2 * hsl[2] - 1));
-            hsls.Add(new double[] { hsl[0], hsl[1], w });
-            weight[(int)(hsl[0] / 360 * bins) % bins] += w;
+            double h, s, l;
+            ToHsl(p, out h, out s, out l);
+            if (s < 0.2 || l < 0.1 || l > 0.92) continue;
+            double w = s * (1 - Math.Abs(2 * l - 1));
+            hsls.Add(new WeightedHue { H = h, S = s, W = w });
+            weight[(int)(h / 360 * bins) % bins] += w;
         }
         int best = 0;
         double bestScore = 0;
@@ -99,14 +107,14 @@ public static class WallpaperPalette {
             double score = weight[(i + bins - 1) % bins] + weight[i] + weight[(i + 1) % bins];
             if (score > bestScore) { bestScore = score; best = i; }
         }
-        if (bestScore < pixels.Count * 0.01) return null;
+        if (bestScore < pixels.Length * 0.01) return null;
         double sx = 0, sy = 0, ss = 0, sw = 0;
         foreach (var p in hsls) {
-            int bin = (int)(p[0] / 360 * bins) % bins;
+            int bin = (int)(p.H / 360 * bins) % bins;
             int dist = Math.Abs(bin - best);
             if (Math.Min(dist, bins - dist) > 1) continue;
-            double rad = p[0] * Math.PI / 180;
-            sx += Math.Cos(rad) * p[2]; sy += Math.Sin(rad) * p[2]; ss += p[1] * p[2]; sw += p[2];
+            double rad = p.H * Math.PI / 180;
+            sx += Math.Cos(rad) * p.W; sy += Math.Sin(rad) * p.W; ss += p.S * p.W; sw += p.W;
         }
         double hue = (Math.Atan2(sy, sx) * 180 / Math.PI + 360) % 360;
         return FromHsl(hue, Math.Max(0.5, Math.Min(0.75, ss / sw)), 0.70);
@@ -117,8 +125,9 @@ public static class WallpaperPalette {
         if (monitors.Count == 0) return "[]";
         var virt = monitors[0];
         foreach (var m in monitors) virt = Rectangle.Union(virt, m);
-        using (var stream = new MemoryStream(File.ReadAllBytes(path)))
-        using (var img = Image.FromStream(stream)) {
+        string result;
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (var img = Image.FromStream(stream, false, false)) {
             var sb = new StringBuilder("[");
             foreach (var m in monitors) {
                 RectangleF src = new RectangleF(0, 0, img.Width, img.Height);
@@ -133,8 +142,10 @@ public static class WallpaperPalette {
                 sb.AppendFormat("{{\"x\":{0},\"y\":{1},\"w\":{2},\"h\":{3},\"bg\":\"{4}\",\"accent\":{5}}}",
                     m.X, m.Y, m.Width, m.Height, bg, accent == null ? "null" : "\"" + accent + "\"");
             }
-            return sb.Append(']').ToString();
+            result = sb.Append(']').ToString();
         }
+        GC.Collect();
+        return result;
     }
 }
 '@
@@ -165,5 +176,5 @@ while ($true) {
             $last = $key
         }
     } catch {}
-    Start-Sleep -Seconds 2
+    Start-Sleep -Seconds 4
 }
