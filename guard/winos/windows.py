@@ -995,7 +995,10 @@ class Watcher(base.Watcher):
     def deliver(self, text):
         try:
             config = json.loads(base.TELEGRAM_CONFIG.read_text(encoding="utf-8"))
-            body = urllib.parse.urlencode({"chat_id": config["user_id"], "text": text}).encode()
+            payload = {"chat_id": config["user_id"], "text": text}
+            if datetime.datetime.now().hour < 8:
+                payload["disable_notification"] = "true"
+            body = urllib.parse.urlencode(payload).encode()
             url = f"https://api.telegram.org/bot{config['token']}/sendMessage"
             urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=15).close()
         except (OSError, ValueError, KeyError) as error:

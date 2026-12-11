@@ -5,8 +5,11 @@ if (-not (Test-Path -LiteralPath $Config)) { exit 0 }
 $cfg = Get-Content -Raw -Encoding UTF8 -LiteralPath $Config | ConvertFrom-Json
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$text = "🟢 $env:COMPUTERNAME 켜짐 · $(Get-Date -Format 'HH:mm') (로그인 대기 중)"
-$body = [Text.Encoding]::UTF8.GetBytes((@{ chat_id = $cfg.user_id; text = $text } | ConvertTo-Json -Compress))
+$now = Get-Date
+$text = "🟢 $env:COMPUTERNAME 켜짐 · $($now.ToString('HH:mm')) (로그인 대기 중)"
+$payload = @{ chat_id = $cfg.user_id; text = $text }
+if ($now.Hour -lt 8) { $payload.disable_notification = $true }
+$body = [Text.Encoding]::UTF8.GetBytes(($payload | ConvertTo-Json -Compress))
 $uri = "https://api.telegram.org/bot$($cfg.token)/sendMessage"
 
 for ($i = 0; $i -lt 30; $i++) {

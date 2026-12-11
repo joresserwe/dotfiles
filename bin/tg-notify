@@ -17,6 +17,10 @@ if [ $# -gt 0 ]; then text="$*"; else text="$(cat)"; fi
 
 token="$(jq -r .token "$config")"
 user_id="$(jq -r .user_id "$config")"
+extra=()
+if [ "$((10#$(date +%H)))" -lt 8 ]; then
+  extra+=(--data-urlencode "disable_notification=true")
+fi
 curl -fsS --max-time 15 -o /dev/null \
-  --data-urlencode "chat_id=$user_id" --data-urlencode "text=$text" \
+  --data-urlencode "chat_id=$user_id" --data-urlencode "text=$text" "${extra[@]}" \
   -K - <<<"url = \"https://api.telegram.org/bot$token/sendMessage\""
