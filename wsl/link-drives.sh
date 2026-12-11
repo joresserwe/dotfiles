@@ -26,6 +26,15 @@ canonical="${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/wsl/link-drives.sh"
 ln -sfn "$self" "$DRIVES_DIR/refresh.sh"
 ln -sfn "$(dirname "$self")/compact-vhd.sh" "$DRIVES_DIR/compact.sh"
 
+eager_line='^([A-Z]: /mnt/[a-z] drvfs defaults,noatime,uid=[0-9]+,gid=[0-9]+,nofail) 0 0$'
+if grep -qE "$eager_line" /etc/fstab 2>/dev/null; then
+  if sudo -n sed -i -E "s#$eager_line#\\1,noauto,x-systemd.automount 0 0#" /etc/fstab 2>/dev/null; then
+    echo "link-drives: /etc/fstab drive lines set to mount on access (applies after wsl --shutdown)"
+  else
+    echo "link-drives: could not update drive lines in /etc/fstab (needs sudo)" >&2
+  fi
+fi
+
 # Single-letter FileSystem drives as Windows sees them (C, D, ... + network
 # maps). Mapped network drives are per-user, and interop PowerShell runs as
 # the same Windows user, so they show up here.
@@ -50,7 +59,7 @@ for letter in $letters; do
     fi
     # Manual drvfs mounts vanish on WSL restart, hence the fstab line.
     if ! grep -q "^${letter^^}: " /etc/fstab 2>/dev/null; then
-      printf '%s: %s drvfs defaults,noatime,uid=%s,gid=%s,nofail 0 0\n' \
+      printf '%s: %s drvfs defaults,noatime,uid=%s,gid=%s,nofail,noauto,x-systemd.automount 0 0\n' \
         "${letter^^}" "$mnt" "$(id -u)" "$(id -g)" \
         | sudo -n tee -a /etc/fstab >/dev/null 2>&1 \
         || echo "link-drives: could not persist ${letter^^}: in /etc/fstab" >&2
