@@ -1020,6 +1020,32 @@ RehookUnderTilon() {
     Rehook(missed)
 }
 SetTimer(RehookUnderTilon, 200)
+
+; The RDP client drops keys posted to its input window unless WM_SETFOCUS
+; arrived first (observed: no packets left the host while minimized or in the
+; background). WM_KILLFOCUS must not reach a window that really has the focus.
+KeepTilonAlive() {
+    hidden := DetectHiddenWindows(true)
+    for hwnd in WinGetList("ahk_class DStation9_AccordD") {
+        try {
+            for ctrl in WinGetControlsHwnd(hwnd) {
+                if WinGetClass(ctrl) != "IHWindowClass"
+                    continue
+                focused := WinActive(hwnd) && ControlGetFocus(hwnd) = ctrl
+                if !focused
+                    PostMessage(0x7, 0, 0, ctrl)            ; WM_SETFOCUS
+                PostMessage(0x100, 0x11, 0x001D0001, ctrl)  ; WM_KEYDOWN LCtrl
+                PostMessage(0x101, 0x11, 0xC01D0001, ctrl)  ; WM_KEYUP LCtrl
+                if !focused
+                    PostMessage(0x8, 0, 0, ctrl)            ; WM_KILLFOCUS
+                DbgLog("TILON keepalive " hwnd)
+            }
+        }
+    }
+    DetectHiddenWindows(hidden)
+}
+SetTimer(KeepTilonAlive, 30 * 60000)
+
 RawF13() => FileExist(A_Temp "\vm-raw-f13.flag")
 HyperHeld() => GetKeyState("Ctrl") || GetKeyState("Alt")
 
