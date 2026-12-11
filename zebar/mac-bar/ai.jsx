@@ -49,8 +49,10 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
       </svg>
     ),
     kiro: (
-      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-        <path fillRule="evenodd" d="M4 11C4 5.5 7.6 2 12 2c4.4 0 8 3.5 8 9v10l-3-2.5L14.5 21 12 18.5 9.5 21 7 18.5 4 21V11Zm5.2-2.1a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2Zm5.6 0a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2Z" />
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path fill="currentColor" d="M6.23 18.27C3.87 23.49 8.9 24.81 12.6 21.75C13.69 25.18 17.77 22.62 19.24 19.96C22.47 14.1 21.16 8.13 20.83 6.9C18.54 -1.5 7.06 -1.51 5.09 6.94C4.63 8.42 4.62 10.11 4.36 11.85C4.24 12.74 4.14 13.3 3.8 14.22C3.6 14.76 3.34 15.23 2.91 16.03C2.25 17.27 2.53 19.65 5.92 18.41L6.24 18.27H6.23Z" />
+        <ellipse cx="13.08" cy="8.74" rx="1.44" ry="2.3" fill="#14111a" />
+        <ellipse cx="16.96" cy="8.74" rx="1.44" ry="2.3" fill="#14111a" />
       </svg>
     ),
   };
