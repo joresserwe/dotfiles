@@ -83,7 +83,7 @@ def evaluate(payload: dict, blocked_paths: list[str], blocked_names: list[str], 
             return {"decision": "deny", "reason": "Missing file path"}
         if is_blocked_path(target, blocked_paths, blocked_names, cwd):
             return {"decision": "deny", "reason": f"Blocked sensitive path: {target}"}
-        return {"decision": "auto_approve"}
+        return {"decision": "allow"}
 
     if name == "run_command":
         command = str(args.get("CommandLine") or "")
@@ -101,7 +101,7 @@ def evaluate(payload: dict, blocked_paths: list[str], blocked_names: list[str], 
                         continue
                     if is_blocked_path(val, blocked_paths, blocked_names, cwd):
                         return {"decision": "deny", "reason": f"Blocked sensitive path: {val}"}
-            return {"decision": "auto_approve"}
+            return {"decision": "allow"}
         if cmd in ALLOWED_SEARCH_CMDS:
             forbidden = FORBIDDEN_CMD_FLAGS.get(cmd, set())
             for arg in tokens[1:]:
@@ -111,7 +111,7 @@ def evaluate(payload: dict, blocked_paths: list[str], blocked_names: list[str], 
                 target_arg = val if (sep and arg.startswith("-")) else ("" if arg.startswith("-") else arg)
                 if target_arg and is_blocked_path(target_arg, blocked_paths, blocked_names, cwd):
                     return {"decision": "deny", "reason": f"Blocked sensitive path: {target_arg}"}
-            return {"decision": "auto_approve"}
+            return {"decision": "allow"}
         return {"decision": "deny", "reason": f"Command '{cmd}' is not permitted in Telegram bot"}
 
     return {"decision": "deny", "reason": f"Tool '{name}' is not permitted in Telegram bot"}

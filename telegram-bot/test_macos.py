@@ -197,15 +197,15 @@ class MacCommands(unittest.IsolatedAsyncioTestCase):
                 blocked_paths, blocked_names, str(root),
             )["decision"]
 
-            self.assertEqual(ev("read_file", {"Path": str(safe_file)}), "auto_approve")
+            self.assertEqual(ev("read_file", {"Path": str(safe_file)}), "allow")
             self.assertEqual(ev("read_file", {"Path": str(secret_dir / "id_ed25519")}), "deny")
             self.assertEqual(ev("read_file", {"Path": str(escape_link)}), "deny")
             self.assertEqual(ev("read_file", {"Path": str(safe_dir / ".env.local")}), "deny")
             self.assertEqual(ev("read_file", {"Path": str(safe_dir / "cert.pem")}), "deny")
             self.assertEqual(ev("write_file", {"Path": str(safe_file)}), "deny")
-            self.assertEqual(ev("run_command", {"CommandLine": f"tg-send {safe_file}"}), "auto_approve")
-            self.assertEqual(ev("run_command", {"CommandLine": 'tg-cmd v "hello & world"'}), "auto_approve")
-            self.assertEqual(ev("run_command", {"CommandLine": f"ls {safe_dir}"}), "auto_approve")
+            self.assertEqual(ev("run_command", {"CommandLine": f"tg-send {safe_file}"}), "allow")
+            self.assertEqual(ev("run_command", {"CommandLine": 'tg-cmd v "hello & world"'}), "allow")
+            self.assertEqual(ev("run_command", {"CommandLine": f"ls {safe_dir}"}), "allow")
             self.assertEqual(ev("run_command", {"CommandLine": f"tg-send {safe_file}; rm -rf /"}), "deny")
             self.assertEqual(ev("run_command", {"CommandLine": "tg-send $(whoami)"}), "deny")
             self.assertEqual(ev("run_command", {"CommandLine": "/tmp/tg-send foo"}), "deny")
