@@ -345,7 +345,7 @@ if ops_tokens:
 
 pill_quota = None
 q_parts = []
-q_worst_rem = 100
+q_worst_used = 0
 quota = d.get("quota") if isinstance(d.get("quota"), dict) else {}
 active_model_slug = (m_name.lower().replace(" ", "-") + (f"-{effort.lower()}" if effort else "")).strip("-")
 for key, val in quota.items():
@@ -374,10 +374,10 @@ for key, val in quota.items():
     else:
         continue
     if rem_f is not None:
-        rem = round(float(rem_f) * 100)
-        q_worst_rem = min(q_worst_rem, rem)
-        q_col = fg(*RED) if rem <= 15 else (fg(*YELLOW) if rem <= 40 else fg(*GREEN))
-        val_txt = f"{rem}%"
+        used = max(0, min(100, 100 - round(float(rem_f) * 100)))
+        q_worst_used = max(q_worst_used, used)
+        q_col = fg(*RED) if used >= 85 else (fg(*YELLOW) if used >= 60 else fg(*GREEN))
+        val_txt = f"{used}%"
     elif rem_amt is not None:
         q_col = fg(*GREEN)
         val_txt = fmt_tokens(int(rem_amt))
@@ -393,16 +393,16 @@ if not q_parts and rl:
     for lbl, rkey in (("5h", "five_hour"), ("7d", "seven_day"), ("1M", "monthly")):
         obj = rl.get(rkey)
         if isinstance(obj, dict) and obj.get("used_percentage") is not None:
-            rem = max(0, 100 - round(float(obj["used_percentage"])))
-            q_worst_rem = min(q_worst_rem, rem)
-            q_col = fg(*RED) if rem <= 15 else (fg(*YELLOW) if rem <= 40 else fg(*GREEN))
+            used = max(0, min(100, round(float(obj["used_percentage"]))))
+            q_worst_used = max(q_worst_used, used)
+            q_col = fg(*RED) if used >= 85 else (fg(*YELLOW) if used >= 60 else fg(*GREEN))
             if q_parts:
                 q_parts.append((OVL0_FG, " · "))
             q_parts.append((SUB0_FG, f"{lbl} "))
-            q_parts.append((q_col, f"{rem}%"))
+            q_parts.append((q_col, f"{used}%"))
 
 if q_parts:
-    q_acc = RED if q_worst_rem <= 15 else (YELLOW if q_worst_rem <= 40 else MAROON)
+    q_acc = RED if q_worst_used >= 85 else (YELLOW if q_worst_used >= 60 else MAROON)
     pill_quota = make_pill("\U000f029a", q_acc, q_parts)
 
 term_w = int(d.get("terminal_width") or 0)
