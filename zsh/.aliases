@@ -93,7 +93,7 @@ agy() {
     command agy "$@" || rc=$?
   fi
   if [[ -n "${TMUX_PANE:-}" && -t 1 ]]; then
-    sh "${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/tmux-status.sh" clear
+    sh "${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/tmux-status.sh" clear </dev/null
   fi
   return $rc
 }

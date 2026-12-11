@@ -2,7 +2,8 @@
 if [ -z "${TMUX_PANE:-}" ]; then
   [ -n "${KITTY_WINDOW_ID:-}" ] && [ -n "${KITTY_LISTEN_ON:-}" ] || exit 0
 fi
-input=$(cat)
+input=""
+[ -t 0 ] || input=$(cat)
 
 case "${1:-}" in
 start) badge=keep ;;
