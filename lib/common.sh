@@ -59,7 +59,8 @@ install_claude_settings() {
 
 install_claude_mcp() {
   local target="${CLAUDE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/claude}/.claude.json"
-  local cmd='if [ -n "$DOTFILES_PATH" ]; then d="$DOTFILES_PATH"; elif [ -n "$XDG_CONFIG_HOME" ]; then d="$XDG_CONFIG_HOME/.dotfiles"; else d="$HOME/.config/.dotfiles"; fi; exec python3 "$d/bin/agent-mail" mcp --agent claude'
+  local mail_cmd='if [ -n "$DOTFILES_PATH" ]; then d="$DOTFILES_PATH"; elif [ -n "$XDG_CONFIG_HOME" ]; then d="$XDG_CONFIG_HOME/.dotfiles"; else d="$HOME/.config/.dotfiles"; fi; exec python3 "$d/bin/agent-mail" mcp --agent claude'
+  local term_cmd='if [ -n "$DOTFILES_PATH" ]; then d="$DOTFILES_PATH"; elif [ -n "$XDG_CONFIG_HOME" ]; then d="$XDG_CONFIG_HOME/.dotfiles"; else d="$HOME/.config/.dotfiles"; fi; exec python3 "$d/bin/term-mcp" mcp --agent claude'
   local base merged tmp
   mkdir -p "$(dirname "$target")"
   if [ -s "$target" ]; then
@@ -67,23 +68,35 @@ install_claude_mcp() {
   else
     base='{}'
   fi
-  merged="$(jq --arg cmd "$cmd" '
+  merged="$(jq --arg mail_cmd "$mail_cmd" --arg term_cmd "$term_cmd" '
     .mcpServers = ((.mcpServers // {}) + {
       "agent-mail": {
         "type": "stdio",
         "command": "sh",
-        "args": ["-c", $cmd],
+        "args": ["-c", $mail_cmd],
+        "env": {}
+      },
+      "term-mcp": {
+        "type": "stdio",
+        "command": "sh",
+        "args": ["-c", $term_cmd],
         "env": {}
       }
     })
   ' <<< "$base")" || return 1
   if [ -s "$target" ] && jq -e --argjson want "$merged" '. == $want' "$target" >/dev/null 2>&1; then
-    log_skip "claude mcp already up to date: agent-mail"
+    log_skip "claude mcp already up to date: agent-mail, term-mcp"
     return 0
   fi
   tmp="$target.tmp.$$"
   (umask 077 && printf '%s\n' "$merged" > "$tmp") && mv "$tmp" "$target" || return 1
-  log_done "claude mcp configured: agent-mail"
+  log_done "claude mcp configured: agent-mail, term-mcp"
+}
+
+install_detected_term_mcp() {
+  [ -f "$DOTFILES_PATH/bin/term-mcp" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 "$DOTFILES_PATH/bin/term-mcp" install --agent detected --quiet || return 1
 }
 
 configure_git_filters() {
@@ -325,27 +338,32 @@ install_antigravity() {
   done
 
   local mcp_target="$config_dir/mcp_config.json"
-  local mcp_cmd='if [ -n "$DOTFILES_PATH" ]; then d="$DOTFILES_PATH"; elif [ -n "$XDG_CONFIG_HOME" ]; then d="$XDG_CONFIG_HOME/.dotfiles"; else d="$HOME/.config/.dotfiles"; fi; exec python3 "$d/bin/agent-mail" mcp --agent agy'
+  local mail_cmd='if [ -n "$DOTFILES_PATH" ]; then d="$DOTFILES_PATH"; elif [ -n "$XDG_CONFIG_HOME" ]; then d="$XDG_CONFIG_HOME/.dotfiles"; else d="$HOME/.config/.dotfiles"; fi; exec python3 "$d/bin/agent-mail" mcp --agent agy'
+  local term_cmd='if [ -n "$DOTFILES_PATH" ]; then d="$DOTFILES_PATH"; elif [ -n "$XDG_CONFIG_HOME" ]; then d="$XDG_CONFIG_HOME/.dotfiles"; else d="$HOME/.config/.dotfiles"; fi; exec python3 "$d/bin/term-mcp" mcp --agent agy'
   local mcp_base mcp_merged
   if [ -s "$mcp_target" ]; then
     mcp_base="$(cat "$mcp_target")" || return 1
   else
     mcp_base='{}'
   fi
-  mcp_merged="$(jq --arg cmd "$mcp_cmd" '
+  mcp_merged="$(jq --arg mail_cmd "$mail_cmd" --arg term_cmd "$term_cmd" '
     .mcpServers = ((.mcpServers // {}) + {
       "agent-mail": {
         "command": "sh",
-        "args": ["-c", $cmd]
+        "args": ["-c", $mail_cmd]
+      },
+      "term-mcp": {
+        "command": "sh",
+        "args": ["-c", $term_cmd]
       }
     })
   ' <<< "$mcp_base")" || return 1
   if [ -s "$mcp_target" ] && jq -e --argjson want "$mcp_merged" '. == $want' "$mcp_target" >/dev/null 2>&1; then
-    log_skip "agy mcp already up to date: agent-mail"
+    log_skip "agy mcp already up to date: agent-mail, term-mcp"
   else
     tmp="$mcp_target.tmp.$$"
     (umask 077 && printf '%s\n' "$mcp_merged" > "$tmp") && mv "$tmp" "$mcp_target" || return 1
-    log_done "agy mcp configured: agent-mail"
+    log_done "agy mcp configured: agent-mail, term-mcp"
   fi
 
   plugins="$("$cli" plugin list --json 2>/dev/null)" || plugins="[]"

@@ -526,6 +526,7 @@ fi
 rm -f "$HOME/.local/bin/bw-type"
 create_link "$DOTFILES_PATH/bin/secret-type" "$HOME/.local/bin/secret-type"
 create_link "$DOTFILES_PATH/bin/agent-mail" "$HOME/.local/bin/agent-mail"
+create_link "$DOTFILES_PATH/bin/term-mcp" "$HOME/.local/bin/term-mcp"
 if app_enabled codex; then
 	create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
 fi
@@ -648,6 +649,7 @@ if app_enabled antigravity; then
 		|| log_manual "agy: install or settings merge failed — re-run this script"
 	create_link "$DOTFILES_PATH/antigravity/keybindings.macos.json" "$HOME/.gemini/antigravity-cli/keybindings.json"
 fi
+install_detected_term_mcp || true
 
 # -----------------------------------------------------------------------------------------------
 

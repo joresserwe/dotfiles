@@ -74,7 +74,9 @@
       "Bash(playwright-win:*)",
       "Bash(codex-task:*)",
       "Bash(agent-mail:*)",
-      "mcp__agent-mail__*"
+      "mcp__agent-mail__*",
+      "Bash(term-mcp:*)",
+      "mcp__term-mcp__*"
     ],
     "deny": [
       "Read(~/.config/git/config.local)",

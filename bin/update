@@ -199,7 +199,8 @@ step_gcloud() {
 
 step_codex() {
   have codex || { log_skip "codex not found"; return 0; }
-  run codex update </dev/null
+  run codex update </dev/null || return 1
+  [ -n "$dry" ] || [ ! -f "$DOTFILES_PATH/bin/term-mcp" ] || python3 "$DOTFILES_PATH/bin/term-mcp" install --agent codex --quiet
 }
 
 step_codex-plugins() {
@@ -221,12 +222,14 @@ step_kiro() {
 
 step_claude() {
   have claude || { log_skip "claude not found"; return 0; }
-  run claude update </dev/null
+  run claude update </dev/null || return 1
+  [ -n "$dry" ] || [ ! -f "$DOTFILES_PATH/bin/term-mcp" ] || python3 "$DOTFILES_PATH/bin/term-mcp" install --agent claude --quiet
 }
 
 step_agy() {
   have agy || { log_skip "agy not found"; return 0; }
-  run agy update </dev/null
+  run agy update </dev/null || return 1
+  [ -n "$dry" ] || [ ! -f "$DOTFILES_PATH/bin/term-mcp" ] || python3 "$DOTFILES_PATH/bin/term-mcp" install --agent agy --quiet
 }
 
 # Trailing ".0" segments are dropped before comparing: winget reports the

@@ -412,6 +412,7 @@ fi
 create_link "$DOTFILES_PATH/bin/trust-proxy-ca" "$HOME/.local/bin/trust-proxy-ca"
 create_link "$DOTFILES_PATH/bin/tmux-rebuild-patched" "$HOME/.local/bin/tmux-rebuild-patched"
 create_link "$DOTFILES_PATH/bin/agent-mail" "$HOME/.local/bin/agent-mail"
+create_link "$DOTFILES_PATH/bin/term-mcp" "$HOME/.local/bin/term-mcp"
 if app_enabled codex; then
   create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
 fi
@@ -1553,6 +1554,7 @@ if app_enabled antigravity; then
 else
   log_skip "agy: optional app is off"
 fi
+install_detected_term_mcp || true
 
 if app_enabled kiro; then
   if [ -x "$HOME/.local/bin/kiro-cli" ]; then

@@ -1,0 +1,2406 @@
+#!/usr/bin/env python3
+import argparse
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SERVER_NAME = 'term-mcp'
+SERVER_VERSION = '1.0.0'
+SUPPORTED_MCP_VERSIONS = {'2024-11-05', '2025-03-26', '2025-06-18'}
+KNOWN_AGENTS = ('claude', 'codex', 'agy')
+PROC_AGENT_MAP = {
+    'claude': 'claude',
+    'codex': 'codex',
+    'agy': 'agy',
+}
+EXTRA_BIN_DIRS = (
+    os.path.expanduser('~/.local/bin'),
+    '/opt/homebrew/bin',
+    '/home/linuxbrew/.linuxbrew/bin',
+    '/usr/local/bin',
+    '/Applications/kitty.app/Contents/MacOS',
+    os.path.expanduser('~/Applications/kitty.app/Contents/MacOS'),
+)
+ANSI_ESCAPE_RE = re.compile(r'\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))')
+
+
+def ensure_search_path():
+    current = os.environ.get('PATH') or ''
+    parts = [p for p in current.split(os.pathsep) if p]
+    seen = set(parts)
+    for d in EXTRA_BIN_DIRS:
+        if d not in seen and os.path.isdir(d):
+            parts.append(d)
+            seen.add(d)
+    os.environ['PATH'] = os.pathsep.join(parts)
+
+
+def find_bin(name, extra_paths=()):
+    ensure_search_path()
+    found = shutil.which(name)
+    if found:
+        return found
+    for p in extra_paths:
+        expanded = os.path.expanduser(p)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded
+    return None
+
+
+def kitten_bin():
+    return find_bin(
+        'kitten',
+        (
+            '/Applications/kitty.app/Contents/MacOS/kitten',
+            '~/Applications/kitty.app/Contents/MacOS/kitten',
+            '/opt/homebrew/bin/kitten',
+            '/usr/local/bin/kitten',
+        ),
+    )
+
+
+def tmux_bin():
+    return find_bin('tmux', ('~/.local/bin/tmux', '/opt/homebrew/bin/tmux', '/home/linuxbrew/.linuxbrew/bin/tmux'))
+
+
+def yazi_bin():
+    return find_bin('yazi', ('/opt/homebrew/bin/yazi', '/home/linuxbrew/.linuxbrew/bin/yazi', '/usr/local/bin/yazi'))
+
+
+def ya_bin():
+    return find_bin('ya', ('/opt/homebrew/bin/ya', '/home/linuxbrew/.linuxbrew/bin/ya', '/usr/local/bin/ya'))
+
+
+def strip_ansi(text):
+    if not text:
+        return ''
+    return ANSI_ESCAPE_RE.sub('', text).replace('\r\n', '\n').replace('\r', '\n')
+
+
+def summarize_lines(text, max_lines=4, max_line_len=140):
+    if max_lines <= 0 or not text:
+        return []
+    cleaned = strip_ansi(text)
+    non_empty = []
+    for raw in cleaned.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if len(s) > max_line_len:
+            s = s[: max_line_len - 1] + '…'
+        non_empty.append(s)
+    if len(non_empty) <= max_lines:
+        return non_empty
+    return non_empty[-max_lines:]
+
+
+def proc_parent_and_comm(pid):
+    proc_comm = Path(f'/proc/{pid}/comm')
+    proc_status = Path(f'/proc/{pid}/status')
+    if proc_comm.exists() and proc_status.exists():
+        try:
+            comm = proc_comm.read_text(encoding='utf-8', errors='replace').strip()
+            ppid = 0
+            for line in proc_status.read_text(encoding='utf-8', errors='replace').splitlines():
+                if line.startswith('PPid:'):
+                    ppid = int(line.split(':', 1)[1].strip())
+                    break
+            return ppid, os.path.basename(comm)
+        except Exception:
+            pass
+    try:
+        out = subprocess.check_output(
+            ['ps', '-o', 'ppid=,comm=', '-p', str(pid)],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        ).strip()
+        if not out:
+            return 0, ''
+        parts = out.split(None, 1)
+        if len(parts) < 2:
+            return 0, ''
+        return int(parts[0]), os.path.basename(parts[1].strip())
+    except Exception:
+        return 0, ''
+
+
+def ancestor_chain(max_depth=16):
+    chain = []
+    detected_agent = None
+    cur = os.getpid()
+    visited = set()
+    for _ in range(max_depth):
+        if not cur or cur <= 1 or cur in visited:
+            break
+        visited.add(cur)
+        ppid, comm = proc_parent_and_comm(cur)
+        chain.append((cur, comm))
+        low = comm.lower()
+        if detected_agent is None:
+            for key, agent in PROC_AGENT_MAP.items():
+                if low == key or low.startswith(key + '-'):
+                    detected_agent = agent
+                    break
+        cur = ppid
+    return chain, detected_agent
+
+
+def paths_related(a, b):
+    if not a or not b:
+        return 0
+    try:
+        pa = os.path.realpath(os.path.expanduser(a))
+        pb = os.path.realpath(os.path.expanduser(b))
+    except OSError:
+        return 0
+    if pa == pb:
+        return 2
+    if pa.startswith(pb + os.sep) or pb.startswith(pa + os.sep):
+        return 1
+    return 0
+
+
+def stage_base_dir():
+    # Keep ephemeral staging directories on the native filesystem in WSL and Linux.
+    if sys.platform.startswith('linux'):
+        base = os.environ.get('XDG_RUNTIME_DIR') or '/tmp'
+    else:
+        base = os.environ.get('TMPDIR') or tempfile.gettempdir()
+    root = Path(base) / 'term-mcp-stage'
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    return root
+
+
+def sanitize_slot(slot, default='preview'):
+    raw = (slot or default).strip()
+    safe = re.sub(r'[^A-Za-z0-9._-]+', '-', raw).strip('-')
+    return safe or default
+
+
+def generate_yazi_client_id():
+    # Yazi --client-id requires a globally unique positive 64-bit integer; stay within 53-bit JSON-safe range.
+    ms = int(time.time() * 1000) & ((1 << 41) - 1)
+    rnd = int.from_bytes(os.urandom(2), 'big') & 0xFFF
+    val = (ms << 12) | rnd
+    return val if val > 0 else 1
+
+
+def discover_kitty_sockets():
+    candidates = []
+    env_to = (os.environ.get('KITTY_LISTEN_ON') or '').strip()
+    if env_to:
+        candidates.append(env_to)
+
+    dirs = []
+    for d in (os.environ.get('TMPDIR'), os.environ.get('XDG_RUNTIME_DIR'), '/tmp'):
+        if d and os.path.isdir(d) and d not in dirs:
+            dirs.append(d)
+
+    for d in dirs:
+        for path in sorted(glob.glob(os.path.join(d, 'kitty-*')), reverse=True):
+            try:
+                mode = os.stat(path).st_mode
+                if stat.S_ISSOCK(mode):
+                    uri = f'unix:{path}'
+                    if uri not in candidates:
+                        candidates.append(uri)
+            except OSError:
+                continue
+    return candidates
+
+
+def run_kitten(socket_uri, args, timeout=4.0, check=True):
+    kbin = kitten_bin()
+    if not kbin:
+        raise RuntimeError('kitten executable not found')
+    cmd = [kbin, '@']
+    if socket_uri:
+        cmd.extend(['--to', socket_uri])
+    cmd.extend(args)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if check and proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or '').strip()
+        raise RuntimeError(f'kitten @ {" ".join(args[:2])} failed: {err or proc.returncode}')
+    return proc
+
+
+def query_kitty_ls(socket_uri=None):
+    sockets = [socket_uri] if socket_uri else discover_kitty_sockets()
+    if not sockets:
+        sockets = [None]
+    last_err = None
+    for uri in sockets:
+        try:
+            proc = run_kitten(uri, ['ls'], timeout=3.0, check=True)
+            data = json.loads(proc.stdout)
+            if isinstance(data, list) and data:
+                return uri, data
+        except Exception as exc:
+            last_err = exc
+            continue
+    if last_err:
+        raise RuntimeError(f'Unable to connect to kitty remote control: {last_err}')
+    raise RuntimeError('No active kitty remote control socket found')
+
+
+def run_tmux(args, timeout=4.0, check=True):
+    tbin = tmux_bin()
+    if not tbin:
+        raise RuntimeError('tmux executable not found')
+    cmd = [tbin] + list(args)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if check and proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or '').strip()
+        raise RuntimeError(f'tmux {" ".join(args[:2])} failed: {err or proc.returncode}')
+    return proc
+
+
+def query_tmux_panes():
+    fmt = '\t'.join(
+        [
+            '#{session_name}',
+            '#{session_attached}',
+            '#{window_id}',
+            '#{window_index}',
+            '#{window_name}',
+            '#{window_active}',
+            '#{pane_id}',
+            '#{pane_index}',
+            '#{pane_active}',
+            '#{pane_pid}',
+            '#{pane_width}',
+            '#{pane_height}',
+            '#{pane_current_path}',
+            '#{pane_current_command}',
+            '#{pane_title}',
+            '#{@cc_state}',
+            '#{@mcp_managed}',
+            '#{@mcp_slot}',
+            '#{@mcp_yazi_id}',
+            '#{@mcp_target}',
+            '#{pane_left}',
+            '#{pane_right}',
+            '#{pane_top}',
+            '#{pane_bottom}',
+        ]
+    )
+    proc = run_tmux(['list-panes', '-a', '-F', fmt], timeout=3.0, check=True)
+    panes = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split('\t')
+        while len(parts) < 24:
+            parts.append('')
+        panes.append(
+            {
+                'session_name': parts[0],
+                'session_attached': int(parts[1] or '0'),
+                'window_id': parts[2],
+                'window_index': int(parts[3] or '0'),
+                'window_name': parts[4],
+                'window_active': parts[5] == '1',
+                'pane_id': parts[6],
+                'pane_index': int(parts[7] or '0'),
+                'pane_active': parts[8] == '1',
+                'pane_pid': int(parts[9] or '0'),
+                'columns': int(parts[10] or '0'),
+                'lines': int(parts[11] or '0'),
+                'cwd': parts[12],
+                'command': parts[13],
+                'title': parts[14],
+                'cc_state': parts[15],
+                'mcp_managed': parts[16] == '1',
+                'mcp_slot': parts[17],
+                'mcp_yazi_id': parts[18],
+                'mcp_target': parts[19],
+                'left': int(parts[20] or '0'),
+                'right': int(parts[21] or '0'),
+                'top': int(parts[22] or '0'),
+                'bottom': int(parts[23] or '0'),
+            }
+        )
+    return panes
+
+
+def clean_process_names(window):
+    out = []
+    for p in window.get('foreground_processes') or []:
+        cmdline = p.get('cmdline') or []
+        if not cmdline:
+            continue
+        exe = os.path.basename(cmdline[0])
+        if exe.lower().startswith('python') and len(cmdline) >= 2 and os.path.basename(cmdline[1]) in ('agent-mail', SERVER_NAME):
+            continue
+        short = [exe] + [str(a) for a in cmdline[1:4]]
+        out.append(' '.join(short))
+    if not out:
+        cmdline = window.get('cmdline') or []
+        if cmdline:
+            out.append(os.path.basename(cmdline[0]))
+    return out
+
+
+def window_has_yazi(window_or_pane, backend):
+    if backend == 'kitty':
+        for p in window_or_pane.get('foreground_processes') or []:
+            cmdline = p.get('cmdline') or []
+            if cmdline and os.path.basename(cmdline[0]) == 'yazi':
+                return True
+        cmdline = window_or_pane.get('cmdline') or []
+        return bool(cmdline and os.path.basename(cmdline[0]) == 'yazi')
+    cmd = (window_or_pane.get('command') or '').strip()
+    return os.path.basename(cmd) == 'yazi'
+
+
+def resolve_kitty_context(agent_hint=None, cwd_hint=None, socket_uri=None):
+    uri, osw_list = query_kitty_ls(socket_uri=socket_uri)
+    chain, detected_agent = ancestor_chain()
+    ancestor_pids = {pid for pid, _ in chain}
+    eff_agent = (agent_hint or detected_agent or '').lower()
+    eff_cwd = os.path.abspath(cwd_hint or os.getcwd())
+    env_win_id = os.environ.get('KITTY_WINDOW_ID')
+    env_cc_session = (os.environ.get('CLAUDE_SESSION_ID') or '').strip()
+
+    best = None
+    best_score = -1
+
+    for osw in osw_list:
+        for tab in osw.get('tabs') or []:
+            for w in tab.get('windows') or []:
+                score = 0
+                wid = w.get('id')
+                uv = w.get('user_vars') or {}
+                if env_win_id and str(wid) == str(env_win_id):
+                    score += 10000
+                if env_cc_session and uv.get('cc_session') == env_cc_session:
+                    score += 8000
+                if w.get('pid') in ancestor_pids:
+                    score += 6000
+                fg_pids = {p.get('pid') for p in (w.get('foreground_processes') or []) if p.get('pid')}
+                if fg_pids & ancestor_pids:
+                    score += 6000
+
+                fg_exes = {
+                    os.path.basename((p.get('cmdline') or [''])[0]).lower()
+                    for p in (w.get('foreground_processes') or [])
+                    if p.get('cmdline')
+                }
+                cwd_rel = paths_related(w.get('cwd'), eff_cwd)
+                for p in w.get('foreground_processes') or []:
+                    cwd_rel = max(cwd_rel, paths_related(p.get('cwd'), eff_cwd))
+
+                if eff_agent and eff_agent in fg_exes:
+                    score += 400
+                    if cwd_rel == 2:
+                        score += 800
+                    elif cwd_rel == 1:
+                        score += 300
+                elif cwd_rel == 2:
+                    score += 250
+                elif cwd_rel == 1:
+                    score += 100
+
+                if osw.get('is_focused'):
+                    score += 40
+                if tab.get('is_focused') or tab.get('is_active'):
+                    score += 25
+                if w.get('is_focused') or w.get('is_active'):
+                    score += 20
+                if w.get('session_name'):
+                    score += 5
+
+                last_f = float(w.get('last_focused_at') or 0.0)
+                candidate_key = (score, last_f)
+                if best is None or candidate_key > best_score:
+                    best_score = candidate_key
+                    best = (osw, tab, w)
+
+    if best is None:
+        raise RuntimeError('Kitty has no open windows')
+
+    osw, src_tab, src_win = best
+    current_session = (src_win.get('session_name') or '').strip()
+    if not current_session:
+        for t in osw.get('tabs') or []:
+            if t.get('is_focused') or t.get('is_active'):
+                for w in t.get('windows') or []:
+                    if w.get('session_name'):
+                        current_session = w['session_name'].strip()
+                        break
+    if not current_session:
+        best_f = -1.0
+        for t in osw.get('tabs') or []:
+            for w in t.get('windows') or []:
+                sname = (w.get('session_name') or '').strip()
+                lf = float(w.get('last_focused_at') or 0.0)
+                if sname and lf > best_f:
+                    best_f = lf
+                    current_session = sname
+
+    return {
+        'backend': 'kitty',
+        'socket_uri': uri,
+        'os_windows': osw_list,
+        'os_window': osw,
+        'source_tab': src_tab,
+        'source_window': src_win,
+        'current_session': current_session,
+        'matched_directly': best_score[0] >= 400,
+    }
+
+
+def resolve_tmux_context(agent_hint=None, cwd_hint=None):
+    panes = query_tmux_panes()
+    if not panes:
+        raise RuntimeError('Tmux has no open panes')
+
+    chain, detected_agent = ancestor_chain()
+    ancestor_pids = {pid for pid, _ in chain}
+    eff_agent = (agent_hint or detected_agent or '').lower()
+    eff_cwd = os.path.abspath(cwd_hint or os.getcwd())
+    env_pane = (os.environ.get('TMUX_PANE') or '').strip()
+
+    best = None
+    best_score = -1
+    for p in panes:
+        score = 0
+        if env_pane and p['pane_id'] == env_pane:
+            score += 10000
+        if p['pane_pid'] in ancestor_pids:
+            score += 6000
+        cwd_rel = paths_related(p['cwd'], eff_cwd)
+        cmd_low = os.path.basename(p['command'] or '').lower()
+        if eff_agent and (cmd_low == eff_agent or cmd_low.startswith(eff_agent)):
+            score += 400
+            if cwd_rel == 2:
+                score += 800
+            elif cwd_rel == 1:
+                score += 300
+        elif cwd_rel == 2:
+            score += 250 + (150 if (eff_agent and p['cc_state']) else 0)
+        elif cwd_rel == 1:
+            score += 100 + (75 if (eff_agent and p['cc_state']) else 0)
+        if p['session_attached'] > 0:
+            score += 60
+        if p['window_active']:
+            score += 25
+        if p['pane_active']:
+            score += 20
+        if score > best_score:
+            best_score = score
+            best = p
+
+    return {
+        'backend': 'tmux',
+        'panes': panes,
+        'source_pane': best,
+        'current_session': best['session_name'],
+        'matched_directly': best_score >= 400,
+    }
+
+
+def resolve_context(backend='auto', agent_hint=None, cwd_hint=None):
+    choice = (backend or os.environ.get('TERM_MCP_BACKEND') or 'auto').strip().lower()
+    if choice == 'kitty':
+        return resolve_kitty_context(agent_hint=agent_hint, cwd_hint=cwd_hint)
+    if choice == 'tmux':
+        return resolve_tmux_context(agent_hint=agent_hint, cwd_hint=cwd_hint)
+
+    if os.environ.get('TMUX') or os.environ.get('TMUX_PANE'):
+        try:
+            return resolve_tmux_context(agent_hint=agent_hint, cwd_hint=cwd_hint)
+        except Exception:
+            pass
+    if os.environ.get('KITTY_LISTEN_ON') or os.environ.get('KITTY_WINDOW_ID'):
+        try:
+            return resolve_kitty_context(agent_hint=agent_hint, cwd_hint=cwd_hint)
+        except Exception:
+            pass
+
+    kitty_ctx = None
+    tmux_ctx = None
+    kitty_err = None
+    tmux_err = None
+
+    if kitten_bin():
+        try:
+            kitty_ctx = resolve_kitty_context(agent_hint=agent_hint, cwd_hint=cwd_hint)
+        except Exception as exc:
+            kitty_err = exc
+    if tmux_bin():
+        try:
+            tmux_ctx = resolve_tmux_context(agent_hint=agent_hint, cwd_hint=cwd_hint)
+        except Exception as exc:
+            tmux_err = exc
+
+    if kitty_ctx and tmux_ctx:
+        tmux_attached = tmux_ctx['source_pane'].get('session_attached', 0) > 0
+        if tmux_ctx['matched_directly'] and tmux_attached and not kitty_ctx['matched_directly']:
+            return tmux_ctx
+        return kitty_ctx
+    if kitty_ctx:
+        return kitty_ctx
+    if tmux_ctx:
+        return tmux_ctx
+
+    details = []
+    if kitty_err:
+        details.append(f'kitty: {kitty_err}')
+    if tmux_err:
+        details.append(f'tmux: {tmux_err}')
+    raise RuntimeError('No active kitty or tmux session detected' + (f' ({"; ".join(details)})' if details else ''))
+
+
+def kitty_tab_session(tab):
+    active_sess = ''
+    any_sess = ''
+    for w in tab.get('windows') or []:
+        s = (w.get('session_name') or '').strip()
+        if s:
+            if not any_sess:
+                any_sess = s
+            if w.get('is_active') or w.get('is_focused'):
+                active_sess = s
+    return active_sess or any_sess
+
+
+def classify_kitty_tabs(osw, current_session):
+    visible = []
+    orphaned = []
+    other = []
+    vis_idx = 0
+    for tab in osw.get('tabs') or []:
+        tsess = kitty_tab_session(tab)
+        if not current_session or tsess == current_session:
+            vis_idx += 1
+            visible.append((vis_idx, tsess, tab))
+        elif tsess == '':
+            orphaned.append((None, '', tab))
+        else:
+            other.append((None, tsess, tab))
+    return visible, orphaned, other
+
+
+def kitty_window_preview(socket_uri, wid, preview_lines):
+    if preview_lines <= 0:
+        return []
+    try:
+        proc = run_kitten(
+            socket_uri,
+            ['get-text', '--match', f'id:{wid}', '--extent=screen'],
+            timeout=2.0,
+            check=True,
+        )
+        return summarize_lines(proc.stdout, max_lines=preview_lines)
+    except Exception:
+        return []
+
+
+def tmux_pane_preview(pane_id, preview_lines):
+    if preview_lines <= 0:
+        return []
+    try:
+        proc = run_tmux(['capture-pane', '-p', '-t', pane_id], timeout=2.0, check=True)
+        return summarize_lines(proc.stdout, max_lines=preview_lines)
+    except Exception:
+        return []
+
+
+def tool_term_tabs(ctx, all_sessions=False, preview_lines=4):
+    preview_lines = max(0, min(15, int(preview_lines if preview_lines is not None else 4)))
+    if ctx['backend'] == 'kitty':
+        uri = ctx['socket_uri']
+        osw = ctx['os_window']
+        cur_sess = ctx['current_session']
+        src_wid = ctx['source_window']['id']
+        visible, orphaned, other = classify_kitty_tabs(osw, cur_sess)
+
+        def serialize_tab(vis_index, tsess, tab, is_orphan=False):
+            panes = []
+            for w in tab.get('windows') or []:
+                uv = w.get('user_vars') or {}
+                wid = w['id']
+                panes.append(
+                    {
+                        'window_id': str(wid),
+                        'is_active': bool(w.get('is_active')),
+                        'is_focused': bool(w.get('is_focused')),
+                        'is_caller': wid == src_wid,
+                        'columns': w.get('columns', 0),
+                        'lines': w.get('lines', 0),
+                        'cwd': w.get('cwd', ''),
+                        'processes': clean_process_names(w),
+                        'cc_state': uv.get('cc_state', ''),
+                        'mcp_managed': uv.get('mcp_managed') == '1',
+                        'mcp_slot': uv.get('mcp_slot', ''),
+                        'preview': kitty_window_preview(uri, wid, preview_lines),
+                    }
+                )
+            return {
+                'tab_index': vis_index,
+                'tab_id': str(tab['id']),
+                'title': tab.get('title', ''),
+                'session_name': tsess,
+                'visible_in_tab_bar': vis_index is not None,
+                'orphaned': is_orphan,
+                'is_active': bool(tab.get('is_active')),
+                'layout': tab.get('layout', ''),
+                'pane_count': len(panes),
+                'panes': panes,
+            }
+
+        vis_items = [serialize_tab(idx, ts, t, False) for idx, ts, t in visible]
+        orph_items = [serialize_tab(None, ts, t, True) for idx, ts, t in orphaned]
+        other_counts = {}
+        for _, ts, _ in other:
+            other_counts[ts] = other_counts.get(ts, 0) + 1
+
+        res = {
+            'backend': 'kitty',
+            'current_session': cur_sess or 'default',
+            'caller_window_id': str(src_wid),
+            'visible_tab_count': len(vis_items),
+            'orphaned_tab_count': len(orph_items),
+            'other_sessions': other_counts,
+            'tabs': vis_items,
+        }
+        if orph_items:
+            res['orphaned_tabs'] = orph_items
+        if all_sessions and other:
+            res['other_session_tabs'] = [serialize_tab(None, ts, t, False) for _, ts, t in other]
+        return res
+
+    panes = ctx['panes']
+    cur_sess = ctx['current_session']
+    src_pid = ctx['source_pane']['pane_id']
+    windows_by_key = {}
+    order = []
+    other_counts = {}
+
+    for p in panes:
+        sname = p['session_name']
+        if sname != cur_sess and not all_sessions:
+            other_counts[sname] = other_counts.get(sname, 0)
+            continue
+        key = (sname, p['window_id'])
+        if key not in windows_by_key:
+            windows_by_key[key] = {
+                'tab_index': p['window_index'],
+                'tab_id': p['window_id'],
+                'title': p['window_name'],
+                'session_name': sname,
+                'visible_in_tab_bar': sname == cur_sess,
+                'orphaned': False,
+                'is_active': p['window_active'],
+                'pane_count': 0,
+                'panes': [],
+            }
+            order.append(key)
+        wobj = windows_by_key[key]
+        wobj['pane_count'] += 1
+        wobj['panes'].append(
+            {
+                'window_id': p['pane_id'],
+                'pane_index': p['pane_index'],
+                'is_active': p['pane_active'],
+                'is_caller': p['pane_id'] == src_pid,
+                'columns': p['columns'],
+                'lines': p['lines'],
+                'cwd': p['cwd'],
+                'processes': [p['command']] if p['command'] else [],
+                'cc_state': p['cc_state'],
+                'mcp_managed': p['mcp_managed'],
+                'mcp_slot': p['mcp_slot'],
+                'preview': tmux_pane_preview(p['pane_id'], preview_lines),
+            }
+        )
+
+    if not all_sessions:
+        seen_other_wins = set()
+        for p in panes:
+            if p['session_name'] != cur_sess:
+                seen_other_wins.add((p['session_name'], p['window_id']))
+        other_counts = {}
+        for sname, _ in seen_other_wins:
+            other_counts[sname] = other_counts.get(sname, 0) + 1
+
+    vis_tabs = [windows_by_key[k] for k in order if k[0] == cur_sess]
+    res = {
+        'backend': 'tmux',
+        'current_session': cur_sess,
+        'caller_window_id': src_pid,
+        'visible_tab_count': len(vis_tabs),
+        'orphaned_tab_count': 0,
+        'other_sessions': other_counts,
+        'tabs': vis_tabs,
+    }
+    if all_sessions:
+        res['other_session_tabs'] = [windows_by_key[k] for k in order if k[0] != cur_sess]
+    return res
+
+
+def select_target_window(ctx, tab=None, window_id=None, slot=None, neighbor=None, pane_index=None):
+    if ctx['backend'] == 'kitty':
+        osw = ctx['os_window']
+        cur_sess = ctx['current_session']
+        visible, orphaned, other = classify_kitty_tabs(osw, cur_sess)
+        all_tabs = visible + orphaned + other
+
+        if window_id is not None and str(window_id).strip():
+            want = str(window_id).strip()
+            for v_idx, _, t in all_tabs:
+                for w in t.get('windows') or []:
+                    if str(w['id']) == want:
+                        return v_idx, t, w
+            raise RuntimeError(f'Kitty window_id {want} not found')
+
+        if slot:
+            want_slot = sanitize_slot(slot, '')
+            for v_idx, _, t in all_tabs:
+                for w in t.get('windows') or []:
+                    uv = w.get('user_vars') or {}
+                    if uv.get('mcp_slot') == want_slot:
+                        return v_idx, t, w
+            raise RuntimeError(f'No open window found for slot "{want_slot}"')
+
+        if neighbor:
+            ndir = neighbor.strip().lower()
+            src = ctx['source_window']
+            nmap = src.get('neighbors') or {}
+            nids = nmap.get(ndir) or []
+            if not nids and ndir == 'up':
+                nids = nmap.get('top') or []
+            elif not nids and ndir == 'down':
+                nids = nmap.get('bottom') or []
+            if not nids:
+                raise RuntimeError(f'No "{ndir}" neighbor pane next to caller window {src["id"]}')
+            want = str(nids[0])
+            for v_idx, _, t in all_tabs:
+                for w in t.get('windows') or []:
+                    if str(w['id']) == want:
+                        return v_idx, t, w
+
+        if tab is not None:
+            want_idx = int(tab)
+            for v_idx, _, t in visible:
+                if v_idx == want_idx:
+                    wins = t.get('windows') or []
+                    if not wins:
+                        raise RuntimeError(f'Visible tab #{want_idx} has no windows')
+                    if pane_index is not None:
+                        pidx = int(pane_index)
+                        if 0 <= pidx < len(wins):
+                            return v_idx, t, wins[pidx]
+                        raise RuntimeError(f'Pane index {pidx} out of range for tab #{want_idx}')
+                    for w in wins:
+                        if w.get('is_active') or w.get('is_focused'):
+                            return v_idx, t, w
+                    return v_idx, t, wins[0]
+            raise RuntimeError(f'Visible tab #{want_idx} not found (current session has {len(visible)} visible tabs)')
+
+        src_t = ctx['source_tab']
+        src_w = ctx['source_window']
+        v_match = None
+        for v_idx, _, t in visible:
+            if t['id'] == src_t['id']:
+                v_match = v_idx
+                break
+        return v_match, src_t, src_w
+
+    panes = ctx['panes']
+    cur_sess = ctx['current_session']
+
+    if window_id is not None and str(window_id).strip():
+        want = str(window_id).strip()
+        for p in panes:
+            if p['pane_id'] == want or p['window_id'] == want:
+                return p['window_index'], None, p
+        raise RuntimeError(f'Tmux pane/window {want} not found')
+
+    if slot:
+        want_slot = sanitize_slot(slot, '')
+        for p in panes:
+            if p['mcp_slot'] == want_slot:
+                return p['window_index'], None, p
+        raise RuntimeError(f'No open tmux pane found for slot "{want_slot}"')
+
+    if neighbor:
+        ndir = neighbor.strip().lower()
+        if ndir not in ('left', 'right', 'up', 'down'):
+            raise RuntimeError(f'Unsupported neighbor direction: {neighbor}')
+        src = ctx['source_pane']
+        src_id = src['pane_id']
+        same_win = [
+            p
+            for p in panes
+            if p['session_name'] == src['session_name'] and p['window_id'] == src['window_id'] and p['pane_id'] != src_id
+        ]
+        if not same_win:
+            raise RuntimeError(f'No split neighbor pane in current tmux window {src["window_index"]}')
+        directional = []
+        for p in same_win:
+            if ndir == 'right' and p['left'] >= src['right']:
+                directional.append((p['left'] - src['right'], abs(p['top'] - src['top']), p))
+            elif ndir == 'left' and p['right'] <= src['left']:
+                directional.append((src['left'] - p['right'], abs(p['top'] - src['top']), p))
+            elif ndir == 'down' and p['top'] >= src['bottom']:
+                directional.append((p['top'] - src['bottom'], abs(p['left'] - src['left']), p))
+            elif ndir == 'up' and p['bottom'] <= src['top']:
+                directional.append((src['top'] - p['bottom'], abs(p['left'] - src['left']), p))
+        if directional:
+            directional.sort(key=lambda item: (item[0], item[1]))
+            chosen = directional[0][2]
+            return chosen['window_index'], None, chosen
+        raise RuntimeError(f'No "{ndir}" neighbor pane next to tmux pane {src_id}')
+
+    if tab is not None:
+        want_idx = int(tab)
+        candidates = [p for p in panes if p['session_name'] == cur_sess and p['window_index'] == want_idx]
+        if not candidates:
+            raise RuntimeError(f'Tmux window #{want_idx} not found in session "{cur_sess}"')
+        if pane_index is not None:
+            for p in candidates:
+                if p['pane_index'] == int(pane_index):
+                    return want_idx, None, p
+            raise RuntimeError(f'Pane index {pane_index} not found in tmux window #{want_idx}')
+        for p in candidates:
+            if p['pane_active']:
+                return want_idx, None, p
+        return want_idx, None, candidates[0]
+
+    src = ctx['source_pane']
+    return src['window_index'], None, src
+
+
+def tool_term_read(ctx, tab=None, window_id=None, slot=None, neighbor=None, pane_index=None, mode='screen', lines=80, max_chars=16000):
+    mode = (mode or 'screen').strip().lower()
+    lines = max(1, min(500, int(lines if lines is not None else 80)))
+    max_chars = max(500, min(64000, int(max_chars if max_chars is not None else 16000)))
+    v_idx, tab_obj, target = select_target_window(
+        ctx,
+        tab=tab,
+        window_id=window_id,
+        slot=slot,
+        neighbor=neighbor,
+        pane_index=pane_index,
+    )
+
+    if ctx['backend'] == 'kitty':
+        uri = ctx['socket_uri']
+        wid = target['id']
+        extent = 'screen'
+        if mode == 'tail':
+            extent = 'all'
+        elif mode == 'last_cmd':
+            extent = 'last_non_empty_output'
+
+        proc = run_kitten(uri, ['get-text', '--match', f'id:{wid}', f'--extent={extent}'], timeout=3.0, check=False)
+        raw = proc.stdout if proc.returncode == 0 else ''
+        if mode == 'last_cmd' and not raw.strip():
+            proc = run_kitten(uri, ['get-text', '--match', f'id:{wid}', '--extent=all'], timeout=3.0, check=True)
+            raw = proc.stdout
+            mode = 'tail'
+
+        cleaned = strip_ansi(raw).rstrip('\n')
+        out_lines = cleaned.splitlines()
+        if mode == 'tail' and len(out_lines) > lines:
+            out_lines = out_lines[-lines:]
+        text = '\n'.join(out_lines)
+        truncated = False
+        if len(text) > max_chars:
+            text = text[-max_chars:]
+            truncated = True
+        uv = target.get('user_vars') or {}
+        return {
+            'backend': 'kitty',
+            'tab_index': v_idx,
+            'tab_title': tab_obj.get('title', '') if tab_obj else '',
+            'window_id': str(wid),
+            'cwd': target.get('cwd', ''),
+            'processes': clean_process_names(target),
+            'mcp_slot': uv.get('mcp_slot', ''),
+            'mode': mode,
+            'line_count': len(out_lines),
+            'truncated': truncated,
+            'text': text,
+        }
+
+    pane_id = target['pane_id']
+    cmd = ['capture-pane', '-p', '-t', pane_id]
+    if mode in ('tail', 'last_cmd'):
+        cmd.extend(['-S', f'-{lines}'])
+    proc = run_tmux(cmd, timeout=3.0, check=True)
+    cleaned = strip_ansi(proc.stdout).rstrip('\n')
+    out_lines = cleaned.splitlines()
+    if mode in ('tail', 'last_cmd') and len(out_lines) > lines:
+        out_lines = out_lines[-lines:]
+    text = '\n'.join(out_lines)
+    truncated = False
+    if len(text) > max_chars:
+        text = text[-max_chars:]
+        truncated = True
+    return {
+        'backend': 'tmux',
+        'tab_index': v_idx,
+        'tab_title': target.get('window_name', ''),
+        'window_id': pane_id,
+        'cwd': target.get('cwd', ''),
+        'processes': [target['command']] if target.get('command') else [],
+        'mcp_slot': target.get('mcp_slot', ''),
+        'mode': mode,
+        'line_count': len(out_lines),
+        'truncated': truncated,
+        'text': text,
+    }
+
+
+def auto_split_direction(columns, lines):
+    # Terminal cells render ~2.2x taller than wide (same ratio as tmux/smart-split.sh).
+    if columns and lines and int(columns) > (int(lines) * 22 // 10):
+        return 'vsplit'
+    return 'hsplit'
+
+
+def normalize_target_kind(target):
+    t = (target or 'tab').strip().lower()
+    if t in ('tab', 'window'):
+        return 'tab'
+    if t in ('split', 'auto-split', 'side'):
+        return 'split'
+    if t in ('vsplit', 'right', 'horizontal-panes'):
+        return 'vsplit'
+    if t in ('hsplit', 'down', 'below', 'vertical-panes'):
+        return 'hsplit'
+    raise ValueError(f'Unsupported target "{target}" (expected tab, split, vsplit, or hsplit)')
+
+
+def find_existing_slot(ctx, slot):
+    want = sanitize_slot(slot, '')
+    if not want:
+        return None
+    if ctx['backend'] == 'kitty':
+        cur_sess = ctx['current_session']
+        visible, orphaned, _ = classify_kitty_tabs(ctx['os_window'], cur_sess)
+        for v_idx, tsess, t in visible + orphaned:
+            for w in t.get('windows') or []:
+                uv = w.get('user_vars') or {}
+                if uv.get('mcp_managed') == '1' and uv.get('mcp_slot') == want:
+                    return {'tab_index': v_idx, 'tab': t, 'window': w, 'user_vars': uv}
+        return None
+    cur_sess = ctx['current_session']
+    for p in ctx['panes']:
+        if p['session_name'] == cur_sess and p['mcp_managed'] and p['mcp_slot'] == want:
+            return {'tab_index': p['window_index'], 'pane': p}
+    return None
+
+
+def launch_in_terminal(ctx, argv, cwd, target='tab', title=None, slot=None, focus=False, keep_open=False, bias=None, extra_vars=None):
+    kind = normalize_target_kind(target)
+    eff_cwd = os.path.abspath(os.path.expanduser(cwd or os.getcwd()))
+    if not os.path.isdir(eff_cwd):
+        eff_cwd = os.path.dirname(eff_cwd) or os.getcwd()
+    safe_slot = sanitize_slot(slot, '') if slot else ''
+    target_group = 'tab' if kind == 'tab' else 'split'
+
+    vars_map = {'mcp_managed': '1', 'mcp_target': target_group}
+    if safe_slot:
+        vars_map['mcp_slot'] = safe_slot
+    if extra_vars:
+        for k, v in extra_vars.items():
+            if v is not None:
+                vars_map[str(k)] = str(v)
+
+    if ctx['backend'] == 'kitty':
+        uri = ctx['socket_uri']
+        src_win = ctx['source_window']
+        src_id = src_win['id']
+        cur_sess = ctx['current_session']
+
+        split_loc = kind
+        if kind == 'split':
+            split_loc = auto_split_direction(src_win.get('columns', 0), src_win.get('lines', 0))
+
+        kargs = ['launch', '--cwd', eff_cwd, '--source-window', f'id:{src_id}']
+        if cur_sess:
+            kargs.extend(['--add-to-session', cur_sess])
+        else:
+            kargs.extend(['--add-to-session', '.'])
+
+        if kind == 'tab':
+            kargs.append('--type=tab')
+            if title:
+                kargs.extend(['--tab-title', str(title)])
+        else:
+            kargs.extend(['--type=window', '--match', f'window_id:{src_id}', f'--location={split_loc}'])
+            if title:
+                kargs.extend(['--title', str(title)])
+            if bias is not None:
+                pct = max(15, min(85, int(bias)))
+                kargs.extend(['--bias', str(pct)])
+
+        if not focus:
+            kargs.append('--keep-focus')
+        if keep_open:
+            kargs.append('--hold')
+        for k, v in vars_map.items():
+            kargs.extend(['--var', f'{k}={v}'])
+
+        kargs.append('--')
+        kargs.extend([str(a) for a in argv])
+
+        proc = run_kitten(uri, kargs, timeout=5.0, check=True)
+        new_wid = (proc.stdout or '').strip()
+
+        time.sleep(0.12)
+        refreshed = resolve_kitty_context(cwd_hint=eff_cwd, socket_uri=uri)
+        visible, orphaned, _ = classify_kitty_tabs(refreshed['os_window'], refreshed['current_session'])
+        found_v_idx = None
+        found_win = None
+        found_orphan = False
+        for v_idx, _, t in visible:
+            for w in t.get('windows') or []:
+                if str(w['id']) == new_wid:
+                    found_v_idx = v_idx
+                    found_win = w
+                    break
+        if found_win is None:
+            for _, _, t in orphaned:
+                for w in t.get('windows') or []:
+                    if str(w['id']) == new_wid:
+                        found_win = w
+                        found_orphan = True
+                        break
+
+        if found_win is None:
+            raise RuntimeError(
+                f'Launched window (id={new_wid}) exited immediately; check command or arguments: {" ".join(argv[:3])}'
+            )
+        if found_orphan:
+            raise RuntimeError(
+                f'Launched window (id={new_wid}) landed outside active kitty session "{cur_sess}" and would be hidden by tab_bar_filter'
+            )
+
+        return {
+            'backend': 'kitty',
+            'window_id': str(new_wid),
+            'tab_index': found_v_idx,
+            'session_name': refreshed['current_session'] or 'default',
+            'target': kind if kind == 'tab' else split_loc,
+            'slot': safe_slot,
+            'title': title or '',
+            'focused': bool(focus),
+            'reused': False,
+        }
+
+    src = ctx['source_pane']
+    cur_sess = ctx['current_session']
+    cmd_list = [str(a) for a in argv]
+    if keep_open:
+        shell_exe = os.environ.get('SHELL') or '/bin/sh'
+        quoted = ' '.join(shlex.quote(x) for x in cmd_list)
+        cmd_list = [shell_exe, '-lc', f'{quoted}; code=$?; printf "\\n[exit %s]\\n" "$code"; exec {shlex.quote(shell_exe)} -l']
+
+    split_loc = kind
+    if kind == 'tab':
+        targs = ['new-window', '-P', '-F', '#{pane_id}\t#{window_index}', '-t', f'{cur_sess}:', '-c', eff_cwd]
+        if not focus:
+            targs.append('-d')
+        if title:
+            targs.extend(['-n', str(title)])
+        targs.extend(cmd_list)
+    else:
+        if kind == 'split':
+            split_loc = auto_split_direction(src['columns'], src['lines'])
+        dir_flag = '-h' if split_loc == 'vsplit' else '-v'
+        targs = ['split-window', dir_flag, '-P', '-F', '#{pane_id}\t#{window_index}', '-t', src['pane_id'], '-c', eff_cwd]
+        if not focus:
+            targs.append('-d')
+        if bias is not None:
+            pct = max(15, min(85, int(bias)))
+            total_cells = src['columns'] if split_loc == 'vsplit' else src['lines']
+            if total_cells > 0:
+                targs.extend(['-l', str(max(4, total_cells * pct // 100))])
+            else:
+                targs.extend(['-l', f'{pct}%'])
+        targs.extend(cmd_list)
+
+    proc = run_tmux(targs, timeout=5.0, check=True)
+    out_parts = (proc.stdout or '').strip().split('\t')
+    new_pane_id = out_parts[0]
+    new_win_idx = int(out_parts[1]) if len(out_parts) > 1 and out_parts[1].isdigit() else None
+
+    for k, v in vars_map.items():
+        run_tmux(['set', '-p', '-t', new_pane_id, f'@{k}', v], timeout=2.0, check=False)
+
+    time.sleep(0.1)
+    alive_panes = query_tmux_panes()
+    if not any(p['pane_id'] == new_pane_id for p in alive_panes):
+        raise RuntimeError(f'Launched tmux pane ({new_pane_id}) exited immediately; check command: {" ".join(argv[:3])}')
+
+    return {
+        'backend': 'tmux',
+        'window_id': new_pane_id,
+        'tab_index': new_win_idx,
+        'session_name': cur_sess,
+        'target': kind if kind == 'tab' else split_loc,
+        'slot': safe_slot,
+        'title': title or '',
+        'focused': bool(focus),
+        'reused': False,
+    }
+
+
+def close_raw_window(ctx, wid):
+    if ctx['backend'] == 'kitty':
+        run_kitten(ctx['socket_uri'], ['close-window', '--match', f'id:{wid}'], timeout=3.0, check=False)
+    else:
+        run_tmux(['kill-pane', '-t', str(wid)], timeout=3.0, check=False)
+
+
+def focus_existing_window(ctx, wid, title=None, is_tab=True):
+    if ctx['backend'] == 'kitty':
+        uri = ctx['socket_uri']
+        if title and is_tab:
+            run_kitten(uri, ['set-tab-title', '--match', f'id:{wid}', str(title)], timeout=2.0, check=False)
+        run_kitten(uri, ['focus-window', '--match', f'id:{wid}'], timeout=2.0, check=False)
+    else:
+        if title and is_tab:
+            run_tmux(['rename-window', '-t', str(wid), str(title)], timeout=2.0, check=False)
+        run_tmux(['select-window', '-t', str(wid)], timeout=2.0, check=False)
+        run_tmux(['select-pane', '-t', str(wid)], timeout=2.0, check=False)
+
+
+def update_existing_title(ctx, wid, title, is_tab=True):
+    if not title:
+        return
+    if ctx['backend'] == 'kitty':
+        if is_tab:
+            run_kitten(ctx['socket_uri'], ['set-tab-title', '--match', f'id:{wid}', str(title)], timeout=2.0, check=False)
+        else:
+            run_kitten(ctx['socket_uri'], ['set-window-title', '--match', f'id:{wid}', str(title)], timeout=2.0, check=False)
+    elif is_tab:
+        run_tmux(['rename-window', '-t', str(wid), str(title)], timeout=2.0, check=False)
+
+
+def yazi_shared_env():
+    ensure_search_path()
+    home = os.path.expanduser('~')
+    if sys.platform == 'darwin':
+        default_runtime = os.path.join(home, 'Library', 'Caches', 'Runtime')
+    else:
+        default_runtime = f'/run/user/{os.getuid()}'
+    runtime_dir = os.environ.get('XDG_RUNTIME_DIR') or (default_runtime if os.path.isdir(default_runtime) else (os.environ.get('TMPDIR') or '/tmp'))
+    return {
+        'LANG': os.environ.get('LANG') or 'en_US.UTF-8',
+        'PATH': os.environ.get('PATH') or '',
+        'XDG_CONFIG_HOME': os.environ.get('XDG_CONFIG_HOME') or os.path.join(home, '.config'),
+        'XDG_DATA_HOME': os.environ.get('XDG_DATA_HOME') or os.path.join(home, '.local', 'share'),
+        'XDG_STATE_HOME': os.environ.get('XDG_STATE_HOME') or os.path.join(home, '.local', 'state'),
+        'XDG_CACHE_HOME': os.environ.get('XDG_CACHE_HOME') or os.path.join(home, '.cache'),
+        'XDG_RUNTIME_DIR': runtime_dir,
+    }
+
+
+def tool_yazi_open(ctx, path, slot='preview', target=None, title=None, focus=False, reuse=True, bias=None):
+    ybin = yazi_bin()
+    if not ybin:
+        raise RuntimeError('yazi executable not found on PATH')
+    if not path or not str(path).strip():
+        raise ValueError('path is required')
+
+    abs_path = os.path.abspath(os.path.expanduser(str(path).strip()))
+    if not os.path.exists(abs_path) and not os.path.islink(abs_path):
+        raise FileNotFoundError(f'Path does not exist: {abs_path}')
+
+    safe_slot = sanitize_slot(slot, 'preview')
+    explicit_target = target is not None and str(target).strip() != ''
+    eff_target = normalize_target_kind(target or 'tab')
+    desired_group = 'tab' if eff_target == 'tab' else 'split'
+    yenv = yazi_shared_env()
+
+    existing = find_existing_slot(ctx, safe_slot) if reuse else None
+    if existing is not None:
+        if ctx['backend'] == 'kitty':
+            ewin = existing['window']
+            ewid = str(ewin['id'])
+            uv = existing['user_vars']
+            old_group = uv.get('mcp_target') or 'tab'
+            yazi_id = uv.get('mcp_yazi_id') or ''
+            alive_yazi = window_has_yazi(ewin, 'kitty')
+        else:
+            epane = existing['pane']
+            ewid = epane['pane_id']
+            old_group = epane.get('mcp_target') or 'tab'
+            yazi_id = epane.get('mcp_yazi_id') or ''
+            alive_yazi = window_has_yazi(epane, 'tmux')
+
+        if explicit_target and old_group != desired_group:
+            close_raw_window(ctx, ewid)
+            time.sleep(0.08)
+            ctx = resolve_context(backend=ctx['backend'])
+        elif alive_yazi and yazi_id and ya_bin():
+            action = 'cd' if os.path.isdir(abs_path) else 'reveal'
+            emit_env = dict(os.environ)
+            emit_env.update(yenv)
+            emit = subprocess.run(
+                [ya_bin(), 'emit-to', str(yazi_id), action, abs_path],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                env=emit_env,
+            )
+            if emit.returncode == 0:
+                if focus:
+                    focus_existing_window(ctx, ewid, title=title, is_tab=(old_group == 'tab'))
+                else:
+                    update_existing_title(ctx, ewid, title=title, is_tab=(old_group == 'tab'))
+                return {
+                    'backend': ctx['backend'],
+                    'window_id': ewid,
+                    'tab_index': existing['tab_index'],
+                    'session_name': ctx['current_session'] or 'default',
+                    'target': old_group,
+                    'slot': safe_slot,
+                    'title': title or '',
+                    'focused': bool(focus),
+                    'reused': True,
+                    'path': abs_path,
+                }
+            close_raw_window(ctx, ewid)
+            time.sleep(0.08)
+            ctx = resolve_context(backend=ctx['backend'])
+        else:
+            close_raw_window(ctx, ewid)
+            time.sleep(0.08)
+            ctx = resolve_context(backend=ctx['backend'])
+
+    client_id = generate_yazi_client_id()
+    start_cwd = abs_path if os.path.isdir(abs_path) else (os.path.dirname(abs_path) or os.getcwd())
+    # Launch yazi with the same XDG_RUNTIME_DIR that ya emit-to resolves so DDS IPC sockets match even when kitty lacks .zshenv.
+    env_pairs = [f'{k}={v}' for k, v in yenv.items() if v]
+    argv = ['env', *env_pairs, ybin, '--client-id', str(client_id), abs_path]
+    launched = launch_in_terminal(
+        ctx,
+        argv=argv,
+        cwd=start_cwd,
+        target=eff_target,
+        title=title or f'yazi:{safe_slot}',
+        slot=safe_slot,
+        focus=focus,
+        keep_open=False,
+        bias=bias,
+        extra_vars={'mcp_yazi_id': str(client_id)},
+    )
+    launched['path'] = abs_path
+    return launched
+
+
+def sanitize_stage_label(label):
+    cleaned = re.sub(r'[/\\\x00]+', '_', str(label).strip())
+    cleaned = re.sub(r'\s+', '_', cleaned).strip('._ ')
+    return cleaned or 'item'
+
+
+def tool_yazi_stage(ctx, paths=None, labels=None, items=None, slot='compare', target=None, title=None, focus=False, select_index=1, bias=None):
+    entries = []
+    if items:
+        for it in items:
+            if isinstance(it, dict) and it.get('path'):
+                entries.append((str(it['path']), it.get('label')))
+    elif paths:
+        lbls = list(labels) if isinstance(labels, list) else []
+        for idx, p in enumerate(paths):
+            lbl = lbls[idx] if idx < len(lbls) else None
+            entries.append((str(p), lbl))
+
+    if not entries:
+        raise ValueError('Provide at least one file in paths or items')
+
+    safe_slot = sanitize_slot(slot, 'compare')
+    stage_dir = stage_base_dir() / safe_slot
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    for child in stage_dir.iterdir():
+        if child.is_symlink() or child.is_file():
+            child.unlink()
+        elif child.is_dir():
+            shutil.rmtree(child)
+
+    width = max(2, len(str(len(entries))))
+    staged = []
+    used_names = set()
+
+    for idx, (raw_path, raw_label) in enumerate(entries, start=1):
+        src = Path(os.path.abspath(os.path.expanduser(raw_path.strip())))
+        if not src.exists():
+            raise FileNotFoundError(f'File to stage does not exist: {src}')
+        ext = ''.join(src.suffixes[-2:]) if src.name.endswith(('.tar.gz', '.tar.xz', '.tar.zst')) else src.suffix
+        if raw_label:
+            base = sanitize_stage_label(raw_label)
+            if ext and base.lower().endswith(ext.lower()):
+                base = base[: -len(ext)]
+        else:
+            stem = src.name[: -len(ext)] if ext and src.name.endswith(ext) else src.stem
+            base = sanitize_stage_label(stem)
+
+        prefix = str(idx).zfill(width)
+        candidate = f'{prefix}_{base}{ext}'
+        dedup = 2
+        while candidate in used_names:
+            candidate = f'{prefix}_{base}_{dedup}{ext}'
+            dedup += 1
+        used_names.add(candidate)
+
+        dest = stage_dir / candidate
+        os.symlink(str(src), str(dest))
+        staged.append({'index': idx, 'staged_path': str(dest), 'name': candidate, 'source_path': str(src)})
+
+    sel = max(1, min(len(staged), int(select_index if select_index is not None else 1)))
+    first_target = staged[sel - 1]['staged_path']
+    opened = tool_yazi_open(
+        ctx,
+        path=first_target,
+        slot=safe_slot,
+        target=target,
+        title=title or f'비교:{safe_slot}',
+        focus=focus,
+        reuse=True,
+        bias=bias,
+    )
+    opened['stage_dir'] = str(stage_dir)
+    opened['staged_count'] = len(staged)
+    opened['staged_files'] = staged
+    return opened
+
+
+def tool_term_run(ctx, command, cwd=None, target='split', slot=None, title=None, focus=False, keep_open=False, bias=None):
+    if isinstance(command, list):
+        argv = [str(x) for x in command if str(x)]
+        if not argv:
+            raise ValueError('command list cannot be empty')
+    elif isinstance(command, str) and command.strip():
+        shell_exe = os.environ.get('SHELL') or '/bin/zsh'
+        if not os.path.isfile(shell_exe):
+            shell_exe = '/bin/sh'
+        argv = [shell_exe, '-lc', command.strip()]
+    else:
+        raise ValueError('command is required (string or non-empty list of args)')
+
+    safe_slot = sanitize_slot(slot, '') if slot else ''
+    if safe_slot:
+        existing = find_existing_slot(ctx, safe_slot)
+        if existing is not None:
+            ewid = str(existing['window']['id']) if ctx['backend'] == 'kitty' else existing['pane']['pane_id']
+            close_raw_window(ctx, ewid)
+            time.sleep(0.08)
+            ctx = resolve_context(backend=ctx['backend'])
+
+    return launch_in_terminal(
+        ctx,
+        argv=argv,
+        cwd=cwd or os.getcwd(),
+        target=target or 'split',
+        title=title,
+        slot=safe_slot or None,
+        focus=focus,
+        keep_open=keep_open,
+        bias=bias,
+    )
+
+
+def cleanup_stage_slot(slot):
+    if not slot:
+        return
+    d = stage_base_dir() / sanitize_slot(slot, '')
+    if d.exists() and d.is_dir():
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def tool_term_close(ctx, slot=None, window_id=None, all_managed=False, include_orphans=False):
+    closed = []
+    closed_slots = set()
+
+    if ctx['backend'] == 'kitty':
+        cur_sess = ctx['current_session']
+        visible, orphaned, other = classify_kitty_tabs(ctx['os_window'], cur_sess)
+        all_tabs = [(v, False, t) for v, _, t in visible] + [(None, True, t) for _, _, t in orphaned] + [(None, False, t) for _, _, t in other]
+
+        targets = []
+        want_slot = sanitize_slot(slot, '') if slot else ''
+        want_wid = str(window_id).strip() if window_id is not None and str(window_id).strip() else ''
+
+        if not (want_slot or want_wid or all_managed or include_orphans):
+            want_slot = 'preview'
+
+        for v_idx, is_orphan, t in all_tabs:
+            for w in t.get('windows') or []:
+                wid = str(w['id'])
+                uv = w.get('user_vars') or {}
+                managed = uv.get('mcp_managed') == '1'
+                wslot = uv.get('mcp_slot') or ''
+
+                if want_wid and wid == want_wid:
+                    if not managed and not (include_orphans and is_orphan):
+                        raise PermissionError(
+                            f'Refusing to close user-owned window {wid} (not opened by {SERVER_NAME})'
+                        )
+                    targets.append((wid, wslot, v_idx, is_orphan))
+                elif want_slot and managed and wslot == want_slot:
+                    targets.append((wid, wslot, v_idx, is_orphan))
+                elif all_managed and managed:
+                    targets.append((wid, wslot, v_idx, is_orphan))
+                elif include_orphans and is_orphan:
+                    targets.append((wid, wslot, v_idx, True))
+
+        for wid, wslot, v_idx, is_orphan in targets:
+            close_raw_window(ctx, wid)
+            closed.append({'window_id': wid, 'slot': wslot, 'tab_index': v_idx, 'orphaned': is_orphan})
+            if wslot:
+                closed_slots.add(wslot)
+    else:
+        want_slot = sanitize_slot(slot, '') if slot else ''
+        want_wid = str(window_id).strip() if window_id is not None and str(window_id).strip() else ''
+        if not (want_slot or want_wid or all_managed):
+            want_slot = 'preview'
+
+        targets = []
+        for p in ctx['panes']:
+            pid = p['pane_id']
+            managed = p['mcp_managed']
+            pslot = p['mcp_slot']
+            if want_wid and pid == want_wid:
+                if not managed:
+                    raise PermissionError(f'Refusing to close user-owned tmux pane {pid} (not opened by {SERVER_NAME})')
+                targets.append((pid, pslot, p['window_index']))
+            elif want_slot and managed and pslot == want_slot:
+                targets.append((pid, pslot, p['window_index']))
+            elif all_managed and managed:
+                targets.append((pid, pslot, p['window_index']))
+
+        for pid, pslot, widx in targets:
+            close_raw_window(ctx, pid)
+            closed.append({'window_id': pid, 'slot': pslot, 'tab_index': widx, 'orphaned': False})
+            if pslot:
+                closed_slots.add(pslot)
+
+    for s in closed_slots:
+        cleanup_stage_slot(s)
+    if all_managed:
+        root = stage_base_dir()
+        if root.exists():
+            shutil.rmtree(root, ignore_errors=True)
+
+    return {
+        'backend': ctx['backend'],
+        'closed_count': len(closed),
+        'closed': closed,
+    }
+
+
+MCP_TOOLS = [
+    {
+        'name': 'term_tabs',
+        'description': (
+            'List currently open terminal tabs/windows and split panes in kitty or tmux, '
+            'using the exact visible tab numbers (1..N) shown on the user tab bar, detecting hidden orphaned tabs, '
+            'and optionally including a 3-5 line screen summary of each pane.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'preview_lines': {
+                    'type': 'integer',
+                    'description': 'Number of recent non-empty screen lines to summarize per pane (default 4, 0 to skip).',
+                },
+                'all_sessions': {
+                    'type': 'boolean',
+                    'description': 'Also return full tab details from inactive kitty/tmux sessions (default false).',
+                },
+                'backend': {
+                    'type': 'string',
+                    'enum': ['auto', 'kitty', 'tmux'],
+                    'description': 'Backend override (default auto).',
+                },
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'term_read',
+        'description': (
+            'Read the visible screen or recent scrollback lines of a specific kitty/tmux tab or split pane '
+            '(select by user-visible tab number, slot name, neighbor direction, or raw window_id).'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'tab': {
+                    'type': 'integer',
+                    'description': 'User-visible 1-based tab/window number on the current session tab bar.',
+                },
+                'slot': {
+                    'type': 'string',
+                    'description': 'Managed slot name (e.g. "preview", "compare", "server").',
+                },
+                'neighbor': {
+                    'type': 'string',
+                    'enum': ['left', 'right', 'up', 'down'],
+                    'description': 'Split pane next to the current agent window.',
+                },
+                'window_id': {
+                    'type': 'string',
+                    'description': 'Raw kitty window ID (e.g. "43") or tmux pane ID (e.g. "%3").',
+                },
+                'pane_index': {
+                    'type': 'integer',
+                    'description': '0-based pane index when targeting a split tab by tab number.',
+                },
+                'mode': {
+                    'type': 'string',
+                    'enum': ['screen', 'tail', 'last_cmd'],
+                    'description': '"screen" for exact current TUI/screen view (default), "tail" for recent scrollback lines.',
+                },
+                'lines': {
+                    'type': 'integer',
+                    'description': 'Max lines to return in "tail" mode (default 80, max 500).',
+                },
+                'backend': {
+                    'type': 'string',
+                    'enum': ['auto', 'kitty', 'tmux'],
+                },
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'yazi_open',
+        'description': (
+            'Open a file or folder in yazi in kitty or tmux (ensures kitty session membership so the tab is never hidden, '
+            'and reuses an existing slot tab/pane flicker-free via ya emit-to instead of piling up tabs).'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'path': {
+                    'type': 'string',
+                    'description': 'File or directory path to open/reveal in yazi.',
+                },
+                'slot': {
+                    'type': 'string',
+                    'description': 'Slot name for tab/pane reuse (default "preview").',
+                },
+                'target': {
+                    'type': 'string',
+                    'enum': ['tab', 'split', 'vsplit', 'hsplit'],
+                    'description': 'Where to open: "tab" (default) or "split" (auto side/bottom split in current tab).',
+                },
+                'title': {
+                    'type': 'string',
+                    'description': 'Tab or pane title shown in the tab bar.',
+                },
+                'focus': {
+                    'type': 'boolean',
+                    'description': 'Switch focus to yazi immediately (default false keeps focus on current prompt).',
+                },
+                'reuse': {
+                    'type': 'boolean',
+                    'description': 'Reuse existing window with the same slot if open (default true).',
+                },
+                'bias': {
+                    'type': 'integer',
+                    'description': 'Split size percentage (15-85) when target is split/vsplit/hsplit.',
+                },
+                'backend': {
+                    'type': 'string',
+                    'enum': ['auto', 'kitty', 'tmux'],
+                },
+            },
+            'required': ['path'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'yazi_stage',
+        'description': (
+            'Collect multiple scattered images, SVGs, or comparison files into a clean numbered temporary folder '
+            '(01_..., 02_... symlinks) and open/update them in yazi.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'paths': {
+                    'type': 'array',
+                    'items': {'type': 'string'},
+                    'description': 'Ordered list of file paths to stage.',
+                },
+                'labels': {
+                    'type': 'array',
+                    'items': {'type': 'string'},
+                    'description': 'Optional display names matching each entry in paths.',
+                },
+                'items': {
+                    'type': 'array',
+                    'items': {
+                        'type': 'object',
+                        'properties': {
+                            'path': {'type': 'string'},
+                            'label': {'type': 'string'},
+                        },
+                        'required': ['path'],
+                        'additionalProperties': False,
+                    },
+                    'description': 'Alternative to paths+labels: array of {path, label}.',
+                },
+                'slot': {
+                    'type': 'string',
+                    'description': 'Slot name for staging folder and yazi window reuse (default "compare").',
+                },
+                'target': {
+                    'type': 'string',
+                    'enum': ['tab', 'split', 'vsplit', 'hsplit'],
+                    'description': 'Where to open: "tab" (default) or "split" (side split in current tab).',
+                },
+                'title': {
+                    'type': 'string',
+                    'description': 'Tab title shown in the tab bar.',
+                },
+                'focus': {
+                    'type': 'boolean',
+                    'description': 'Switch focus to the comparison tab/pane (default false).',
+                },
+                'select_index': {
+                    'type': 'integer',
+                    'description': '1-based item index to focus initially in yazi (default 1).',
+                },
+                'bias': {
+                    'type': 'integer',
+                    'description': 'Split size percentage (15-85) when target is split.',
+                },
+                'backend': {
+                    'type': 'string',
+                    'enum': ['auto', 'kitty', 'tmux'],
+                },
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'term_run',
+        'description': (
+            'Launch a command (e.g. nvim file +line, lazygit, tail -f, dev server) in a new kitty/tmux tab or '
+            'aspect-ratio-aware split pane.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'command': {
+                    'oneOf': [
+                        {'type': 'string'},
+                        {'type': 'array', 'items': {'type': 'string'}},
+                    ],
+                    'description': 'Command string or argv array to run.',
+                },
+                'cwd': {
+                    'type': 'string',
+                    'description': 'Working directory (defaults to current working directory).',
+                },
+                'target': {
+                    'type': 'string',
+                    'enum': ['tab', 'split', 'vsplit', 'hsplit'],
+                    'description': 'Where to open: "split" (default auto side/bottom split) or "tab".',
+                },
+                'slot': {
+                    'type': 'string',
+                    'description': 'Optional slot name; replaces any previous managed pane using the same slot.',
+                },
+                'title': {
+                    'type': 'string',
+                    'description': 'Tab or window title.',
+                },
+                'focus': {
+                    'type': 'boolean',
+                    'description': 'Switch focus to the newly opened tab/pane (default false).',
+                },
+                'keep_open': {
+                    'type': 'boolean',
+                    'description': 'Keep the pane open after the command exits (default false).',
+                },
+                'bias': {
+                    'type': 'integer',
+                    'description': 'Split size percentage (15-85) when target is split/vsplit/hsplit.',
+                },
+                'backend': {
+                    'type': 'string',
+                    'enum': ['auto', 'kitty', 'tmux'],
+                },
+            },
+            'required': ['command'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'term_close',
+        'description': (
+            'Safely close tabs or split panes opened by term-mcp (by slot or all_managed). '
+            'User-owned tabs are protected and never closed.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'slot': {
+                    'type': 'string',
+                    'description': 'Close managed window(s) matching this slot (defaults to "preview" when no other selector is given).',
+                },
+                'window_id': {
+                    'type': 'string',
+                    'description': 'Specific managed window_id / pane_id to close.',
+                },
+                'all_managed': {
+                    'type': 'boolean',
+                    'description': 'Close all windows/panes opened by term-mcp and clean up staged folders.',
+                },
+                'include_orphans': {
+                    'type': 'boolean',
+                    'description': 'Also close broken sessionless kitty tabs hidden by tab_bar_filter (default false).',
+                },
+                'backend': {
+                    'type': 'string',
+                    'enum': ['auto', 'kitty', 'tmux'],
+                },
+            },
+            'additionalProperties': False,
+        },
+    },
+]
+
+
+def handle_mcp_tool(agent_hint, tname, targs):
+    backend = targs.get('backend') or 'auto'
+    ctx = resolve_context(backend=backend, agent_hint=agent_hint)
+
+    if tname == 'term_tabs':
+        return tool_term_tabs(
+            ctx,
+            all_sessions=bool(targs.get('all_sessions', False)),
+            preview_lines=targs.get('preview_lines', 4),
+        )
+    if tname == 'term_read':
+        return tool_term_read(
+            ctx,
+            tab=targs.get('tab'),
+            window_id=targs.get('window_id'),
+            slot=targs.get('slot'),
+            neighbor=targs.get('neighbor'),
+            pane_index=targs.get('pane_index'),
+            mode=targs.get('mode', 'screen'),
+            lines=targs.get('lines', 80),
+        )
+    if tname == 'yazi_open':
+        return tool_yazi_open(
+            ctx,
+            path=targs.get('path'),
+            slot=targs.get('slot', 'preview'),
+            target=targs.get('target'),
+            title=targs.get('title'),
+            focus=bool(targs.get('focus', False)),
+            reuse=bool(targs.get('reuse', True)),
+            bias=targs.get('bias'),
+        )
+    if tname == 'yazi_stage':
+        return tool_yazi_stage(
+            ctx,
+            paths=targs.get('paths'),
+            labels=targs.get('labels'),
+            items=targs.get('items'),
+            slot=targs.get('slot', 'compare'),
+            target=targs.get('target'),
+            title=targs.get('title'),
+            focus=bool(targs.get('focus', False)),
+            select_index=targs.get('select_index', 1),
+            bias=targs.get('bias'),
+        )
+    if tname == 'term_run':
+        return tool_term_run(
+            ctx,
+            command=targs.get('command'),
+            cwd=targs.get('cwd'),
+            target=targs.get('target', 'split'),
+            slot=targs.get('slot'),
+            title=targs.get('title'),
+            focus=bool(targs.get('focus', False)),
+            keep_open=bool(targs.get('keep_open', False)),
+            bias=targs.get('bias'),
+        )
+    if tname == 'term_close':
+        return tool_term_close(
+            ctx,
+            slot=targs.get('slot'),
+            window_id=targs.get('window_id'),
+            all_managed=bool(targs.get('all_managed', False)),
+            include_orphans=bool(targs.get('include_orphans', False)),
+        )
+    raise ValueError(f'Unknown tool: {tname}')
+
+
+def read_mcp_message(stream):
+    while True:
+        line = stream.readline()
+        if not line:
+            return None, None
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith(b'content-length:'):
+            length = int(stripped.split(b':', 1)[1].strip())
+            while True:
+                hdr = stream.readline()
+                if not hdr or not hdr.strip():
+                    break
+            body = stream.read(length)
+            if not body:
+                return None, None
+            return json.loads(body.decode('utf-8')), 'lsp'
+        return json.loads(stripped.decode('utf-8')), 'line'
+
+
+def write_mcp_message(stream, obj, mode):
+    raw = json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    if mode == 'lsp':
+        header = f'Content-Length: {len(raw)}\r\n\r\n'.encode('ascii')
+        stream.write(header + raw)
+    else:
+        stream.write(raw + b'\n')
+    stream.flush()
+
+
+def run_mcp(agent_hint=None):
+    ensure_search_path()
+    stdin_buf = sys.stdin.buffer
+    stdout_buf = sys.stdout.buffer
+
+    while True:
+        try:
+            msg, mode = read_mcp_message(stdin_buf)
+        except Exception:
+            continue
+        if msg is None:
+            break
+        if not isinstance(msg, dict):
+            continue
+
+        method = msg.get('method') or ''
+        req_id = msg.get('id', None)
+        if 'id' not in msg:
+            continue
+
+        if method == 'initialize':
+            params = msg.get('params') or {}
+            client_ver = params.get('protocolVersion') or '2024-11-05'
+            ver = client_ver if client_ver in SUPPORTED_MCP_VERSIONS else '2025-03-26'
+            write_mcp_message(
+                stdout_buf,
+                {
+                    'jsonrpc': '2.0',
+                    'id': req_id,
+                    'result': {
+                        'protocolVersion': ver,
+                        'capabilities': {'tools': {}},
+                        'serverInfo': {'name': SERVER_NAME, 'version': SERVER_VERSION},
+                    },
+                },
+                mode,
+            )
+            continue
+
+        if method == 'ping':
+            write_mcp_message(stdout_buf, {'jsonrpc': '2.0', 'id': req_id, 'result': {}}, mode)
+            continue
+
+        if method == 'tools/list':
+            write_mcp_message(
+                stdout_buf,
+                {'jsonrpc': '2.0', 'id': req_id, 'result': {'tools': MCP_TOOLS}},
+                mode,
+            )
+            continue
+
+        if method == 'tools/call':
+            params = msg.get('params') or {}
+            tname = params.get('name') or ''
+            targs = params.get('arguments') or {}
+            try:
+                result_obj = handle_mcp_tool(agent_hint, tname, targs)
+                write_mcp_message(
+                    stdout_buf,
+                    {
+                        'jsonrpc': '2.0',
+                        'id': req_id,
+                        'result': {
+                            'content': [
+                                {
+                                    'type': 'text',
+                                    'text': json.dumps(result_obj, ensure_ascii=False, indent=2),
+                                }
+                            ],
+                            'isError': False,
+                        },
+                    },
+                    mode,
+                )
+            except Exception as exc:
+                write_mcp_message(
+                    stdout_buf,
+                    {
+                        'jsonrpc': '2.0',
+                        'id': req_id,
+                        'result': {
+                            'content': [{'type': 'text', 'text': f'Error: {exc}'}],
+                            'isError': True,
+                        },
+                    },
+                    mode,
+                )
+            continue
+
+        write_mcp_message(
+            stdout_buf,
+            {
+                'jsonrpc': '2.0',
+                'id': req_id,
+                'error': {'code': -32601, 'message': f'Method not found: {method}'},
+            },
+            mode,
+        )
+
+
+def self_script_path():
+    return Path(__file__).resolve()
+
+
+def mcp_shell_command(agent, standalone=False):
+    script = self_script_path()
+    repo_root = script.parent.parent
+    if not standalone and (repo_root / 'bin' / SERVER_NAME).exists() and (repo_root / 'lib' / 'common.sh').exists():
+        return (
+            'if [ -n "$DOTFILES_PATH" ]; then d="$DOTFILES_PATH"; '
+            'elif [ -n "$XDG_CONFIG_HOME" ]; then d="$XDG_CONFIG_HOME/.dotfiles"; '
+            f'else d="$HOME/.config/.dotfiles"; fi; exec python3 "$d/bin/{SERVER_NAME}" mcp --agent {agent}'
+        )
+    return f'exec python3 {shlex.quote(str(script))} mcp --agent {agent}'
+
+
+def atomic_write_text(target, content, mode=0o600):
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() and not target.is_symlink():
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except OSError:
+            pass
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{target.name}.', dir=str(target.parent), text=True)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(content)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def upsert_json_mcp_server(config_path, entry):
+    p = Path(config_path)
+    data = {}
+    if p.exists() and p.stat().st_size > 0:
+        data = json.loads(p.read_text(encoding='utf-8'))
+    servers = data.get('mcpServers')
+    if not isinstance(servers, dict):
+        servers = {}
+    if servers.get(SERVER_NAME) == entry:
+        return False
+    servers[SERVER_NAME] = entry
+    data['mcpServers'] = servers
+    rendered = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
+    atomic_write_text(p, rendered)
+    return True
+
+
+def upsert_codex_toml_mcp(config_path, cmd_str):
+    p = Path(config_path)
+    header = f'[mcp_servers.{SERVER_NAME}]'
+    args_json = json.dumps(['-c', cmd_str], ensure_ascii=False)
+    want_block = f'{header}\ncommand = "sh"\nargs = {args_json}\n'
+
+    existing = p.read_text(encoding='utf-8') if p.exists() else ''
+    section_re = re.compile(
+        rf'(?ms)^\[mcp_servers\.{re.escape(SERVER_NAME)}\]\s*\n(?:(?!\[).*\n?)*'
+    )
+    match = section_re.search(existing)
+    if match:
+        cur_block = match.group(0).rstrip() + '\n'
+        if cur_block == want_block:
+            return False
+        updated = existing[: match.start()] + want_block + ('\n' if match.end() < len(existing) else '') + existing[match.end() :].lstrip('\n')
+    else:
+        sep = '' if not existing or existing.endswith('\n\n') else ('\n' if existing.endswith('\n') else '\n\n')
+        updated = existing + sep + want_block
+    atomic_write_text(p, updated)
+    return True
+
+
+def maybe_link_skill_for_agent(agent):
+    script = self_script_path()
+    repo_root = script.parent.parent
+    shared_skill = repo_root / 'skills' / SERVER_NAME
+    if not (shared_skill / 'SKILL.md').is_file():
+        return False
+
+    if agent == 'claude':
+        cfg_dir = Path(os.environ.get('CLAUDE_CONFIG_DIR') or (Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'claude'))
+        skills_dir = cfg_dir / 'skills'
+        src = repo_root / 'claude' / 'skills' / SERVER_NAME
+    elif agent == 'codex':
+        cfg_dir = Path(os.environ.get('CODEX_HOME') or (Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'codex'))
+        skills_dir = cfg_dir / 'skills'
+        src = repo_root / 'codex' / 'skills' / SERVER_NAME
+    elif agent == 'agy':
+        cfg_dir = Path(os.environ.get('ANTIGRAVITY_CONFIG_DIR') or (Path.home() / '.gemini/config'))
+        skills_dir = cfg_dir / 'skills'
+        src = repo_root / 'antigravity' / 'skills' / SERVER_NAME
+    else:
+        return False
+
+    if not src.exists():
+        src = shared_skill
+    if skills_dir.is_symlink():
+        return False
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    dest = skills_dir / SERVER_NAME
+    if dest.is_symlink():
+        try:
+            if dest.resolve() == src.resolve():
+                return False
+        except OSError:
+            pass
+        dest.unlink()
+    elif dest.exists():
+        return False
+    os.symlink(str(src), str(dest))
+    return True
+
+
+def agent_is_installed(agent):
+    ensure_search_path()
+    xdg_data = Path(os.environ.get('XDG_DATA_HOME') or (Path.home() / '.local/share'))
+    if agent == 'claude':
+        cfg = Path(os.environ.get('CLAUDE_CONFIG_DIR') or (xdg_data / 'claude'))
+        return bool(shutil.which('claude') or (Path.home() / '.local/bin/claude').is_file() or cfg.is_dir())
+    if agent == 'codex':
+        cfg = Path(os.environ.get('CODEX_HOME') or (xdg_data / 'codex'))
+        return bool(shutil.which('codex') or (Path.home() / '.local/bin/codex').is_file() or (cfg / 'config.toml').is_file())
+    if agent == 'agy':
+        cfg = Path(os.environ.get('ANTIGRAVITY_CONFIG_DIR') or (Path.home() / '.gemini/config'))
+        return bool(shutil.which('agy') or (Path.home() / '.local/bin/agy').is_file() or cfg.is_dir())
+    return False
+
+
+def install_for_agents(target_mode='detected', standalone=False, link_skills=True):
+    xdg_data = Path(os.environ.get('XDG_DATA_HOME') or (Path.home() / '.local/share'))
+    if target_mode == 'all':
+        agents = list(KNOWN_AGENTS)
+    elif target_mode == 'detected':
+        agents = [a for a in KNOWN_AGENTS if agent_is_installed(a)]
+    else:
+        agents = [target_mode]
+
+    results = []
+    for agent in agents:
+        cmd_str = mcp_shell_command(agent, standalone=standalone)
+        if agent == 'claude':
+            cfg_dir = Path(os.environ.get('CLAUDE_CONFIG_DIR') or (xdg_data / 'claude'))
+            cfg_path = cfg_dir / '.claude.json'
+            changed = upsert_json_mcp_server(
+                cfg_path,
+                {'type': 'stdio', 'command': 'sh', 'args': ['-c', cmd_str], 'env': {}},
+            )
+        elif agent == 'codex':
+            cfg_dir = Path(os.environ.get('CODEX_HOME') or (xdg_data / 'codex'))
+            cfg_path = cfg_dir / 'config.toml'
+            changed = upsert_codex_toml_mcp(cfg_path, cmd_str)
+        elif agent == 'agy':
+            cfg_dir = Path(os.environ.get('ANTIGRAVITY_CONFIG_DIR') or (Path.home() / '.gemini/config'))
+            cfg_path = cfg_dir / 'mcp_config.json'
+            changed = upsert_json_mcp_server(
+                cfg_path,
+                {'command': 'sh', 'args': ['-c', cmd_str]},
+            )
+        else:
+            raise ValueError(f'Unsupported agent: {agent}')
+
+        skill_linked = maybe_link_skill_for_agent(agent) if link_skills else False
+        results.append(
+            {
+                'agent': agent,
+                'config_path': str(cfg_path),
+                'changed': changed,
+                'skill_linked': skill_linked,
+            }
+        )
+    return results
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog=SERVER_NAME,
+        description='Unified kitty + tmux + yazi MCP server and CLI for Claude Code, Codex CLI, Antigravity, or standalone MCP clients.',
+    )
+    sub = p.add_subparsers(dest='cmd')
+
+    sp_mcp = sub.add_parser('mcp', help='Start the stdio MCP server.')
+    sp_mcp.add_argument('--agent', choices=['claude', 'codex', 'agy', 'cli'], default='cli')
+
+    sp_inst = sub.add_parser('install', help='Register term-mcp in installed or specified agent MCP configs.')
+    sp_inst.add_argument('--agent', choices=['detected', 'all', 'claude', 'codex', 'agy'], default='detected')
+    sp_inst.add_argument('--standalone', action='store_true', help='Embed direct script path instead of dotfiles lookup.')
+    sp_inst.add_argument('--no-skills', action='store_true', help='Skip linking the shared skill directory.')
+    sp_inst.add_argument('--print-json', action='store_true', help='Print a standalone mcpServers JSON snippet and exit.')
+    sp_inst.add_argument('--quiet', action='store_true', help='Suppress output unless an error occurs.')
+
+    sp_tabs = sub.add_parser('tabs', help='List open tabs/windows and panes with screen summaries.')
+    sp_tabs.add_argument('--backend', choices=['auto', 'kitty', 'tmux'], default='auto')
+    sp_tabs.add_argument('--all-sessions', action='store_true')
+    sp_tabs.add_argument('--preview-lines', type=int, default=4)
+    sp_tabs.add_argument('--json', action='store_true')
+
+    sp_read = sub.add_parser('read', help='Read screen or recent scrollback from a tab/pane.')
+    sp_read.add_argument('--backend', choices=['auto', 'kitty', 'tmux'], default='auto')
+    sp_read.add_argument('--tab', type=int, help='1-based visible tab number.')
+    sp_read.add_argument('--slot', help='Managed slot name.')
+    sp_read.add_argument('--neighbor', choices=['left', 'right', 'up', 'down'])
+    sp_read.add_argument('--window-id', help='Raw kitty window ID or tmux pane ID.')
+    sp_read.add_argument('--pane-index', type=int)
+    sp_read.add_argument('--mode', choices=['screen', 'tail', 'last_cmd'], default='screen')
+    sp_read.add_argument('--lines', type=int, default=80)
+    sp_read.add_argument('--json', action='store_true')
+
+    sp_yazi = sub.add_parser('yazi', help='Open or reveal a path in yazi.')
+    sp_yazi.add_argument('path', help='File or directory path.')
+    sp_yazi.add_argument('--backend', choices=['auto', 'kitty', 'tmux'], default='auto')
+    sp_yazi.add_argument('--slot', default='preview')
+    sp_yazi.add_argument('--target', choices=['tab', 'split', 'vsplit', 'hsplit'])
+    sp_yazi.add_argument('--title')
+    sp_yazi.add_argument('--focus', action='store_true')
+    sp_yazi.add_argument('--no-reuse', action='store_true')
+    sp_yazi.add_argument('--bias', type=int)
+
+    sp_stage = sub.add_parser('stage', help='Stage multiple files as numbered symlinks and open in yazi.')
+    sp_stage.add_argument('paths', nargs='+', help='Files to stage.')
+    sp_stage.add_argument('--label', action='append', dest='labels', help='Optional label (repeatable).')
+    sp_stage.add_argument('--backend', choices=['auto', 'kitty', 'tmux'], default='auto')
+    sp_stage.add_argument('--slot', default='compare')
+    sp_stage.add_argument('--target', choices=['tab', 'split', 'vsplit', 'hsplit'])
+    sp_stage.add_argument('--title')
+    sp_stage.add_argument('--focus', action='store_true')
+    sp_stage.add_argument('--select-index', type=int, default=1)
+    sp_stage.add_argument('--bias', type=int)
+
+    sp_run = sub.add_parser('run', help='Launch a command in a new tab or split pane.')
+    sp_run.add_argument('--backend', choices=['auto', 'kitty', 'tmux'], default='auto')
+    sp_run.add_argument('--cwd')
+    sp_run.add_argument('--target', choices=['tab', 'split', 'vsplit', 'hsplit'], default='split')
+    sp_run.add_argument('--slot')
+    sp_run.add_argument('--title')
+    sp_run.add_argument('--focus', action='store_true')
+    sp_run.add_argument('--keep-open', action='store_true')
+    sp_run.add_argument('--bias', type=int)
+    sp_run.add_argument('command', nargs=argparse.REMAINDER, help='Command args (prefix with --).')
+
+    sp_close = sub.add_parser('close', help='Close term-mcp managed tabs/panes.')
+    sp_close.add_argument('--backend', choices=['auto', 'kitty', 'tmux'], default='auto')
+    sp_close.add_argument('--slot')
+    sp_close.add_argument('--window-id')
+    sp_close.add_argument('--all', action='store_true', dest='all_managed')
+    sp_close.add_argument('--include-orphans', action='store_true')
+
+    return p
+
+
+def print_tabs_human(res):
+    print(
+        f'Backend: {res["backend"]} | Session: {res["current_session"]} | '
+        f'Visible tabs: {res["visible_tab_count"]} | Caller: {res["caller_window_id"]}'
+    )
+    if res.get('other_sessions'):
+        others = ', '.join(f'{k}({v})' for k, v in res['other_sessions'].items())
+        print(f'Other sessions: {others}')
+    if res.get('orphaned_tab_count'):
+        print(f'WARNING: {res["orphaned_tab_count"]} hidden sessionless orphan tab(s) detected!')
+    for t in res.get('tabs', []):
+        act = '*' if t.get('is_active') else ' '
+        print(f'\n[{t["tab_index"]}]{act} {t["title"]} (tab_id={t["tab_id"]}, panes={t["pane_count"]})')
+        for p in t.get('panes', []):
+            tags = []
+            if p.get('is_caller'):
+                tags.append('caller')
+            if p.get('mcp_slot'):
+                tags.append(f'slot={p["mcp_slot"]}')
+            if p.get('cc_state'):
+                tags.append(f'state={p["cc_state"]}')
+            tag_str = f' [{" ".join(tags)}]' if tags else ''
+            procs = ', '.join(p.get('processes') or []) or 'shell'
+            print(f'    pane {p["window_id"]} ({p["columns"]}x{p["lines"]}) {procs} @ {p["cwd"]}{tag_str}')
+            for line in p.get('preview') or []:
+                print(f'      | {line}')
+    for t in res.get('orphaned_tabs', []):
+        print(f'\n[ORPHAN] {t["title"]} (tab_id={t["tab_id"]})')
+        for p in t.get('panes', []):
+            procs = ', '.join(p.get('processes') or []) or 'shell'
+            print(f'    pane {p["window_id"]} {procs} @ {p["cwd"]}')
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    cmd = args.cmd or 'tabs'
+
+    if cmd == 'mcp':
+        run_mcp(agent_hint=args.agent)
+        return
+
+    if cmd == 'install':
+        if args.print_json:
+            snippet = {
+                'mcpServers': {
+                    SERVER_NAME: {
+                        'command': 'python3',
+                        'args': [str(self_script_path()), 'mcp'],
+                    }
+                }
+            }
+            print(json.dumps(snippet, ensure_ascii=False, indent=2))
+            return
+        res = install_for_agents(
+            target_mode=args.agent,
+            standalone=args.standalone,
+            link_skills=not args.no_skills,
+        )
+        if not args.quiet:
+            print(json.dumps({'installed': res}, ensure_ascii=False, indent=2))
+        return
+
+    if cmd == 'tabs':
+        ctx = resolve_context(backend=getattr(args, 'backend', 'auto'))
+        res = tool_term_tabs(
+            ctx,
+            all_sessions=getattr(args, 'all_sessions', False),
+            preview_lines=getattr(args, 'preview_lines', 4),
+        )
+        if getattr(args, 'json', False):
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print_tabs_human(res)
+        return
+
+    if cmd == 'read':
+        ctx = resolve_context(backend=args.backend)
+        res = tool_term_read(
+            ctx,
+            tab=args.tab,
+            window_id=args.window_id,
+            slot=args.slot,
+            neighbor=args.neighbor,
+            pane_index=args.pane_index,
+            mode=args.mode,
+            lines=args.lines,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res['text'])
+        return
+
+    if cmd == 'yazi':
+        ctx = resolve_context(backend=args.backend)
+        res = tool_yazi_open(
+            ctx,
+            path=args.path,
+            slot=args.slot,
+            target=args.target,
+            title=args.title,
+            focus=args.focus,
+            reuse=not args.no_reuse,
+            bias=args.bias,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    if cmd == 'stage':
+        ctx = resolve_context(backend=args.backend)
+        res = tool_yazi_stage(
+            ctx,
+            paths=args.paths,
+            labels=args.labels,
+            slot=args.slot,
+            target=args.target,
+            title=args.title,
+            focus=args.focus,
+            select_index=args.select_index,
+            bias=args.bias,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    if cmd == 'run':
+        cmd_tokens = list(args.command or [])
+        if cmd_tokens and cmd_tokens[0] == '--':
+            cmd_tokens = cmd_tokens[1:]
+        if not cmd_tokens:
+            parser.error('term-mcp run requires a command after --')
+        ctx = resolve_context(backend=args.backend)
+        res = tool_term_run(
+            ctx,
+            command=cmd_tokens,
+            cwd=args.cwd,
+            target=args.target,
+            slot=args.slot,
+            title=args.title,
+            focus=args.focus,
+            keep_open=args.keep_open,
+            bias=args.bias,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    if cmd == 'close':
+        ctx = resolve_context(backend=args.backend)
+        res = tool_term_close(
+            ctx,
+            slot=args.slot,
+            window_id=args.window_id,
+            all_managed=args.all_managed,
+            include_orphans=args.include_orphans,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+
+if __name__ == '__main__':
+    main()

@@ -32,6 +32,10 @@ default_subagent_reasoning_effort = "high"
 command = "sh"
 args = ["-c", "if [ -n \"$DOTFILES_PATH\" ]; then d=\"$DOTFILES_PATH\"; elif [ -n \"$XDG_CONFIG_HOME\" ]; then d=\"$XDG_CONFIG_HOME/.dotfiles\"; else d=\"$HOME/.config/.dotfiles\"; fi; exec python3 \"$d/bin/agent-mail\" mcp --agent codex"]
 
+[mcp_servers.term-mcp]
+command = "sh"
+args = ["-c", "if [ -n \"$DOTFILES_PATH\" ]; then d=\"$DOTFILES_PATH\"; elif [ -n \"$XDG_CONFIG_HOME\" ]; then d=\"$XDG_CONFIG_HOME/.dotfiles\"; else d=\"$HOME/.config/.dotfiles\"; fi; exec python3 \"$d/bin/term-mcp\" mcp --agent codex"]
+
 [[hooks.PostToolUse]]
 matcher = "^apply_patch$"
 
