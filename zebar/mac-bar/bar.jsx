@@ -160,6 +160,9 @@ const SYSTRAY_BLOCKLIST = [
   '스피커',
   '배터리 상태',
   'microsoft 365 copilot',
+  'sharex',
+  'rustdesk',
+  'telegram',
 ];
 function isBlockedTrayIcon(tooltip) {
   const t = (tooltip || '').toLowerCase();
