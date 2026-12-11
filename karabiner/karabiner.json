@@ -2032,6 +2032,30 @@
                         ]
                     },
                     {
+                        "description": "Tap F18 on key down so the input source switches without waiting for key up",
+                        "manipulators": [
+                            {
+                                "from": {
+                                    "key_code": "f18",
+                                    "modifiers": {
+                                        "optional": [
+                                            "any"
+                                        ]
+                                    }
+                                },
+                                "to": [
+                                    {
+                                        "key_code": "f18"
+                                    },
+                                    {
+                                        "key_code": "vk_none"
+                                    }
+                                ],
+                                "type": "basic"
+                            }
+                        ]
+                    },
+                    {
                         "description": "Change Rgith Option to Hyper Key",
                         "manipulators": [
                             {
