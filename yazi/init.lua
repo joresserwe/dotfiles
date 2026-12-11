@@ -15,11 +15,49 @@ local function dir_exists(path)
 	return false
 end
 
-if ya.target_os() == "linux" and dir_exists("/mnt/c/Windows") then
+local function read_cmd(cmd)
+	local handle = io.popen(cmd, "r")
+	if not handle then
+		return nil
+	end
+	local out = (handle:read("*a") or ""):gsub("%s+$", "")
+	handle:close()
+	return out ~= "" and out or nil
+end
+
+local function resolve_win_profile()
+	local env_profile = os.getenv("WIN_USERPROFILE")
+	if env_profile and env_profile ~= "" and dir_exists(env_profile) then
+		return env_profile
+	end
 	-- WSL appendWindowsPath injects /mnt/c/Users/<user>/... entries into PATH
 	local win_user = (os.getenv("PATH") or ""):match("/mnt/c/Users/([^/:]+)/")
 	if win_user and dir_exists("/mnt/c/Users/" .. win_user) then
-		local profile = "/mnt/c/Users/" .. win_user
+		return "/mnt/c/Users/" .. win_user
+	end
+	-- Fallback when PATH is stripped (e.g. wt/yazi-target): symlink from wsl/link-drives.sh
+	local home = os.getenv("HOME")
+	if home and dir_exists(home .. "/Drives/UserProfile") then
+		local target = read_cmd('readlink -f -- "$HOME/Drives/UserProfile" 2>/dev/null')
+		if target and dir_exists(target) then
+			return target
+		end
+	end
+	local resolved = read_cmd(
+		"raw=$(cd /mnt/c/Windows && /mnt/c/Windows/System32/cmd.exe /d /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\\r'); "
+			.. '[ -n "$raw" ] && wslpath -u "$raw" 2>/dev/null'
+	)
+	if resolved and dir_exists(resolved) then
+		return resolved
+	end
+	return nil
+end
+
+if ya.target_os() == "linux" and dir_exists("/mnt/c/Windows") then
+	local profile = resolve_win_profile()
+	if profile then
+		profile = profile:gsub("/+$", "")
+		table.insert(bookmarks, { tag = "UserProfile", path = profile .. "/", key = "u" })
 		table.insert(bookmarks, { tag = "Downloads", path = profile .. "/Downloads/", key = "d" })
 		table.insert(bookmarks, { tag = "AppData", path = profile .. "/AppData/", key = "a" })
 	end

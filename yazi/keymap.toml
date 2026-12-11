@@ -140,9 +140,11 @@ keymap = [
 	{ on = [ ",", "r" ], run = "sort random --reverse=no",                      desc = "Sort randomly" },
 
 	# Goto
-	{ on = [ "g", "h" ],       run = "cd ~",             desc = "Go home" },
-	{ on = [ "g", "<Space>" ], run = "cd --interactive", desc = "Jump interactively" },
-	{ on = [ "g", "f" ],       run = "follow",           desc = "Follow hovered symlink" },
+	{ on = [ "g", "h" ],       run = "cd ~",                        desc = "Go home" },
+	{ on = [ "g", "u" ],       run = "cd $WIN_USERPROFILE",         desc = "Go Windows UserProfile", for = "linux" },
+	{ on = [ "g", "a" ],       run = "cd $WIN_USERPROFILE/AppData", desc = "Go Windows AppData",     for = "linux" },
+	{ on = [ "g", "<Space>" ], run = "cd --interactive",            desc = "Jump interactively" },
+	{ on = [ "g", "f" ],       run = "follow",                      desc = "Follow hovered symlink" },
 
 	{ on = [ "'", "a" ], run = "plugin yamb save",          desc = "Save bookmark" },
 	{ on = [ "'", "'" ], run = "plugin yamb jump_by_key",   desc = "Jump bookmark" },

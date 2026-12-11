@@ -46,6 +46,27 @@ case "$OSTYPE" in
       # certificate chain". Point node at the same system bundle.
       export NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
     fi
+    if [ -n "${WSL_DISTRO_NAME:-}" ] && [ -z "${WIN_USERPROFILE:-}" ]; then
+      # Resolve to the canonical /mnt/<drive>/... path so tools matching ^/mnt/%a/ (e.g. yazi win-trash) work.
+      if [ -d "$HOME/Drives/UserProfile" ]; then
+        if [ -n "${ZSH_VERSION:-}" ]; then
+          _win_profile="$HOME/Drives/UserProfile"
+          export WIN_USERPROFILE="${_win_profile:A}"
+          unset _win_profile
+        else
+          export WIN_USERPROFILE="$(readlink -f "$HOME/Drives/UserProfile" 2>/dev/null)"
+        fi
+      else
+        case "$PATH" in
+          */mnt/c/Users/*)
+            _win_user="${PATH#*/mnt/c/Users/}"
+            _win_user="${_win_user%%[/:]*}"
+            [ -d "/mnt/c/Users/$_win_user" ] && export WIN_USERPROFILE="/mnt/c/Users/$_win_user"
+            unset _win_user
+            ;;
+        esac
+      fi
+    fi
     ;;
 esac
 [ -x "$HOMEBREW_PREFIX/bin/brew" ] && eval "$($HOMEBREW_PREFIX/bin/brew shellenv)"
