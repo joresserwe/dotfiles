@@ -15,12 +15,11 @@ usage() {
 Usage: mac-care [COMMAND] [ARGS...]
 
 Cleanup and malware checks in one place (Mole, XProtect, KnockKnock,
-BlockBlock, Malwarebytes).
+BlockBlock).
 
   status            XProtect state and which tools are installed (default)
-  scan              update XProtect, list non-Apple startup items with
-                    KnockKnock (+ marks items new since the last scan),
-                    then open Malwarebytes for an on-demand scan
+  scan              update XProtect and list non-Apple startup items with
+                    KnockKnock (+ marks items new since the last scan)
   clean [--dry-run] remove startup items that no longer run anything and
                     the privacy permissions of apps that are gone, then
                     delete caches, logs and leftovers (mo clean)
@@ -61,7 +60,6 @@ cmd_status() {
   xprotect version 2>&1 | sed 's/^/    /'
   log_step "Tools"
   tool_line "Mole (mo)" formula mole
-  tool_line "Malwarebytes" cask malwarebytes
   tool_line "KnockKnock" cask knockknock
   tool_line "BlockBlock" cask blockblock
   if [ -f "$REPORT_DIR/knockknock.json" ]; then
@@ -104,13 +102,6 @@ cmd_scan() {
   log_step "XProtect: update definitions"
   sudo xprotect update 2>&1 | sed 's/^/    /'
   scan_knockknock
-  log_step "Malwarebytes"
-  if [ -d /Applications/Malwarebytes.app ]; then
-    open -a Malwarebytes
-    log_manual "Malwarebytes: press Scan in the window that opened"
-  else
-    log_skip "Malwarebytes not installed"
-  fi
   print_manual_steps
 }
 

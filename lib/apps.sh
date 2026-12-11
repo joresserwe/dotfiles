@@ -35,7 +35,7 @@ apps_describe() {
     market)
       if [ "$(detect_os)" = darwin ]; then echo "market gauge menu bar app (asks for its password)"
       else echo "market gauge for zebar (asks for its password)"; fi ;;
-    maccare) echo "mac-care: Mole, Malwarebytes, KnockKnock, BlockBlock" ;;
+    maccare) echo "mac-care: Mole, KnockKnock, BlockBlock" ;;
     rustdesk-lid) echo "Use a 4K virtual display and keep the MacBook awake during incoming RustDesk desktop sessions" ;;
     guard)
       if [ -n "${WSL_DISTRO_NAME:-}" ]; then echo "guard: connection capture + alerts on WSL and Windows, Sysmon, block lists, osv-scanner"
@@ -109,7 +109,7 @@ _apps_detect() {
     oci) command -v oci >/dev/null 2>&1 ;;
     ai-bar) return 0 ;;
     market) [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key" ] ;;
-    maccare) [ -L "$HOME/.local/bin/mac-care" ] || command -v mole >/dev/null 2>&1 || [ -d /Applications/Malwarebytes.app ] ;;
+    maccare) [ -L "$HOME/.local/bin/mac-care" ] || command -v mole >/dev/null 2>&1 ;;
     rustdesk-lid) [ -f /Library/LaunchDaemons/com.dotfiles.rustdesk-lid.plist ] ;;
     guard) [ -f /Library/LaunchDaemons/com.dotfiles.guard-capture.plist ] || [ -f /etc/default/dotfiles-guard ] ;;
     *) return 1 ;;
@@ -542,7 +542,6 @@ _apps_remove_maccare() {
   local c
   rm -f "$HOME/.local/bin/mac-care"
   _apps_brew_remove formula mole "$1"
-  _apps_brew_remove cask malwarebytes "$1"
   if ! app_enabled guard; then
     for c in knockknock blockblock; do _apps_brew_remove cask "$c" "$1"; done
   fi
@@ -550,7 +549,7 @@ _apps_remove_maccare() {
     rm -rf "$HOME/.config/mole" "$HOME/.cache/mole" \
       "$HOME/Library/Logs/mole" "${XDG_STATE_HOME:-$HOME/.local/state}/mac-care"
   fi
-  log_done "mac-care removed (Mole, Malwarebytes, KnockKnock, BlockBlock)"
+  log_done "mac-care removed (Mole, KnockKnock, BlockBlock)"
 }
 
 _apps_remove_rustdesk-lid() {

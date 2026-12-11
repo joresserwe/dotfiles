@@ -71,7 +71,7 @@ if.app-name-regex-substring = '^Raycast$'
 run = 'layout floating'
 
 [[on-window-detected]]
-if.app-name-regex-substring = '^(Malwarebytes|KnockKnock|BlockBlock)'
+if.app-name-regex-substring = '^(KnockKnock|BlockBlock)'
 run = 'layout floating'
 
 [[on-window-detected]]

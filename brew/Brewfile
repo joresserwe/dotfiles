@@ -160,10 +160,7 @@ if OS.mac?
   cask "telegram" if dotfiles_apps.include?("telegram")
   cask "bitwarden" if dotfiles_apps.include?("bitwarden")
   cask "kiro-cli" if dotfiles_apps.include?("kiro")
-  if dotfiles_apps.include?("maccare")
-    brew "mole"
-    cask "malwarebytes"
-  end
+  brew "mole" if dotfiles_apps.include?("maccare")
   if dotfiles_apps.include?("maccare") || dotfiles_apps.include?("guard")
     cask "knockknock"
     cask "blockblock"
