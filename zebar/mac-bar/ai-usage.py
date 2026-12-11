@@ -80,6 +80,8 @@ def make_environment():
     if not env.get("CODEX_HOME"):
         xdg_codex = xdg_data / "codex"
         env["CODEX_HOME"] = str(xdg_codex if xdg_codex.is_dir() else (home / ".codex"))
+    env.setdefault("NPM_CONFIG_USERCONFIG", str(Path(env["XDG_CONFIG_HOME"]) / "npm/npmrc"))
+    env.setdefault("NPM_CONFIG_CACHE", str(Path(env["XDG_CACHE_HOME"]) / "npm"))
     if sys.platform.startswith("linux") and os.path.isfile("/etc/ssl/certs/ca-certificates.crt"):
         env.setdefault("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
         env.setdefault("NODE_EXTRA_CA_CERTS", "/etc/ssl/certs/ca-certificates.crt")

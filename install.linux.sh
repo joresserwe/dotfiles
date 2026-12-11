@@ -331,6 +331,7 @@ else
   log_skip "git credential bridge: not WSL or GCM missing"
 fi
 create_link "$DOTFILES_PATH/npm/npmrc"  "$XDG_CONFIG_HOME/npm/npmrc"
+create_link "$DOTFILES_PATH/npm/npmrc"  "$HOMEBREW_PREFIX/etc/npmrc"
 create_link "$DOTFILES_PATH/pnpm/config.yaml" "$XDG_CONFIG_HOME/pnpm/config.yaml"
 create_link "$DOTFILES_PATH/playwright/cli.config.json" "$XDG_CONFIG_HOME/playwright/cli.config.json"
 if [ -L "$HOME/.playwright/cli.config.json" ]; then

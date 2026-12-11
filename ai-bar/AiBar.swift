@@ -190,6 +190,8 @@ final class UsageCollector {
         env["PATH"] = env["PATH"].map { "\(extraPath):\($0)" } ?? extraPath
         env["CLAUDE_CONFIG_DIR"] = env["CLAUDE_CONFIG_DIR"] ?? "\(home)/.local/share/claude"
         env["CODEX_HOME"] = env["CODEX_HOME"] ?? "\(home)/.local/share/codex"
+        env["NPM_CONFIG_USERCONFIG"] = env["NPM_CONFIG_USERCONFIG"] ?? "\(home)/.config/npm/npmrc"
+        env["NPM_CONFIG_CACHE"] = env["NPM_CONFIG_CACHE"] ?? "\(home)/.cache/npm"
         env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
         env["TERM"] = env["TERM"] ?? "xterm-256color"
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"

@@ -104,6 +104,12 @@ def main() -> int:
             "CLAUDE_CONFIG_DIR", str(data_home / "claude")
         ),
         "CODEX_HOME": os.environ.get("CODEX_HOME", str(data_home / "codex")),
+        "NPM_CONFIG_USERCONFIG": os.environ.get(
+            "NPM_CONFIG_USERCONFIG", str(config_home / "npm/npmrc")
+        ),
+        "NPM_CONFIG_CACHE": os.environ.get(
+            "NPM_CONFIG_CACHE", str(cache_home / "npm")
+        ),
         "DOTFILES_PATH": str(dotfiles),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
