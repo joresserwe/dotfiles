@@ -262,12 +262,21 @@ step_codexbar() {
 }
 
 # Trailing ".0" segments are dropped before comparing: winget reports the
-# same release as both 6.28899.6 and 6.28899.6.0.
+# same release as both 6.28899.6 and 6.28899.6.0. A leading "<" on $2 means
+# the installed version is strictly below that boundary, so equality upgrades.
 ver_gt() {
-  local a b
+  local a b op=""
+  b="$2"
+  case "$b" in
+    '<'*|'>'*) op="${b:0:1}"; b="${b:1}" ;;
+  esac
   a="$(sed -E 's/(\.0)+$//' <<<"$1")"
-  b="$(sed -E 's/(\.0)+$//' <<<"$2")"
-  [ "$a" != "$b" ] && [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)" = "$a" ]
+  b="$(sed -E 's/(\.0)+$//' <<<"$b")"
+  if [ "$op" = '<' ]; then
+    [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)" = "$a" ]
+  else
+    [ "$a" != "$b" ] && [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)" = "$a" ]
+  fi
 }
 
 # </dev/null and tr -d '\0\r' on every winget.exe read: interop lets it drain
@@ -276,10 +285,12 @@ winget_upgradable() {
   winget.exe upgrade --accept-source-agreements </dev/null 2>/dev/null | tr -d '\0\r' \
     | awk '/^-----+$/ { table++; next }
            table == 1 {
-             if ($NF != "winget" && $NF != "msstore") exit
+             if (NF == 0 || ($1 ~ /^[0-9]+$/ && $NF != "winget" && $NF != "msstore")) exit
+             if ($NF != "winget" && $NF != "msstore") next
+             op = ""
              id = NF - 3
-             if ($id == "<" || $id == ">") id--
-             print $id, $(NF - 2), $(NF - 1), $NF
+             if ($id == "<" || $id == ">") { op = $id; id-- }
+             print $id, op $(NF - 2), $(NF - 1), $NF
            }'
 }
 
@@ -288,45 +299,74 @@ winget_versions() {
     | tr -d '\0\r' | awk '/^-----+$/ { list = 1; next } list && NF { print $1 }' | head -10
 }
 
-# The field label is localized, so the release date is matched by its value.
-winget_release_date() {
+winget_show_version() {
   winget.exe show --id "$1" --exact --source winget --version "$2" --accept-source-agreements </dev/null 2>/dev/null \
-    | tr -d '\0\r' | sed -nE 's/^ +[^:]+: ([0-9]{4}-[0-9]{2}-[0-9]{2})$/\1/p' | tail -1
+    | tr -d '\0\r'
 }
 
 winget_upgrade_aged() {
-  local now id installed available source version released pick rc=0
+  local now id installed available source versions version info released rel_epoch pick checked has_date lookup_failed rc=0
   now="$(date +%s)"
   while read -r id installed available source; do
     if [ "$source" = msstore ]; then
       run winget.exe upgrade --id "$id" --exact --source msstore \
-        --accept-source-agreements --accept-package-agreements </dev/null || rc=1
+        --accept-source-agreements --accept-package-agreements </dev/null \
+        || { log_manual "winget failed: $id (msstore)"; rc=1; }
+      continue
+    fi
+    versions="$(winget_versions "$id")"
+    if [ -z "$versions" ]; then
+      log_manual "winget lookup failed: $id"
+      rc=1
       continue
     fi
     pick=""
+    checked=0
+    has_date=0
+    lookup_failed=0
     while read -r version; do
       ver_gt "$version" "$installed" || break
-      released="$(winget_release_date "$id" "$version")"
+      checked=$((checked + 1))
+      info="$(winget_show_version "$id" "$version")"
+      if [ -z "$info" ]; then
+        lookup_failed=1
+        break
+      fi
+      # The field label is localized, so the release date is matched by its value.
+      released="$(sed -nE 's/^ +[^:]+: ([0-9]{4}-[0-9]{2}-[0-9]{2})$/\1/p' <<<"$info" | tail -1)"
       [ -n "$released" ] || continue
-      if [ $(( (now - $(date -d "$released" +%s)) / 86400 )) -ge "$min_age_days" ]; then
+      has_date=1
+      rel_epoch="$(date -d "$released" +%s 2>/dev/null || true)"
+      [ -n "$rel_epoch" ] || continue
+      if [ $(( (now - rel_epoch) / 86400 )) -ge "$min_age_days" ]; then
         pick="$version"
         break
       fi
-    done < <(winget_versions "$id")
+    done <<<"$versions"
+    if [ -z "$pick" ] && [ "$lookup_failed" -ne 0 ]; then
+      log_manual "winget lookup failed: $id"
+      rc=1
+      continue
+    fi
+    if [ -z "$pick" ] && [ "$checked" -gt 0 ] && [ "$has_date" -eq 0 ]; then
+      pick="$available"
+      log_skip "no release date: $id $available (upgrading)"
+    fi
     if [ -z "$pick" ]; then
       log_skip "held: $id $installed -> $available (no release $min_age_days+ days old)"
       continue
     fi
     [ "$pick" = "$available" ] || log_skip "held: $id $available (taking $pick)"
     run winget.exe upgrade --id "$id" --exact --source winget --version "$pick" \
-      --accept-source-agreements --accept-package-agreements </dev/null || rc=1
+      --accept-source-agreements --accept-package-agreements </dev/null \
+      || { log_manual "winget failed: $id ($pick)"; rc=1; }
   done < <(winget_upgradable)
   return "$rc"
 }
 
 step_winget() {
   have winget.exe || { log_skip "winget.exe not found"; return 0; }
-  run winget.exe pin add --id Microsoft.WSL --exact --source winget --accept-source-agreements || return 1
+  run winget.exe pin add --id Microsoft.WSL --exact --source winget --accept-source-agreements </dev/null || return 1
   local ahk='/mnt/c/Program Files/AutoHotkey/v2/AutoHotkey64.exe' ahk_before rc=0
   ahk_before="$(stat -c '%Y %s' "$ahk" 2>/dev/null)"
   if [ "$min_age_days" -eq 0 ]; then
