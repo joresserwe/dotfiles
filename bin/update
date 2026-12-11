@@ -59,7 +59,23 @@ step_os() {
 
 step_brew() {
   have brew || { log_skip "brew not found"; return 0; }
-  run brew update && run brew upgrade && run brew autoremove && run brew cleanup
+  local rd_plist='/Applications/RustDesk.app/Contents/Info.plist' rd_before="" rd_after="" rc=0
+  if [ "$(detect_os)" = darwin ] && [ -f "$rd_plist" ]; then
+    rd_before="$(defaults read "$rd_plist" CFBundleShortVersionString 2>/dev/null || true)"
+  fi
+  run brew update && run brew upgrade && run brew autoremove && run brew cleanup || rc=$?
+  if [ -z "$dry" ] && [ "$(detect_os)" = darwin ] && [ -f "$rd_plist" ]; then
+    rd_after="$(defaults read "$rd_plist" CFBundleShortVersionString 2>/dev/null || true)"
+    # Homebrew cask quits RustDesk cleanly (exit 0) on upgrade, so launchd's
+    # SuccessfulExit=false agent stays stopped and the root daemon keeps running old code.
+    if [ -n "$rd_before" ] && [ -n "$rd_after" ] && [ "$rd_after" != "$rd_before" ]; then
+      log_manual "RustDesk upgraded ($rd_before → $rd_after) — run: rustdesk-restart"
+    elif [ -f /Library/LaunchAgents/com.carriez.RustDesk_server.plist ] \
+      && ! launchctl print "gui/$(id -u)/com.carriez.RustDesk_server" 2>/dev/null | grep -q 'state = running'; then
+      log_manual "RustDesk background server is not running — run: rustdesk-restart"
+    fi
+  fi
+  return "$rc"
 }
 
 step_mise() {

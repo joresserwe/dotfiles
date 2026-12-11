@@ -294,6 +294,37 @@ if [[ $OSTYPE == darwin* ]]; then
   else
     unfunction _mac_care 2>/dev/null || true
   fi
+
+  rustdesk-restart() {
+    local domain="gui/$(id -u)"
+    local svc_plist=/Library/LaunchDaemons/com.carriez.RustDesk_service.plist
+    local agt_plist=/Library/LaunchAgents/com.carriez.RustDesk_server.plist
+
+    if [[ ! -f "$svc_plist" || ! -f "$agt_plist" ]]; then
+      printf 'rustdesk-restart: missing plist (%s or %s)\n' "$svc_plist" "$agt_plist" >&2
+      return 1
+    fi
+
+    # Quit the GUI app first so it releases /tmp/RustDesk-$UID/ipc before --server starts.
+    if pgrep -fx '/Applications/RustDesk.app/Contents/MacOS/RustDesk' >/dev/null 2>&1; then
+      osascript -e 'tell application "RustDesk" to quit' >/dev/null 2>&1 || true
+      sleep 1
+    fi
+
+    sudo launchctl enable system/com.carriez.RustDesk_service || return 1
+    if launchctl print system/com.carriez.RustDesk_service >/dev/null 2>&1; then
+      sudo launchctl kickstart -k system/com.carriez.RustDesk_service || return 1
+    else
+      sudo launchctl bootstrap system "$svc_plist" || return 1
+    fi
+
+    launchctl enable "$domain/com.carriez.RustDesk_server" || return 1
+    if launchctl print "$domain/com.carriez.RustDesk_server" >/dev/null 2>&1; then
+      launchctl kickstart -k "$domain/com.carriez.RustDesk_server" || return 1
+    else
+      launchctl bootstrap "$domain" "$agt_plist" || return 1
+    fi
+  }
 fi
 
 if [[ $OSTYPE == darwin* || -n "$WSL_DISTRO_NAME" || -n "$WSL_INTEROP" ]]; then
