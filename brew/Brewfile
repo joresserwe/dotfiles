@@ -133,6 +133,7 @@ if OS.mac?
   cask "font-hack-nerd-font"
   # Nerd Font patched version of 0xProto
   cask "font-0xproto-nerd-font"
+  cask "font-pretendard"
   cask "font-sarasa-gothic"
   cask "font-codicon"
   # Sans-serif variant of "San Francisco" by Apple
