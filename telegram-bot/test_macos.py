@@ -164,6 +164,28 @@ class MacCommands(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("--resume", argv2)
                 self.assertEqual(argv2[argv2.index("--resume") + 1], "conv-123")
 
+                reply_payload = {
+                    "update_id": 3,
+                    "message": {
+                        "message_id": 4,
+                        "date": 2,
+                        "text": "이거 무슨 뜻이야?",
+                        "from": {"id": 42, "is_bot": False, "first_name": "Test"},
+                        "chat": {"id": 42, "type": "private"},
+                        "reply_to_message": {
+                            "message_id": 1,
+                            "date": 1,
+                            "text": "🛡 guard 알림 내용",
+                            "from": {"id": 10, "is_bot": True, "first_name": "Bot"},
+                            "chat": {"id": 42, "type": "private"},
+                        },
+                    },
+                }
+                await self.app.process_update(Update.de_json(reply_payload, self.app.bot))
+                argv3, _ = seen[-1]
+                self.assertIn("🛡 guard 알림 내용", argv3[-1])
+                self.assertIn("이거 무슨 뜻이야?", argv3[-1])
+
             async def failing_run(*argv, **kwargs):
                 return 1, json.dumps({"conversation_id": "", "status": "ERROR", "error": "boom"}).encode(), b""
 

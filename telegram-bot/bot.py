@@ -791,7 +791,15 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(f"📥 {windows_to_display(dest)}")
 
 
+def with_reply_context(msg, prompt: str) -> str:
+    quoted = msg and msg.reply_to_message and (msg.reply_to_message.text or msg.reply_to_message.caption)
+    if not quoted:
+        return prompt
+    return f"[답장한 이전 메시지]\n{quoted}\n\n[사용자 메시지]\n{prompt}"
+
+
 async def ask_agy(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prompt: str) -> None:
+    prompt = with_reply_context(update.effective_message, prompt)
     typing = asyncio.create_task(keep_typing(update, ctx))
     try:
         async with agy_lock:
