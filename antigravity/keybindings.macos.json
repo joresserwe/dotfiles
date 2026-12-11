@@ -1,0 +1,6 @@
+{
+  "prompt.submit_alternate": ["ctrl+m"],
+  "swarm.board": ["ctrl+s"],
+  "swarm.dismiss": ["ctrl+x"],
+  "subagent.jump_to_waiting": ["ctrl+f"]
+}
