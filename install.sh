@@ -513,6 +513,27 @@ else
 	launchctl bootstrap "gui/$(id -u)" "$sessions_plist" \
 		|| log_manual "aerospace: session picker agent failed to load — re-run this script"
 fi
+rd_clip_rebuilt=0
+if [ ! -x "$HOME/.local/bin/rustdesk-clipboard" ] \
+	|| [ "$DOTFILES_PATH/rustdesk-clipboard/clipboard.swift" -nt "$HOME/.local/bin/rustdesk-clipboard" ]; then
+	/usr/bin/swiftc -O "$DOTFILES_PATH/rustdesk-clipboard/clipboard.swift" -o "$HOME/.local/bin/rustdesk-clipboard.tmp" || exit 1
+	mv -f "$HOME/.local/bin/rustdesk-clipboard.tmp" "$HOME/.local/bin/rustdesk-clipboard"
+	rd_clip_rebuilt=1
+fi
+rd_clip_label=com.dotfiles.rustdesk-clipboard
+rd_clip_plist="$HOME/Library/LaunchAgents/$rd_clip_label.plist"
+if ! cmp -s "$DOTFILES_PATH/rustdesk-clipboard/$rd_clip_label.plist" "$rd_clip_plist"; then
+	launchctl bootout "gui/$(id -u)/$rd_clip_label" 2>/dev/null || true
+	install -m 644 "$DOTFILES_PATH/rustdesk-clipboard/$rd_clip_label.plist" "$rd_clip_plist"
+fi
+if launchctl print "gui/$(id -u)/$rd_clip_label" >/dev/null 2>&1; then
+	if [ "$rd_clip_rebuilt" = 1 ]; then
+		launchctl kickstart -k "gui/$(id -u)/$rd_clip_label"
+	fi
+else
+	launchctl bootstrap "gui/$(id -u)" "$rd_clip_plist" \
+		|| log_manual "rustdesk-clipboard: agent failed to load — re-run this script"
+fi
 create_link "$DOTFILES_PATH/aerospace/yazi-pick/yazi-pick" "$HOME/.local/bin/yazi-pick"
 create_link "$DOTFILES_PATH/bin/term-spawn" "$HOME/.local/bin/term-spawn"
 create_link "$DOTFILES_PATH/bin/diskhogs" "$HOME/.local/bin/diskhogs"
