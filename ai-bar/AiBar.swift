@@ -108,6 +108,7 @@ final class UsageCollector {
     private let workQueue = DispatchQueue(label: "com.dotfiles.ai-bar.collector", attributes: .concurrent)
     private let lock = NSLock()
     private var isFetching = false
+    private var pendingRefresh = false
 
     init() {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -137,23 +138,26 @@ final class UsageCollector {
         }
     }
 
-    func loadCachedProviders() -> (providers: [ProviderQuota], lastRefreshAt: String?) {
+    func loadCachedProviders(enabled: [String: Bool]) -> (providers: [ProviderQuota], lastRefreshAt: String?) {
         if let data = try? Data(contentsOf: cacheURL),
            let cached = try? JSONDecoder().decode(CachedPayload.self, from: data) {
             let map = Dictionary(uniqueKeysWithValues: cached.providers.map { ($0.id, $0) })
             let ordered = Self.providerOrder.map { spec -> ProviderQuota in
+                let isOn = enabled[spec.id] ?? spec.defaultEnabled
                 if var item = map[spec.id] {
                     item.loading = false
+                    if !isOn { item.error = nil }
                     return item
                 }
                 return ProviderQuota(id: spec.id, name: spec.name, short: spec.short,
-                                     plan: nil, h5: nil, d7: nil, updatedAt: nil, error: nil, loading: true)
+                                     plan: nil, h5: nil, d7: nil, updatedAt: nil, error: nil, loading: isOn)
             }
             return (ordered, cached.lastRefreshAt)
         }
-        let initial = Self.providerOrder.map {
-            ProviderQuota(id: $0.id, name: $0.name, short: $0.short,
-                          plan: nil, h5: nil, d7: nil, updatedAt: nil, error: nil, loading: true)
+        let initial = Self.providerOrder.map { spec -> ProviderQuota in
+            let isOn = enabled[spec.id] ?? spec.defaultEnabled
+            return ProviderQuota(id: spec.id, name: spec.name, short: spec.short,
+                                 plan: nil, h5: nil, d7: nil, updatedAt: nil, error: nil, loading: isOn)
         }
         return (initial, nil)
     }
@@ -194,22 +198,39 @@ final class UsageCollector {
 
     func refreshAll(
         existing: [ProviderQuota],
+        enabled: [String: Bool],
         onPartial: @escaping (ProviderQuota) -> Void,
-        onComplete: @escaping (String) -> Void
+        onComplete: @escaping (String, Bool) -> Void
     ) {
         lock.lock()
         if isFetching {
+            pendingRefresh = true
             lock.unlock()
             return
         }
         isFetching = true
+        pendingRefresh = false
         lock.unlock()
 
         let existingMap = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+        let activeSpecs = Self.providerOrder.filter { enabled[$0.id] ?? $0.defaultEnabled }
+
+        if activeSpecs.isEmpty {
+            lock.lock()
+            let rerun = pendingRefresh
+            isFetching = false
+            pendingRefresh = false
+            lock.unlock()
+            DispatchQueue.main.async {
+                onComplete(ISO8601DateFormatter().string(from: Date()), rerun)
+            }
+            return
+        }
+
         let group = DispatchGroup()
         let binary = resolveBinary()
 
-        for spec in Self.providerOrder {
+        for spec in activeSpecs {
             group.enter()
             workQueue.async { [weak self] in
                 defer { group.leave() }
@@ -234,10 +255,15 @@ final class UsageCollector {
         }
 
         group.notify(queue: .main) { [weak self] in
-            self?.lock.lock()
-            self?.isFetching = false
-            self?.lock.unlock()
-            onComplete(ISO8601DateFormatter().string(from: Date()))
+            var rerun = false
+            if let self {
+                self.lock.lock()
+                rerun = self.pendingRefresh
+                self.isFetching = false
+                self.pendingRefresh = false
+                self.lock.unlock()
+            }
+            onComplete(ISO8601DateFormatter().string(from: Date()), rerun)
         }
     }
 
@@ -542,8 +568,8 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         self.options = options
         self.scheme = FileScheme(options)
         super.init()
-        let cached = collector.loadCachedProviders()
         let settings = collector.loadSettings()
+        let cached = collector.loadCachedProviders(enabled: settings.enabled)
         self.state = AiState(
             providers: cached.providers,
             settings: settings,
@@ -637,10 +663,12 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 
     func triggerRefresh() {
+        let enabled = state.settings.enabled
         state.refreshing = true
         pushState()
         collector.refreshAll(
             existing: state.providers,
+            enabled: enabled,
             onPartial: { [weak self] updated in
                 guard let self else { return }
                 if let idx = self.state.providers.firstIndex(where: { $0.id == updated.id }) {
@@ -648,13 +676,16 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                 }
                 self.pushState()
             },
-            onComplete: { [weak self] ts in
+            onComplete: { [weak self] ts, rerun in
                 guard let self else { return }
                 self.state.refreshing = false
                 self.state.lastRefreshAt = ts
                 self.lastRefreshDate = Date()
                 self.collector.saveCache(providers: self.state.providers, lastRefreshAt: ts)
                 self.pushState()
+                if rerun {
+                    self.triggerRefresh()
+                }
             }
         )
     }
@@ -787,15 +818,31 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             let h = max(180, ceil(number("height")))
             place(panel, size: NSSize(width: w, height: h))
         case "updateSettings":
+            var shouldRefresh = false
             if let style = body["style"] as? String { state.settings.style = style }
             if let showReset = body["showReset"] as? Bool { state.settings.showReset = showReset }
             if let showUsed = body["showUsed"] as? Bool { state.settings.showUsed = showUsed }
             if let providerId = body["toggleProvider"] as? String,
                let on = body["on"] as? Bool {
+                let wasOn = state.settings.enabled[providerId] ?? (providerId != "kiro")
                 state.settings.enabled[providerId] = on
+                if let idx = state.providers.firstIndex(where: { $0.id == providerId }) {
+                    if !on {
+                        state.providers[idx].error = nil
+                        state.providers[idx].loading = false
+                    } else if !wasOn {
+                        if state.providers[idx].h5 == nil && state.providers[idx].d7 == nil {
+                            state.providers[idx].loading = true
+                        }
+                        shouldRefresh = true
+                    }
+                }
             }
             collector.saveSettings(state.settings)
             pushState()
+            if shouldRefresh {
+                triggerRefresh()
+            }
         case "refresh":
             triggerRefresh()
         case "pin":

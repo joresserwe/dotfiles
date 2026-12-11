@@ -329,9 +329,9 @@
         renderWindowRow(d7Labels(p).long, p.d7, p.id, settings.showUsed),
       ].filter(Boolean).join('');
 
-      const body = rows
+      const body = !on ? '' : (rows
         ? `<div class="windows">${rows}</div>`
-        : `<div class="card-empty">${p.loading ? '사용량 불러오는 중…' : '표시할 사용량 창이 없습니다.'}</div>`;
+        : `<div class="card-empty">${p.loading || state.refreshing ? '사용량 불러오는 중…' : '표시할 사용량 창이 없습니다.'}</div>`);
 
       return `<section class="card ${on ? '' : 'off'}" style="--brand:${brand}">
         <div class="card-head">
@@ -343,7 +343,7 @@
           <input class="card-switch" type="checkbox" switch data-provider="${esc(p.id)}" aria-label="${esc(p.name)} 메뉴바 표시" ${on ? 'checked' : ''} />
         </div>
         ${body}
-        ${p.error ? `<div class="card-err">${esc(p.error)}</div>` : ''}
+        ${on && p.error ? `<div class="card-err">${esc(p.error)}</div>` : ''}
       </section>`;
     }).join('');
 

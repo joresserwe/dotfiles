@@ -16,10 +16,10 @@ from zoneinfo import ZoneInfo
 CLAUDE_SOURCE = "cli" if sys.platform == "darwin" else None
 
 PROVIDER_ORDER = [
-    ("antigravity", "Antigravity", "AGY", None),
-    ("claude", "Claude", "CLD", CLAUDE_SOURCE),
-    ("codex", "Codex", "CDX", None),
-    ("kiro", "Kiro", "KRO", None),
+    ("antigravity", "Antigravity", "AGY", None, True),
+    ("claude", "Claude", "CLD", CLAUDE_SOURCE, True),
+    ("codex", "Codex", "CDX", None, True),
+    ("kiro", "Kiro", "KRO", None, False),
 ]
 
 MONTHS = {
@@ -90,7 +90,7 @@ def make_environment():
 
 
 def fallback(spec, previous, message):
-    pid, name, short, _ = spec
+    pid, name, short = spec[0], spec[1], spec[2]
     prev = previous if isinstance(previous, dict) else {}
     return {
         "id": pid,
@@ -193,7 +193,7 @@ def parse_reset_description(desc, now_dt):
 
 
 def parse_codexbar_json(raw_text, spec, previous):
-    pid, name, short, _ = spec
+    pid, name, short = spec[0], spec[1], spec[2]
     try:
         root = json.loads(raw_text)
     except Exception:
@@ -361,20 +361,38 @@ def load_stdin_cache():
     }
 
 
+def parse_enabled_arg(argv):
+    for i, arg in enumerate(argv):
+        if arg == "--providers" and i + 1 < len(argv):
+            raw = argv[i + 1]
+            return {p.strip() for p in raw.split(",") if p.strip()}
+        if arg.startswith("--providers="):
+            raw = arg.split("=", 1)[1]
+            return {p.strip() for p in raw.split(",") if p.strip()}
+    return {spec[0] for spec in PROVIDER_ORDER if spec[4]}
+
+
 def main():
+    enabled_ids = parse_enabled_arg(sys.argv[1:])
     existing = load_stdin_cache()
-    binary = resolve_binary()
-    env = make_environment()
+    active_specs = [spec for spec in PROVIDER_ORDER if spec[0] in enabled_ids]
 
     results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(PROVIDER_ORDER)) as pool:
-        futures = {
-            pool.submit(fetch_provider, binary, env, spec, existing.get(spec[0])): spec[0]
-            for spec in PROVIDER_ORDER
-        }
-        for fut in concurrent.futures.as_completed(futures):
-            pid = futures[fut]
-            results[pid] = fut.result()
+    for spec in PROVIDER_ORDER:
+        if spec[0] not in enabled_ids:
+            results[spec[0]] = fallback(spec, existing.get(spec[0]), None)
+
+    if active_specs:
+        binary = resolve_binary()
+        env = make_environment()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(active_specs)) as pool:
+            futures = {
+                pool.submit(fetch_provider, binary, env, spec, existing.get(spec[0])): spec[0]
+                for spec in active_specs
+            }
+            for fut in concurrent.futures.as_completed(futures):
+                pid = futures[fut]
+                results[pid] = fut.result()
 
     providers = [results[spec[0]] for spec in PROVIDER_ORDER]
     payload = {

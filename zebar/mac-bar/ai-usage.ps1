@@ -1,14 +1,25 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param(
+    [string]$Providers = ''
+)
+
+$ErrorActionPreference = 'Stop'
 $utf8 = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = $utf8
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $specs = @(
-    @{ id = 'antigravity'; name = 'Antigravity'; short = 'AGY' },
-    @{ id = 'claude';      name = 'Claude';      short = 'CLD' },
-    @{ id = 'codex';       name = 'Codex';       short = 'CDX' },
-    @{ id = 'kiro';        name = 'Kiro';        short = 'KRO' }
+    @{ id = 'antigravity'; name = 'Antigravity'; short = 'AGY'; defaultEnabled = $true },
+    @{ id = 'claude';      name = 'Claude';      short = 'CLD'; defaultEnabled = $true },
+    @{ id = 'codex';       name = 'Codex';       short = 'CDX'; defaultEnabled = $true },
+    @{ id = 'kiro';        name = 'Kiro';        short = 'KRO'; defaultEnabled = $false }
 )
+
+$validIds = @($specs | ForEach-Object { $_.id })
+if ($Providers) {
+    $enabledIds = @($Providers -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and ($_ -in $validIds) } | Select-Object -Unique)
+} else {
+    $enabledIds = @($specs | Where-Object { $_.defaultEnabled } | ForEach-Object { $_.id })
+}
 
 # Keep runtime cache outside $PSScriptRoot so mirror watchers never re-trigger.
 $cacheDir = Join-Path $env:LOCALAPPDATA 'ai-bar'
@@ -295,14 +306,15 @@ function Get-RunningWslDistro {
 $wslById = @{}
 $wslRefreshAt = $null
 $wslOk = $false
-$distro = Get-RunningWslDistro
+$distro = if ($enabledIds.Count -gt 0) { Get-RunningWslDistro } else { $null }
 
 if ($distro -and !$distro.name.Contains('"')) {
     $target = if ($distro.name -match '^[a-zA-Z0-9_.-]+$') { '--distribution ' + $distro.name } else { '--distribution-id ' + $distro.id }
+    $providersArg = $enabledIds -join ','
     $child = $null
     try {
         # Keep stdin open until stdout replies; closing `wsl.exe` stdin early stalls the interop relay.
-        $child = New-WslProcess ('{0} --cd "{1}" --exec python3 -u ai-usage.py' -f $target, $PSScriptRoot)
+        $child = New-WslProcess ('{0} --cd "{1}" --exec python3 -u ai-usage.py --providers {2}' -f $target, $PSScriptRoot, $providersArg)
         $stdinLine = if ($prevCacheJson.Trim()) { ($prevCacheJson -replace '[\r\n]+', ' ') + "`n" } else { "{}`n" }
         $inBytes = $utf8.GetBytes($stdinLine)
         $child.StandardInput.BaseStream.Write($inBytes, 0, $inBytes.Length)
@@ -325,11 +337,25 @@ if ($distro -and !$distro.name.Contains('"')) {
     }
 }
 
-$providers = [Collections.Generic.List[object]]::new()
+$outProviders = [Collections.Generic.List[object]]::new()
 $didLiveFetch = $wslOk
 
 foreach ($spec in $specs) {
     $prev = $prevById[$spec.id]
+    if ($spec.id -notin $enabledIds) {
+        $outProviders.Add([ordered]@{
+            id        = $spec.id
+            name      = $spec.name
+            short     = $spec.short
+            plan      = if ($prev -and $prev.plan) { [string]$prev.plan } else { $null }
+            h5        = if ($prev) { Normalize-Window $prev.h5 } else { $null }
+            d7        = if ($prev) { Normalize-Window $prev.d7 } else { $null }
+            updatedAt = if ($prev -and $prev.updatedAt) { [string]$prev.updatedAt } else { $null }
+            error     = $null
+            loading   = $false
+        })
+        continue
+    }
     $cur = $wslById[$spec.id]
 
     if ($wslOk -and $cur) {
@@ -343,7 +369,7 @@ foreach ($spec in $specs) {
                 $didLiveFetch = $true
             }
         }
-        $providers.Add($item)
+        $outProviders.Add($item)
         continue
     }
 
@@ -351,12 +377,12 @@ foreach ($spec in $specs) {
                 elseif ($spec.id -eq 'codex') { Get-HostCodexUsage $spec $prev }
                 else { $null }
     if ($hostItem) {
-        $providers.Add($hostItem)
+        $outProviders.Add($hostItem)
         $didLiveFetch = $true
         continue
     }
 
-    $providers.Add([ordered]@{
+    $outProviders.Add([ordered]@{
         id        = $spec.id
         name      = $spec.name
         short     = $spec.short
@@ -373,7 +399,7 @@ $nowIso = Format-UtcIso ([DateTimeOffset]::UtcNow)
 $lastRefreshAt = if ($wslRefreshAt) { $wslRefreshAt } elseif ($didLiveFetch -or !$prevRefreshAt) { $nowIso } else { $prevRefreshAt }
 
 $resultObj = [ordered]@{
-    providers     = @($providers)
+    providers     = @($outProviders)
     lastRefreshAt = $lastRefreshAt
 }
 $outJson = ConvertTo-Json -InputObject $resultObj -Depth 10 -Compress

@@ -18,7 +18,7 @@
       "privileges": {
         "shellCommands": [
           { "program": "C:\\Program Files\\AutoHotkey\\v2\\AutoHotkey64.exe", "argsRegex": "^/ErrorStdOut \\.\\\\watch-state\\.ahk (ime|session)-state\\.txt$" },
-          { "program": "powershell.exe", "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\.\\\\ai-usage\\.ps1$" },
+          { "program": "powershell.exe", "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\.\\\\ai-usage\\.ps1(?: -Providers [a-z,]+)?$" },
           { "program": "powershell.exe", "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\.\\\\gpu-usage\\.ps1$" },
           { "program": "powershell.exe", "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\.\\\\task-processes\\.ps1$" },
           { "program": "powershell.exe", "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\.\\\\wallpaper-palette\\.ps1$" }

@@ -262,7 +262,10 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
 
       function triggerWake(onlyIfStale) {
         if (onlyIfStale && !isStaleTimestamp(stateRef.current.lastRefreshAt)) return;
-        if (collecting) return;
+        if (collecting) {
+          if (!onlyIfStale) pendingWake = true;
+          return;
+        }
         if (wakeLeader) wakeLeader();
         else pendingWake = true;
       }
@@ -308,6 +311,16 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
 
       async function collectOnce() {
         if (signal.aborted || !zebar) return;
+        const enabledIds = PROVIDERS
+          .filter(p => readSettings().enabled[p.id] !== false)
+          .map(p => p.id);
+        if (!enabledIds.length) {
+          const providers = stateRef.current.providers.map(p => ({ ...p, error: null, loading: false }));
+          const next = { providers, lastRefreshAt: stateRef.current.lastRefreshAt, refreshing: false };
+          applyState(next);
+          channel?.postMessage({ kind: 'state', ...next });
+          return;
+        }
         collecting = true;
         applyRefreshing(true);
         channel?.postMessage({ kind: 'status', refreshing: true });
@@ -321,7 +334,10 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
         try {
           sampler = await zebar.shellSpawn(
             'powershell.exe',
-            ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', '.\\ai-usage.ps1'],
+            [
+              '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+              '-File', '.\\ai-usage.ps1', '-Providers', enabledIds.join(','),
+            ],
             { cwd },
           );
           if (signal.aborted) return;
@@ -367,9 +383,10 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
           const fallbackErr = timedOut
             ? '조회 시간 초과'
             : (errLines.join(' ').trim().slice(0, 80) || '응답 파싱 실패');
+          const enabledSet = new Set(enabledIds);
           const providers = stateRef.current.providers.map(p => ({
             ...p,
-            error: p.error || fallbackErr,
+            error: enabledSet.has(p.id) ? (p.error || fallbackErr) : null,
             loading: false,
           }));
           const next = { providers, lastRefreshAt: stateRef.current.lastRefreshAt, refreshing: false };
@@ -872,21 +889,25 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
                           role="switch"
                           className="ai-switch ai-card-switch"
                           checked={on}
-                          onChange={e => onUpdateSettings({ enabled: { [p.id]: e.target.checked } })}
+                          onChange={e => {
+                            const nextOn = e.target.checked;
+                            onUpdateSettings({ enabled: { [p.id]: nextOn } });
+                            if (nextOn) onRefresh();
+                          }}
                         />
                       </label>
                     </div>
-                    {hasWindows ? (
+                    {on && (hasWindows ? (
                       <div className="ai-windows">
                         {p.h5 && <WindowRow label="5시간" win={p.h5} color={color} showUsed={settings.showUsed} />}
                         {p.d7 && <WindowRow label={d7Labels(p).long} win={p.d7} color={color} showUsed={settings.showUsed} />}
                       </div>
                     ) : (
                       <div className="ai-card-empty">
-                        {p.loading ? '사용량 불러오는 중…' : '표시할 사용량 창이 없습니다.'}
+                        {p.loading || refreshing ? '사용량 불러오는 중…' : '표시할 사용량 창이 없습니다.'}
                       </div>
-                    )}
-                    {p.error && <div className="ai-card-err">{p.error}</div>}
+                    ))}
+                    {on && p.error && <div className="ai-card-err">{p.error}</div>}
                   </section>
                 );
               })}
