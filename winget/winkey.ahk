@@ -1136,6 +1136,9 @@ SessionTriggerUp(key) {
 #HotIf
 
 global glazePausedByUs := false
+; wm-toggle-pause has no absolute form, so a pause left over from a killed
+; instance would invert every later toggle.
+Run(A_ComSpec ' /c "' GLAZE_CLI ' query paused | findstr "data.:true" && ' GLAZE_CLI ' command wm-toggle-pause"', , "Hide")
 SyncGlazePause() {
     global glazePausedByUs
     want := (VmActive() && RawF13()) ? 1 : 0
