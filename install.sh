@@ -637,6 +637,7 @@ if app_enabled antigravity; then
 	echo "Configuring Antigravity CLI (agy)..."
 	install_antigravity \
 		|| log_manual "agy: install or settings merge failed — re-run this script"
+	create_link "$DOTFILES_PATH/antigravity/keybindings.macos.json" "$HOME/.gemini/antigravity-cli/keybindings.json"
 fi
 
 # -----------------------------------------------------------------------------------------------
