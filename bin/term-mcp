@@ -103,6 +103,86 @@ def summarize_lines(text, max_lines=4, max_line_len=140):
     return non_empty[-max_lines:]
 
 
+VERSION_COMM_RE = re.compile(r'^\d+\.\d+(?:\.\d+)?$')
+TMUX_STYLE_RE = re.compile(r'#\[[^\]]*\]')
+
+
+def resolve_proc_comm(pid, comm):
+    base = os.path.basename((comm or '').strip())
+    if not base or VERSION_COMM_RE.match(base):
+        try:
+            raw = Path(f'/proc/{pid}/cmdline').read_bytes()
+            if raw:
+                arg0 = os.path.basename(raw.split(b'\x00', 1)[0].decode('utf-8', errors='replace').strip())
+                if arg0 and not VERSION_COMM_RE.match(arg0):
+                    return arg0
+        except OSError:
+            pass
+        try:
+            exe = os.readlink(f'/proc/{pid}/exe')
+            if '/claude/versions/' in exe:
+                return 'claude'
+        except OSError:
+            pass
+    return base
+
+
+def normalize_tmux_command(pane_pid, cmd):
+    base = os.path.basename((cmd or '').strip())
+    if not base or not VERSION_COMM_RE.match(base) or not pane_pid:
+        return base
+    resolved = resolve_proc_comm(pane_pid, base)
+    if resolved and not VERSION_COMM_RE.match(resolved) and resolved not in ('zsh', 'bash', 'sh', 'fish'):
+        return resolved
+    queue = [(str(pane_pid), 0)]
+    seen = {str(pane_pid)}
+    while queue:
+        parent_pid, depth = queue.pop(0)
+        if depth >= 2:
+            continue
+        children_path = Path(f'/proc/{parent_pid}/task/{parent_pid}/children')
+        try:
+            tokens = children_path.read_text(encoding='utf-8', errors='replace').split()
+        except OSError:
+            continue
+        for token in tokens:
+            if token in seen or not token.isdigit():
+                continue
+            seen.add(token)
+            cpid = int(token)
+            try:
+                child_comm = os.path.basename(
+                    Path(f'/proc/{cpid}/comm').read_text(encoding='utf-8', errors='replace').strip()
+                )
+            except OSError:
+                continue
+            if child_comm == base or VERSION_COMM_RE.match(child_comm):
+                cresolved = resolve_proc_comm(cpid, child_comm)
+                if cresolved and not VERSION_COMM_RE.match(cresolved):
+                    return cresolved
+            if depth + 1 < 2:
+                queue.append((cpid, depth + 1))
+    return base
+
+
+def normalize_tmux_cc_state(raw):
+    val = (raw or '').strip()
+    if not val:
+        return ''
+    low = val.lower()
+    if '#1e66f5' in low:
+        return 'working'
+    if '#40a02b' in low:
+        return 'done'
+    if '#d20f39' in low:
+        return 'attention'
+    stripped = TMUX_STYLE_RE.sub('', val).strip()
+    cleaned = ''.join(ch for ch in stripped if not (0xE000 <= ord(ch) <= 0xF8FF or ord(ch) >= 0xF0000)).strip()
+    if cleaned == '!':
+        return 'attention'
+    return cleaned
+
+
 def proc_parent_and_comm(pid):
     proc_comm = Path(f'/proc/{pid}/comm')
     proc_status = Path(f'/proc/{pid}/status')
@@ -114,7 +194,7 @@ def proc_parent_and_comm(pid):
                 if line.startswith('PPid:'):
                     ppid = int(line.split(':', 1)[1].strip())
                     break
-            return ppid, os.path.basename(comm)
+            return ppid, resolve_proc_comm(pid, comm)
         except Exception:
             pass
     try:
@@ -129,7 +209,7 @@ def proc_parent_and_comm(pid):
         parts = out.split(None, 1)
         if len(parts) < 2:
             return 0, ''
-        return int(parts[0]), os.path.basename(parts[1].strip())
+        return int(parts[0]), resolve_proc_comm(pid, parts[1].strip())
     except Exception:
         return 0, ''
 
@@ -306,6 +386,7 @@ def query_tmux_panes():
         parts = line.split('\t')
         while len(parts) < 24:
             parts.append('')
+        pane_pid = int(parts[9] or '0')
         panes.append(
             {
                 'session_name': parts[0],
@@ -317,13 +398,13 @@ def query_tmux_panes():
                 'pane_id': parts[6],
                 'pane_index': int(parts[7] or '0'),
                 'pane_active': parts[8] == '1',
-                'pane_pid': int(parts[9] or '0'),
+                'pane_pid': pane_pid,
                 'columns': int(parts[10] or '0'),
                 'lines': int(parts[11] or '0'),
                 'cwd': parts[12],
-                'command': parts[13],
+                'command': normalize_tmux_command(pane_pid, parts[13]),
                 'title': parts[14],
-                'cc_state': parts[15],
+                'cc_state': normalize_tmux_cc_state(parts[15]),
                 'mcp_managed': parts[16] == '1',
                 'mcp_slot': parts[17],
                 'mcp_yazi_id': parts[18],
@@ -364,7 +445,14 @@ def window_has_yazi(window_or_pane, backend):
         cmdline = window_or_pane.get('cmdline') or []
         return bool(cmdline and os.path.basename(cmdline[0]) == 'yazi')
     cmd = (window_or_pane.get('command') or '').strip()
-    return os.path.basename(cmd) == 'yazi'
+    if os.path.basename(cmd) == 'yazi':
+        return True
+    pane_pid = int(window_or_pane.get('pane_pid') or 0)
+    if pane_pid > 0:
+        _, root_comm = proc_parent_and_comm(pane_pid)
+        if root_comm == 'yazi':
+            return True
+    return False
 
 
 def resolve_kitty_context(agent_hint=None, cwd_hint=None, socket_uri=None):
@@ -854,13 +942,15 @@ def select_target_window(ctx, tab=None, window_id=None, slot=None, neighbor=None
             raise RuntimeError(f'No split neighbor pane in current tmux window {src["window_index"]}')
         directional = []
         for p in same_win:
-            if ndir == 'right' and p['left'] >= src['right']:
+            v_overlap = min(p['bottom'], src['bottom']) >= max(p['top'], src['top'])
+            h_overlap = min(p['right'], src['right']) >= max(p['left'], src['left'])
+            if ndir == 'right' and v_overlap and p['left'] >= src['right']:
                 directional.append((p['left'] - src['right'], abs(p['top'] - src['top']), p))
-            elif ndir == 'left' and p['right'] <= src['left']:
+            elif ndir == 'left' and v_overlap and p['right'] <= src['left']:
                 directional.append((src['left'] - p['right'], abs(p['top'] - src['top']), p))
-            elif ndir == 'down' and p['top'] >= src['bottom']:
+            elif ndir == 'down' and h_overlap and p['top'] >= src['bottom']:
                 directional.append((p['top'] - src['bottom'], abs(p['left'] - src['left']), p))
-            elif ndir == 'up' and p['bottom'] <= src['top']:
+            elif ndir == 'up' and h_overlap and p['bottom'] <= src['top']:
                 directional.append((src['top'] - p['bottom'], abs(p['left'] - src['left']), p))
         if directional:
             directional.sort(key=lambda item: (item[0], item[1]))
@@ -872,7 +962,9 @@ def select_target_window(ctx, tab=None, window_id=None, slot=None, neighbor=None
         want_idx = int(tab)
         candidates = [p for p in panes if p['session_name'] == cur_sess and p['window_index'] == want_idx]
         if not candidates:
-            raise RuntimeError(f'Tmux window #{want_idx} not found in session "{cur_sess}"')
+            open_idxs = sorted({p['window_index'] for p in panes if p['session_name'] == cur_sess})
+            hint = f' (open windows: {", ".join(str(i) for i in open_idxs)})' if open_idxs else ''
+            raise RuntimeError(f'Tmux window #{want_idx} not found in session "{cur_sess}"{hint}')
         if pane_index is not None:
             for p in candidates:
                 if p['pane_index'] == int(pane_index):
@@ -1146,6 +1238,8 @@ def launch_in_terminal(ctx, argv, cwd, target='tab', title=None, slot=None, focu
 
     for k, v in vars_map.items():
         run_tmux(['set', '-p', '-t', new_pane_id, f'@{k}', v], timeout=2.0, check=False)
+    if title and kind != 'tab':
+        run_tmux(['select-pane', '-t', new_pane_id, '-T', str(title)], timeout=2.0, check=False)
 
     time.sleep(0.1)
     alive_panes = query_tmux_panes()
@@ -1179,8 +1273,11 @@ def focus_existing_window(ctx, wid, title=None, is_tab=True):
             run_kitten(uri, ['set-tab-title', '--match', f'id:{wid}', str(title)], timeout=2.0, check=False)
         run_kitten(uri, ['focus-window', '--match', f'id:{wid}'], timeout=2.0, check=False)
     else:
-        if title and is_tab:
-            run_tmux(['rename-window', '-t', str(wid), str(title)], timeout=2.0, check=False)
+        if title:
+            if is_tab:
+                run_tmux(['rename-window', '-t', str(wid), str(title)], timeout=2.0, check=False)
+            else:
+                run_tmux(['select-pane', '-t', str(wid), '-T', str(title)], timeout=2.0, check=False)
         run_tmux(['select-window', '-t', str(wid)], timeout=2.0, check=False)
         run_tmux(['select-pane', '-t', str(wid)], timeout=2.0, check=False)
 
@@ -1195,6 +1292,8 @@ def update_existing_title(ctx, wid, title, is_tab=True):
             run_kitten(ctx['socket_uri'], ['set-window-title', '--match', f'id:{wid}', str(title)], timeout=2.0, check=False)
     elif is_tab:
         run_tmux(['rename-window', '-t', str(wid), str(title)], timeout=2.0, check=False)
+    else:
+        run_tmux(['select-pane', '-t', str(wid), '-T', str(title)], timeout=2.0, check=False)
 
 
 def yazi_shared_env():
@@ -1205,7 +1304,7 @@ def yazi_shared_env():
     else:
         default_runtime = f'/run/user/{os.getuid()}'
     runtime_dir = os.environ.get('XDG_RUNTIME_DIR') or (default_runtime if os.path.isdir(default_runtime) else (os.environ.get('TMPDIR') or '/tmp'))
-    return {
+    env = {
         'LANG': os.environ.get('LANG') or 'en_US.UTF-8',
         'PATH': os.environ.get('PATH') or '',
         'XDG_CONFIG_HOME': os.environ.get('XDG_CONFIG_HOME') or os.path.join(home, '.config'),
@@ -1214,6 +1313,11 @@ def yazi_shared_env():
         'XDG_CACHE_HOME': os.environ.get('XDG_CACHE_HOME') or os.path.join(home, '.cache'),
         'XDG_RUNTIME_DIR': runtime_dir,
     }
+    for passthrough_key in ('COLORTERM', 'WT_SESSION', 'WT_PROFILE_ID'):
+        val = os.environ.get(passthrough_key)
+        if val:
+            env[passthrough_key] = val
+    return env
 
 
 def tool_yazi_open(ctx, path, slot='preview', target=None, title=None, focus=False, reuse=True, bias=None):
