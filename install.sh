@@ -120,7 +120,7 @@ echo "brew install..."
 brew trust --formula arl/arl/gitmux 2>/dev/null || true
 brew trust --formula felixkratz/formulae/borders 2>/dev/null || true
 brew trust --cask nikitabobko/tap/aerospace 2>/dev/null || true
-launch_apps=(Karabiner-Elements AeroSpace AltTab Comet "Google Chrome" Raycast "Scroll Reverser" "Hidden Bar" RunCatNeo macshot RustDesk Bitwarden)
+launch_apps=(Karabiner-Elements AeroSpace AltTab Comet "Google Chrome" Raycast "Scroll Reverser" "Hidden Bar" macshot RustDesk Bitwarden)
 new_apps=()
 for app in "${launch_apps[@]}"; do
 	[[ -d "/Applications/$app.app" ]] || new_apps+=("$app")
@@ -289,10 +289,10 @@ hiddenbar_prefs="$HOME/Library/Preferences/com.dwarvesv.minimalbar"
 # pinnedSections: 1 = hidden behind the arrow, 0 = always shown
 hiddenbar_pins=()
 for pin in \
-	app.simpledisplay:1 bobko.aerospace:0 com.apple.TextInputMenuAgent:0 com.apple.UIKitSystemApp:0 \
+	app.simpledisplay:1 bobko.aerospace:0 com.apple.TextInputMenuAgent:1 com.apple.UIKitSystemApp:0 \
 	com.apple.chronod:0 com.apple.controlcenter:1 com.apple.photolibraryd:0 com.apple.sharingd:0 \
-	com.apple.universalcontrol:0 com.bitwarden.desktop:1 com.carriez.rustdesk:0 com.dotfiles.market-bar:0 \
-	com.dotfiles.usage-bar:0 com.kyome.Neo.RunCat:0 com.lwouis.alt-tab-macos:1 com.macpaw.CleanMyMac5.Menu:1 \
+	com.apple.universalcontrol:0 com.bitwarden.desktop:1 com.carriez.rustdesk:0 com.dotfiles.ai-bar:0 com.dotfiles.market-bar:0 \
+	com.dotfiles.runner-bar:0 com.dotfiles.usage-bar:0 com.lwouis.alt-tab-macos:1 com.macpaw.CleanMyMac5.Menu:1 \
 	com.microsoft.OneDrive-mac:1 com.objective-see.lulu.app:1 com.p5sys.jump.connect:1 \
 	com.pilotmoon.scroll-reverser:1 com.raycast.macos:1 com.sw33tlie.macshot.macshot:1 \
 	ru.keepcoder.Telegram:1 sandimax.Wallper:1; do
@@ -311,8 +311,15 @@ defaults write com.pilotmoon.scroll-reverser InvertScrollingOn -int 1
 
 sh "$DOTFILES_PATH/usage-bar/setup.sh" install \
 	|| log_manual "usage bar: install failed; run sh \"$DOTFILES_PATH/usage-bar/setup.sh\" install"
+sh "$DOTFILES_PATH/ai-bar/setup.sh" install \
+	|| log_manual "ai bar: install failed; run sh \"$DOTFILES_PATH/ai-bar/setup.sh\" install"
+sh "$DOTFILES_PATH/runner-bar/setup.sh" install \
+	|| log_manual "runner bar: install failed; run sh \"$DOTFILES_PATH/runner-bar/setup.sh\" install"
 
 defaults write com.apple.Siri StatusMenuVisible -bool false
+defaults write com.apple.TextInputMenu visible -bool false
+defaults -currentHost write -globalDomain NSStatusItemSpacing -int 6
+defaults -currentHost write -globalDomain NSStatusItemSelectionPadding -int 4
 defaults -currentHost write com.apple.Spotlight MenuItemHidden -bool true
 defaults -currentHost write com.apple.controlcenter Siri -int 8
 defaults -currentHost write com.apple.controlcenter Spotlight -int 8
@@ -324,7 +331,7 @@ defaults write com.lwouis.alt-tab-macos holdShortcut \
 	'<dict><key>secureData</key><data>YnBsaXN0MDDUAQIDBAUGBwpYJHZlcnNpb25ZJGFyY2hpdmVyVCR0b3BYJG9iamVjdHMSAAGGoF8QD05TS2V5ZWRBcmNoaXZlctEICVRyb290gAGlCwwZGhtVJG51bGzWDQ4PEBESExQVFBcUXW1vZGlmaWVyRmxhZ3NfEBtjaGFyYWN0ZXJzSWdub3JpbmdNb2RpZmllcnNWJGNsYXNzWmNoYXJhY3RlcnNXa2V5Q29kZVd2ZXJzaW9ugAOAAIAEgACAAoAAEf//EgAQAADSHB0eH1okY2xhc3NuYW1lWCRjbGFzc2VzWlNSU2hvcnRjdXSiHiBYTlNPYmplY3QIERokKTI3SUxRU1lfbHqYn6qyury+wMLExsnO097n8vUAAAAAAAABAQAAAAAAAAAhAAAAAAAAAAAAAAAAAAAA/g==</data><key>string</key><string>⌘</string></dict>'
 defaults write bobko.aerospace displayStyle -string squares
 # MenuBarAgent and ControlCenter keep showing hidden items until restarted.
-killall ControlCenter MenuBarAgent 2>/dev/null || true
+killall ControlCenter MenuBarAgent TextInputMenuAgent 2>/dev/null || true
 if (( ${new_apps[(Ie)RustDesk]} )); then
 	add_manual "RustDesk: System Settings > Menu Bar > turn off RustDesk under Allow in the Menu Bar"
 fi

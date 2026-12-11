@@ -1,9 +1,9 @@
 html, body, #root { background: transparent; }
 
 .view-bar body { overflow: hidden; }
-.view-bar .mb-bar { display: inline-flex; align-items: center; height: 22px; padding: 0; }
+.view-bar .mb-bar { display: inline-flex; align-items: center; height: 22px; padding: 0 6px; }
 .view-bar .stat.market { height: 22px; padding: 0; background: transparent !important; }
-.view-bar .stat.market.divider-left { margin-left: 0; padding-left: 2px; }
+.view-bar .stat.market.divider-left { margin-left: 0; padding-left: 0; }
 .view-bar .stat.market.divider-left::before { display: none; }
 
 .light {
@@ -20,7 +20,7 @@ html, body, #root { background: transparent; }
 
 .view-bar { --fg-faint: rgba(255, 255, 255, 0.25); }
 .light.view-bar { --fg-faint: rgba(0, 0, 0, 0.18); }
-.view-bar .stat.market { gap: 9px; color: var(--fg); }
+.view-bar .stat.market { gap: 6px; color: var(--fg); }
 
 .view-bar .mk-badges { gap: 1px; font-size: 9.5px; }
 .view-bar .mk-badges > span { align-items: center; justify-content: flex-start; gap: 4px; height: 10.5px; }

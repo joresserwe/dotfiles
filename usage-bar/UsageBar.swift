@@ -571,14 +571,15 @@ final class Controller: NSObject, NSApplicationDelegate {
         }
         let ring: CGFloat = 18
         let column = meters.map { max($0.name.size().width, $0.value.size().width) }.max() ?? 0
-        let slot = ceil(ring + 4 + column)
-        let gap: CGFloat = 8
-        let width = slot * CGFloat(meters.count) + gap * CGFloat(meters.count - 1)
+        let slot = ceil(ring + 3 + column)
+        let gap: CGFloat = 5
+        let pad: CGFloat = 6
+        let width = pad * 2 + slot * CGFloat(meters.count) + gap * CGFloat(meters.count - 1)
         let image = NSImage(size: NSSize(width: width, height: 22), flipped: true) { [caption, digits] _ in
             let top = 2 + digits.ascender
             let bottom = 21 + digits.descender
             for (index, meter) in meters.enumerated() {
-                let left = CGFloat(index) * (slot + gap)
+                let left = pad + CGFloat(index) * (slot + gap)
                 let center = NSPoint(x: left + ring / 2, y: 11)
                 let radius = ring / 2 - 1.5
                 let base = NSBezierPath()
@@ -595,7 +596,7 @@ final class Controller: NSObject, NSApplicationDelegate {
                     meter.tone.setStroke()
                     arc.stroke()
                 }
-                let x = left + ring + 4
+                let x = left + ring + 3
                 meter.name.draw(at: NSPoint(x: x, y: top - caption.ascender))
                 meter.value.draw(at: NSPoint(x: x, y: bottom - digits.ascender))
             }

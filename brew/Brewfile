@@ -153,6 +153,7 @@ if OS.mac?
   cask "sf-symbols"
   cask "keyclu"
   cask "hiddenbar"
+  cask "codexbar"
   cask "rustdesk"
   cask "telegram" if dotfiles_apps.include?("telegram")
   cask "bitwarden" if dotfiles_apps.include?("bitwarden")
@@ -177,6 +178,5 @@ if OS.mac?
 
   mas "Microsoft PowerPoint", id: 462062816
   mas "OneDrive", id: 823766827
-  mas "RunCat Neo", id: 6757801838
   mas "Vimari", id: 1480933944
 end
