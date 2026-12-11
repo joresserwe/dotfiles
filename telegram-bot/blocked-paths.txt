@@ -9,10 +9,15 @@ $XDG_CONFIG_HOME/git/credentials
 ~/.password-store
 ~/.claude
 $CLAUDE_CONFIG_DIR
+$XDG_DATA_HOME/claude
+$XDG_DATA_HOME/codex
+~/.codex
 ~/.gemini
 $XDG_DATA_HOME/keyrings
 $XDG_CONFIG_HOME/gh
 $XDG_CONFIG_HOME/Bitwarden CLI
+$XDG_CONFIG_HOME/telegram-bot
+$XDG_STATE_HOME/telegram-bot
 $XDG_STATE_HOME/dotfiles
 win:.ssh
 win:.aws

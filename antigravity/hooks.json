@@ -56,6 +56,18 @@
         "type": "command",
         "command": "python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/bin/agent-mail\" hook agy",
         "timeout": 5
+      },
+      {
+        "type": "command",
+        "command": "bash \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/antigravity/hooks/telegram-long-task.sh\" start",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bash \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/antigravity/hooks/telegram-long-task.sh\" stop",
+        "timeout": 5
       }
     ]
   }

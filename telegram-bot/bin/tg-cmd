@@ -9,7 +9,9 @@ case "$1" in
   status | screenshot | clip | btw | model | new | lock | screenoff | sleep | restart | off | wakemac)
     [ $# -eq 1 ] || die "/$1 takes no arguments" ;;
   volume) [ $# -le 2 ] || die 'usage: tg-cmd volume [<0-100> | +N | -N | mute | unmute | toggle]' ;;
+  quiet) [ $# -le 2 ] || die 'usage: tg-cmd quiet [<HH-HH> | off]' ;;
   v) [ $# -eq 2 ] && [ -n "$2" ] || die 'usage: tg-cmd v "<text>"' ;;
+  to) [ $# -ge 3 ] || die 'usage: tg-cmd to <session> "<message>"' ;;
   *) die "unknown command: $1" ;;
 esac
 

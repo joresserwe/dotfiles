@@ -131,7 +131,11 @@ def proc_info(pid):
         parts = out.split(None, 1)
         if len(parts) < 2:
             return 0, ''
-        return int(parts[0]), os.path.basename(parts[1].strip())
+        raw_comm = parts[1].strip()
+        base = os.path.basename(raw_comm)
+        if '/claude/' in raw_comm.lower() and base[0:1].isdigit():
+            base = 'claude'
+        return int(parts[0]), base
     except Exception:
         return 0, ''
 
@@ -207,9 +211,17 @@ def prune_old(conn, now=None):
 def upsert_session(conn, ident):
     now = time.time()
     existing = conn.execute(
-        'SELECT name, cwd, native_id FROM sessions WHERE session_id = ?',
+        'SELECT session_id, name, cwd, native_id FROM sessions WHERE session_id = ?',
         (ident['session_id'],),
     ).fetchone()
+    if existing is None and ident['native_id'] and not os.environ.get('AGENT_MAIL_SESSION'):
+        by_native = conn.execute(
+            'SELECT session_id, name, cwd, native_id FROM sessions WHERE native_id = ? AND agent = ? ORDER BY updated_at DESC LIMIT 1',
+            (ident['native_id'], ident['agent']),
+        ).fetchone()
+        if by_native is not None:
+            ident = dict(ident, session_id=by_native['session_id'])
+            existing = by_native
     name = ident['name'] or (existing['name'] if existing and existing['name'] else default_alias(ident['agent'], ident['cwd']))
     cwd = ident['cwd'] or (existing['cwd'] if existing else '')
     native_id = ident['native_id'] or (existing['native_id'] if existing else '')

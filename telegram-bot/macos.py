@@ -129,33 +129,3 @@ async def stage_text(run, text, seconds):
     rc, _, _ = await run("/bin/bash", "-c", script, "telegram-bot", str(REPO), str(seconds),
                          stdin=text.encode() + b"\0", timeout=8)
     return rc == 0
-
-
-AGY_WORKSPACE = Path(__file__).resolve().parent / "agy-mac"
-AGY_DENY_SETTINGS = json.dumps({
-    "permissions": {
-        "deny": [
-            "command(*)",
-            "unsandboxed(*)",
-            "read_file(*)",
-            "write_file(*)",
-            "mcp(*)",
-            "read_url(*)",
-            "execute_url(*)",
-            "download_url(*)",
-        ]
-    }
-})
-
-
-def agy_command(prompt, session, model):
-    argv = [
-        "agy", "--output-format", "json", "--agent", "telegram-mac",
-        "--disable-slash-commands", "--settings", AGY_DENY_SETTINGS,
-    ]
-    if session:
-        argv += ["--resume", session]
-    if model:
-        argv += ["--model", model]
-    argv.append(f"-p={prompt}")
-    return argv

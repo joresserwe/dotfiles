@@ -1,33 +1,67 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+import fnmatch
+import json
+import os
+import sys
+from pathlib import Path
 
-die() { printf 'tg-send: %s\n' "$1" >&2; exit 1; }
-[ -n "${TG_OUTBOX:-}" ] && [ -n "${TG_ENV:-}" ] || die "only usable from the Telegram bot"
-[ $# -gt 0 ] || die "usage: tg-send <file>..."
+LIMIT = 50 * 1024 * 1024
 
-mapfile -t blocked_paths < <(jq -r '.blocked.paths[] | ascii_downcase' <<<"$TG_ENV")
-mapfile -t blocked_names < <(jq -r '.blocked.names[] | ascii_downcase' <<<"$TG_ENV")
 
-blocked() {
-  local path="${1,,}" root part name
-  for root in "${blocked_paths[@]}"; do
-    [[ "$path" == "$root" || "$path" == "$root"/* ]] && return 0
-  done
-  IFS=/ read -ra parts <<<"$path"
-  for part in "${parts[@]}"; do
-    for name in "${blocked_names[@]}"; do
-      # shellcheck disable=SC2053
-      [[ "$part" == $name ]] && return 0
-    done
-  done
-  return 1
-}
+def die(msg: str) -> None:
+    print(f"tg-send: {msg}", file=sys.stderr)
+    raise SystemExit(1)
 
-for f in "$@"; do
-  p="$(realpath -e -- "$f" 2>/dev/null)" || die "not found: $f"
-  [ -f "$p" ] || die "not a file: $f"
-  ! blocked "$p" || die "blocked (protected path): $f"
-  [ "$(stat -c %s -- "$p")" -le 52428800 ] || die "over 50MB: $f"
-  printf '%s\n' "$p" >>"$TG_OUTBOX"
-  printf 'queued: %s\n' "$p"
-done
+
+def main() -> int:
+    outbox = os.environ.get("TG_OUTBOX", "")
+    raw_env = os.environ.get("TG_ENV", "")
+    if not outbox or not raw_env:
+        die("only usable from the Telegram bot")
+    if len(sys.argv) < 2:
+        die("usage: tg-send <file>...")
+
+    env = json.loads(raw_env)
+    blocked = env.get("blocked") or {}
+    blocked_roots = []
+    for p in blocked.get("paths") or []:
+        exp = os.path.expanduser(p)
+        for form in (os.path.normpath(exp), os.path.realpath(exp)):
+            low = os.path.normcase(form).rstrip("/")
+            if low not in blocked_roots:
+                blocked_roots.append(low)
+    blocked_names = [n.lower() for n in blocked.get("names") or []]
+
+    def is_blocked(raw: str) -> bool:
+        for form in (os.path.normpath(os.path.abspath(raw)), os.path.realpath(raw)):
+            low = os.path.normcase(form)
+            if any(low == r or low.startswith(r + "/") for r in blocked_roots):
+                return True
+            parts = [part.lower() for part in Path(form).parts]
+            if any(fnmatch.fnmatch(part, pat) for part in parts for pat in blocked_names):
+                return True
+        return False
+
+    queued = []
+    for f in sys.argv[1:]:
+        exp = os.path.expanduser(f)
+        if not os.path.exists(exp):
+            die(f"not found: {f}")
+        real = os.path.realpath(exp)
+        if not os.path.isfile(real):
+            die(f"not a file: {f}")
+        if is_blocked(exp) or is_blocked(real):
+            die(f"blocked (protected path): {f}")
+        if os.path.getsize(real) > LIMIT:
+            die(f"over 50MB: {f}")
+        queued.append(real)
+
+    with open(outbox, "a", encoding="utf-8") as fh:
+        for real in queued:
+            fh.write(real + "\n")
+            print(f"queued: {real}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

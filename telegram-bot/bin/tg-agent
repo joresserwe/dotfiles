@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+SESSIONS = HERE / "sessions.py"
+
+
+def die(msg: str) -> None:
+    print(f"tg-agent: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print("usage:\n  tg-agent list\n  tg-agent send <target> <message>")
+        return 0
+    sub = sys.argv[1]
+    if sub == "list":
+        out = subprocess.check_output([sys.executable, str(SESSIONS), "list"], text=True, timeout=15)
+        items = json.loads(out)
+        if not items:
+            print("no running interactive claude/codex/agy sessions")
+            return 0
+        for s in items:
+            ctrl = s["terminal"]["backend"] if s.get("terminal") else "no-tty"
+            print(f"{s['id']}\t{s['tool']}\t{s['status']}\t{ctrl}\t{s['name']}\t{s['cwd']}")
+            if s.get("prompt"):
+                print(f"  prompt: {s['prompt']}")
+            if s.get("reply"):
+                print(f"  reply:  {s['reply']}")
+        return 0
+
+    if sub == "send":
+        if len(sys.argv) < 4:
+            die("usage: tg-agent send <target> <message>")
+        target = sys.argv[2]
+        message = " ".join(sys.argv[3:]).strip()
+        proc = subprocess.run(
+            [sys.executable, str(SESSIONS), "send", target],
+            input=message,
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        try:
+            res = json.loads((proc.stdout or "").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            die((proc.stderr or proc.stdout or "failed to send").strip())
+        if not res.get("ok"):
+            die(res.get("error") or "failed to send")
+        actions_path = os.environ.get("TG_ACTIONS", "")
+        if actions_path:
+            action = {
+                "cmd": "watch_agent",
+                "args": [
+                    res["session"]["id"],
+                    res["state"],
+                    str(res["session"].get("user_seq", 0)),
+                    str(res["session"].get("reply_seq", 0)),
+                ],
+            }
+            with open(actions_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(action, ensure_ascii=False) + "\n")
+        s = res["session"]
+        print(f"sent ({res['state']}): {s['id']} [{s['tool']} · {s['name']}] @ {s['cwd']}")
+        return 0
+
+    die(f"unknown subcommand: {sub}")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

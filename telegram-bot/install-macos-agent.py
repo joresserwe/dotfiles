@@ -8,6 +8,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -31,12 +32,24 @@ def write_plist(path: Path, contents: dict) -> None:
 
 def reload_agent(plist: Path) -> None:
     domain = f"gui/{os.getuid()}"
+    service = f"{domain}/{LABEL}"
     subprocess.run(
-        ["launchctl", "bootout", f"{domain}/{LABEL}"],
+        ["launchctl", "bootout", service],
         check=False,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        probe = subprocess.run(
+            ["launchctl", "print", service],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode != 0:
+            break
+        time.sleep(0.4)
     subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
 
 
@@ -78,6 +91,7 @@ def main() -> int:
     environment = {
         "HOME": str(Path.home()),
         "PATH": os.pathsep.join(dict.fromkeys([
+            str(data_home / "mise/shims"), str(data_home / "pnpm/bin"),
             str(uv.parent), str(Path.home() / ".local/bin"), "/opt/homebrew/bin",
             "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin",
         ])),
