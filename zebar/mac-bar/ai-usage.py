@@ -19,6 +19,7 @@ PROVIDER_ORDER = [
     ("antigravity", "Antigravity", "AGY", None),
     ("claude", "Claude", "CLD", CLAUDE_SOURCE),
     ("codex", "Codex", "CDX", None),
+    ("kiro", "Kiro", "KRO", None),
 ]
 
 MONTHS = {
@@ -30,6 +31,7 @@ DATE_TIME_RE = re.compile(
     r"^([A-Za-z]{3})\s+(\d{1,2})(?:\s+(\d{4}))?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$",
     re.I,
 )
+MONTH_DAY_RE = re.compile(r"^(\d{1,2})/(\d{1,2})(?:/(\d{4}))?$")
 
 
 def iso_utc(dt):
@@ -122,6 +124,8 @@ def parse_reset_description(desc, now_dt):
         text = text[7:].strip()
     elif low.startswith("reset "):
         text = text[6:].strip()
+    if text.lower().startswith("on "):
+        text = text[3:].strip()
 
     tz = datetime.now().astimezone().tzinfo or timezone.utc
     open_idx = text.rfind("(")
@@ -167,6 +171,23 @@ def parse_reset_description(desc, now_dt):
                 except ValueError:
                     pass
             return iso_utc(candidate)
+
+    m = MONTH_DAY_RE.match(text)
+    if m:
+        mon = int(m.group(1))
+        day = int(m.group(2))
+        has_year = m.group(3) is not None
+        year = int(m.group(3)) if has_year else now_local.year
+        try:
+            candidate = datetime(year, mon, day, 0, 0, 0, tzinfo=tz)
+        except ValueError:
+            return None
+        if not has_year and candidate <= now_local:
+            try:
+                candidate = candidate.replace(year=year + 1)
+            except ValueError:
+                pass
+        return iso_utc(candidate)
 
     return None
 
@@ -229,24 +250,32 @@ def parse_codexbar_json(raw_text, spec, previous):
             if d7 is None:
                 d7 = win
 
-    extras = usage.get("extraRateWindows")
-    if isinstance(extras, list):
-        for item in extras:
-            if not isinstance(item, dict):
-                continue
-            eid = item.get("id") if isinstance(item.get("id"), str) else ""
-            title = item.get("title") if isinstance(item.get("title"), str) else ""
-            if "scoped" in eid.lower():
-                continue
-            classify(extract_window(item.get("window")), f"{eid} {title}")
-
     primary_win = extract_window(usage.get("primary"))
     secondary_win = extract_window(usage.get("secondary"))
-    classify(primary_win, "primary")
-    classify(secondary_win, "secondary")
 
-    if h5 is None and primary_win is not None and d7 is None:
-        d7 = primary_win
+    if pid == "kiro":
+        monthly = primary_win or secondary_win
+        if monthly is not None:
+            if not monthly.get("windowMinutes"):
+                monthly = dict(monthly, windowMinutes=43200)
+            d7 = monthly
+    else:
+        extras = usage.get("extraRateWindows")
+        if isinstance(extras, list):
+            for item in extras:
+                if not isinstance(item, dict):
+                    continue
+                eid = item.get("id") if isinstance(item.get("id"), str) else ""
+                title = item.get("title") if isinstance(item.get("title"), str) else ""
+                if "scoped" in eid.lower():
+                    continue
+                classify(extract_window(item.get("window")), f"{eid} {title}")
+
+        classify(primary_win, "primary")
+        classify(secondary_win, "secondary")
+
+        if h5 is None and primary_win is not None and d7 is None:
+            d7 = primary_win
 
     def preserve_reset(cur, prev_win):
         if cur is None:
@@ -338,7 +367,7 @@ def main():
     env = make_environment()
 
     results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(PROVIDER_ORDER)) as pool:
         futures = {
             pool.submit(fetch_provider, binary, env, spec, existing.get(spec[0])): spec[0]
             for spec in PROVIDER_ORDER

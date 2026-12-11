@@ -6,7 +6,8 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 $specs = @(
     @{ id = 'antigravity'; name = 'Antigravity'; short = 'AGY' },
     @{ id = 'claude';      name = 'Claude';      short = 'CLD' },
-    @{ id = 'codex';       name = 'Codex';       short = 'CDX' }
+    @{ id = 'codex';       name = 'Codex';       short = 'CDX' },
+    @{ id = 'kiro';        name = 'Kiro';        short = 'KRO' }
 )
 
 # Keep runtime cache outside $PSScriptRoot so mirror watchers never re-trigger.

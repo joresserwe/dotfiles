@@ -1152,7 +1152,7 @@ svg .base { stroke: rgba(255, 255, 255, 0.28); stroke-dasharray: 2 2; }
   gap: 2px;
 }
 .ai-item-bars .ai-wtag {
-  width: 10px;
+  width: 11px;
   font-size: 6.5px;
   font-weight: 650;
   line-height: 1;
@@ -1266,11 +1266,11 @@ svg .base { stroke: rgba(255, 255, 255, 0.28); stroke-dasharray: 2 2; }
 }
 .ai-item-dual .ai-r {
   display: grid;
-  grid-template-columns: 10px 22px 23px;
+  grid-template-columns: 11px 22px 23px;
   align-items: baseline;
   gap: 2px;
 }
-.ai-item-dual.no-reset .ai-r { grid-template-columns: 10px 22px; }
+.ai-item-dual.no-reset .ai-r { grid-template-columns: 11px 22px; }
 .ai-item-dual .ai-wtag { font-size: 6.5px; font-weight: 650; color: var(--ai-fg-dim); text-align: right; }
 .ai-item-dual .ai-val { font-size: 8.5px; font-weight: 700; color: var(--ai-fg); text-align: right; }
 .ai-item-dual .ai-r.d7 .ai-val { color: var(--ai-fg-mid); font-weight: 600; }

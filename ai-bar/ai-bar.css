@@ -23,6 +23,7 @@
   --agy: #60a5fa;
   --cld: #f59e6b;
   --cdx: #4ade80;
+  --kro: #c084fc;
   --font: 'Pretendard Variable', -apple-system, BlinkMacSystemFont, 'SF Pro Text', ui-sans-serif, system-ui, sans-serif;
 }
 
@@ -119,7 +120,7 @@ input:focus-visible {
 }
 
 .item-bars .wtag {
-  width: 10px;
+  width: 11px;
   font-size: 6.5px;
   font-weight: 650;
   line-height: 1;
@@ -323,13 +324,13 @@ input:focus-visible {
 
 .item-dual .r {
   display: grid;
-  grid-template-columns: 10px 22px 23px;
+  grid-template-columns: 11px 22px 23px;
   align-items: baseline;
   gap: 2px;
 }
 
 .item-dual.no-reset .r {
-  grid-template-columns: 10px 22px;
+  grid-template-columns: 11px 22px;
 }
 
 .item-dual .wtag {

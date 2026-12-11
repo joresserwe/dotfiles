@@ -30,8 +30,8 @@ apps_describe() {
     wrangler) echo "Cloudflare Wrangler CLI (logs in right after install)" ;;
     oci) echo "Oracle Cloud CLI (logs in right after install)" ;;
     ai-bar)
-      if [ "$(detect_os)" = darwin ]; then echo "AI usage menu bar app (Antigravity, Claude, Codex; on by default)"
-      else echo "AI usage bar & panel for zebar (Antigravity, Claude, Codex; on by default)"; fi ;;
+      if [ "$(detect_os)" = darwin ]; then echo "AI usage menu bar app (Antigravity, Claude, Codex, Kiro; on by default)"
+      else echo "AI usage bar & panel for zebar (Antigravity, Claude, Codex, Kiro; on by default)"; fi ;;
     market)
       if [ "$(detect_os)" = darwin ]; then echo "market gauge menu bar app (asks for its password)"
       else echo "market gauge for zebar (asks for its password)"; fi ;;

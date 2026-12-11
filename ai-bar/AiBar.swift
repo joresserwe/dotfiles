@@ -84,6 +84,7 @@ struct AiSettings: Codable {
         "antigravity": true,
         "claude": true,
         "codex": true,
+        "kiro": false,
     ]
 }
 
@@ -95,10 +96,11 @@ struct AiState: Codable {
 }
 
 final class UsageCollector {
-    static let providerOrder: [(id: String, name: String, short: String, source: String?)] = [
-        ("antigravity", "Antigravity", "AGY", nil),
-        ("claude", "Claude", "CLD", "cli"),
-        ("codex", "Codex", "CDX", nil),
+    static let providerOrder: [(id: String, name: String, short: String, source: String?, defaultEnabled: Bool)] = [
+        ("antigravity", "Antigravity", "AGY", nil, true),
+        ("claude", "Claude", "CLD", "cli", true),
+        ("codex", "Codex", "CDX", nil, true),
+        ("kiro", "Kiro", "KRO", nil, false),
     ]
 
     let cacheURL: URL
@@ -124,7 +126,7 @@ final class UsageCollector {
         }
         var merged = decoded
         for spec in Self.providerOrder where merged.enabled[spec.id] == nil {
-            merged.enabled[spec.id] = true
+            merged.enabled[spec.id] = spec.defaultEnabled
         }
         return merged
     }
@@ -241,7 +243,7 @@ final class UsageCollector {
 
     private func fetchProvider(
         binary: String,
-        spec: (id: String, name: String, short: String, source: String?),
+        spec: (id: String, name: String, short: String, source: String?, defaultEnabled: Bool),
         previous: ProviderQuota?
     ) -> ProviderQuota {
         var args = ["usage", "--provider", spec.id, "--format", "json"]
@@ -302,7 +304,7 @@ final class UsageCollector {
     }
 
     private func fallback(
-        spec: (id: String, name: String, short: String, source: String?),
+        spec: (id: String, name: String, short: String, source: String?, defaultEnabled: Bool),
         previous: ProviderQuota?,
         message: String
     ) -> ProviderQuota {
@@ -317,7 +319,7 @@ final class UsageCollector {
 
     private func parseCodexBarJSON(
         data: Data,
-        spec: (id: String, name: String, short: String, source: String?),
+        spec: (id: String, name: String, short: String, source: String?, defaultEnabled: Bool),
         previous: ProviderQuota?
     ) -> ProviderQuota? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
@@ -347,6 +349,9 @@ final class UsageCollector {
                 text = String(text.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
             } else if text.lowercased().hasPrefix("reset ") {
                 text = String(text.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if text.lowercased().hasPrefix("on ") {
+                text = String(text.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
             }
 
             var tz = TimeZone.current
@@ -405,6 +410,29 @@ final class UsageCollector {
                     }
                 }
             }
+
+            let monthDayFormats = ["M/d/yyyy", "M/d"]
+            for fmt in monthDayFormats {
+                let df = DateFormatter()
+                df.locale = locale
+                df.timeZone = tz
+                df.dateFormat = fmt
+                if let parsed = df.date(from: text) {
+                    var dc = cal.dateComponents([.year, .month, .day], from: parsed)
+                    if !fmt.contains("yyyy") {
+                        dc.year = cal.component(.year, from: now)
+                    }
+                    dc.hour = 0
+                    dc.minute = 0
+                    dc.second = 0
+                    if var candidate = cal.date(from: dc) {
+                        if !fmt.contains("yyyy"), candidate <= now {
+                            candidate = cal.date(byAdding: .year, value: 1, to: candidate) ?? candidate
+                        }
+                        return isoParser.string(from: candidate)
+                    }
+                }
+            }
             return nil
         }
 
@@ -426,20 +454,32 @@ final class UsageCollector {
             }
         }
 
-        if let extras = usage["extraRateWindows"] as? [[String: Any]] {
-            for item in extras {
-                let id = (item["id"] as? String) ?? ""
-                let title = (item["title"] as? String) ?? ""
-                if id.contains("scoped") { continue }
-                classify(extractWindow(item["window"] as? [String: Any]), hint: "\(id) \(title)")
+        let primaryWin = extractWindow(usage["primary"] as? [String: Any])
+        let secondaryWin = extractWindow(usage["secondary"] as? [String: Any])
+
+        if spec.id == "kiro" {
+            if var monthly = primaryWin ?? secondaryWin {
+                if (monthly.windowMinutes ?? 0) <= 0 {
+                    monthly.windowMinutes = 43200
+                }
+                d7 = monthly
             }
-        }
+        } else {
+            if let extras = usage["extraRateWindows"] as? [[String: Any]] {
+                for item in extras {
+                    let id = (item["id"] as? String) ?? ""
+                    let title = (item["title"] as? String) ?? ""
+                    if id.contains("scoped") { continue }
+                    classify(extractWindow(item["window"] as? [String: Any]), hint: "\(id) \(title)")
+                }
+            }
 
-        classify(extractWindow(usage["primary"] as? [String: Any]), hint: "primary")
-        classify(extractWindow(usage["secondary"] as? [String: Any]), hint: "secondary")
+            classify(primaryWin, hint: "primary")
+            classify(secondaryWin, hint: "secondary")
 
-        if h5 == nil, let primary = extractWindow(usage["primary"] as? [String: Any]), d7 == nil {
-            d7 = primary
+            if h5 == nil, let primaryWin, d7 == nil {
+                d7 = primaryWin
+            }
         }
 
         func preserveReset(_ current: WindowQuota?, _ prev: WindowQuota?) -> WindowQuota? {
