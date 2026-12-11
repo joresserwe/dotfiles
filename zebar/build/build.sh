@@ -6,7 +6,7 @@ dotfiles=$(cd "$here/../.." && pwd)
 macbar="$dotfiles/zebar/mac-bar"
 marketbar="$dotfiles/market-bar"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles/web-build"
-esbuild="$cache/node_modules/.bin/esbuild"
+esbuild=
 fonts="$cache/fonts"
 pretendard_version=1.3.9
 pretendard="$fonts/pretendard-$pretendard_version.woff2"
@@ -42,7 +42,16 @@ if ! stale "$macbar/vendor.js" "${deps[@]}" \
   exit 0
 fi
 
-have_esbuild() { [ -x "$esbuild" ] && "$esbuild" --version >/dev/null 2>&1; }
+have_esbuild() {
+  local bin
+  for bin in "$cache"/node_modules/esbuild/../@esbuild/*/bin/esbuild; do
+    if [ -x "$bin" ] && "$bin" --version >/dev/null 2>&1; then
+      esbuild=$bin
+      return 0
+    fi
+  done
+  return 1
+}
 
 if ! command -v pnpm >/dev/null 2>&1; then
   for brew_bin in /home/linuxbrew/.linuxbrew/bin /opt/homebrew/bin /usr/local/bin; do
