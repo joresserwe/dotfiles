@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ImageIO
+import QuartzCore
 import WebKit
 
 struct Options {
@@ -84,25 +85,46 @@ final class CpuSampler {
 struct RunnerSettings: Codable {
     var runnerId: String = "cat"
     var rainbow: Bool = true
+    var invertSpeed: Bool = false
     var urls: [String] = (0..<5).map {
         "https://cdn.jsdelivr.net/gh/Kyome22/menubar_runcat@master/resources/cat/png/\($0).png"
     }
     var tint: Bool = true
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let def = RunnerSettings()
+        runnerId = try c.decodeIfPresent(String.self, forKey: .runnerId) ?? def.runnerId
+        rainbow = try c.decodeIfPresent(Bool.self, forKey: .rainbow) ?? def.rainbow
+        invertSpeed = try c.decodeIfPresent(Bool.self, forKey: .invertSpeed) ?? def.invertSpeed
+        urls = try c.decodeIfPresent([String].self, forKey: .urls) ?? def.urls
+        tint = try c.decodeIfPresent(Bool.self, forKey: .tint) ?? def.tint
+    }
 }
 
 struct RunnerStatePayload: Codable {
     var runnerId: String
     var rainbow: Bool
+    var invertSpeed: Bool
     var cpu: Double
     var fps: Double
     var loading: Bool
+}
+
+struct DecodedRunner {
+    let frames: [CGImage]
+    let drawSize: NSSize
+    let pad: CGFloat
+    let tint: Bool
 }
 
 final class FrameLoader {
     private let cacheDir: URL
     private let queue = DispatchQueue(label: "com.dotfiles.runner-bar.loader", qos: .userInitiated)
     private let maxFrames = 20
-    private let targetHeight: CGFloat = 18
+    private let targetHeight: CGFloat = 20
 
     init() {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -110,17 +132,17 @@ final class FrameLoader {
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
     }
 
-    func load(id: String, urls: [String], tint: Bool, completion: @escaping ([NSImage]) -> Void) {
+    func load(id: String, urls: [String], tint: Bool, completion: @escaping (DecodedRunner?) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
-            let images = self.fetchAndDecode(id: id, urls: urls, tint: tint)
+            let decoded = self.fetchAndDecode(id: id, urls: urls, tint: tint)
             DispatchQueue.main.async {
-                completion(images)
+                completion(decoded)
             }
         }
     }
 
-    private func fetchAndDecode(id: String, urls: [String], tint: Bool) -> [NSImage] {
+    private func fetchAndDecode(id: String, urls: [String], tint: Bool) -> DecodedRunner? {
         var rawCGs: [CGImage] = []
         let dir = cacheDir.appendingPathComponent(id, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -154,33 +176,30 @@ final class FrameLoader {
             }
         }
 
-        guard !rawCGs.isEmpty else { return [] }
+        guard !rawCGs.isEmpty else { return nil }
         let box = unionOpaqueBounds(rawCGs)
         let cropW = max(1, box.width)
         let cropH = max(1, box.height)
         let aspect = cropW / cropH
         let drawH = targetHeight
-        let drawW = max(14, min(32, (drawH * aspect).rounded()))
-        let pad: CGFloat = 6
-        let canvasW = drawW + pad * 2
-        let canvasH: CGFloat = 22
-        let destRect = NSRect(x: pad, y: (canvasH - drawH) / 2, width: drawW, height: drawH)
+        let drawW = max(14, min(38, (drawH * aspect).rounded()))
+        let scale: CGFloat = 2.0
+        let pxW = Int((drawW * scale).rounded())
+        let pxH = Int((drawH * scale).rounded())
+        let cs = CGColorSpaceCreateDeviceRGB()
 
-        return rawCGs.compactMap { cg -> NSImage? in
+        let scaled: [CGImage] = rawCGs.compactMap { cg in
             let cropped = cg.cropping(to: box) ?? cg
-            let img = NSImage(size: NSSize(width: canvasW, height: canvasH))
-            img.lockFocus()
-            NSGraphicsContext.current?.imageInterpolation = .high
-            NSImage(cgImage: cropped, size: NSSize(width: drawW, height: drawH)).draw(
-                in: destRect,
-                from: .zero,
-                operation: .sourceOver,
-                fraction: 1.0
-            )
-            img.unlockFocus()
-            img.isTemplate = tint
-            return img
+            guard let ctx = CGContext(
+                data: nil, width: pxW, height: pxH, bitsPerComponent: 8, bytesPerRow: 0,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            ctx.interpolationQuality = .high
+            ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: pxW, height: pxH))
+            return ctx.makeImage()
         }
+        guard !scaled.isEmpty else { return nil }
+        return DecodedRunner(frames: scaled, drawSize: NSSize(width: drawW, height: drawH), pad: 6, tint: tint)
     }
 
     private func unionOpaqueBounds(_ images: [CGImage]) -> CGRect {
@@ -244,20 +263,20 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     let settingsURL: URL
 
     var settings = RunnerSettings()
-    var frames: [NSImage] = []
-    var frameIndex = 0
+    var decoded: DecodedRunner?
+    var spriteLayer = CALayer()
+    var isDarkBar = true
+    var toneWatch: NSKeyValueObservation?
     var currentCpu: Double = 0
-    var currentFps: Double = 6
+    var currentFps: Double = 5.0
     var loading = false
     var loadGeneration = 0
 
-    var animTimer: Timer?
     var cpuTimer: Timer?
     var panel: KeyPanel?
     var panelView: WKWebView?
     var clickPoint: NSPoint?
     var outsideClicks: Any?
-    let startTime = Date()
 
     init(_ options: Options) {
         self.options = options
@@ -282,26 +301,127 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         item.autosaveName = "runnerbar"
         guard let button = item.button else { return }
+        button.wantsLayer = true
         button.imagePosition = .imageOnly
         button.target = self
         button.action = #selector(clicked)
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        spriteLayer.contentsScale = 2.0
+        spriteLayer.contentsGravity = .resizeAspect
+        button.layer?.addSublayer(spriteLayer)
+
+        isDarkBar = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        toneWatch = button.observe(\.effectiveAppearance, options: [.new]) { [weak self] btn, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let dark = btn.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                guard dark != self.isDarkBar else { return }
+                self.isDarkBar = dark
+                self.installLayerAnimation()
+            }
+        }
 
         loadActiveRunner()
         _ = cpuSampler.sample()
-        cpuTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        cpuTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.sampleCpu()
         }
-        scheduleNextFrame()
+    }
+
+    func updateFpsFromCpu() {
+        let fraction = min(1.0, max(0.0, currentCpu / 100.0))
+        currentFps = settings.invertSpeed
+            ? 25.0 - (25.0 - 4.0) * fraction
+            : 4.0 + (25.0 - 4.0) * fraction
+        applyLayerSpeed()
     }
 
     func sampleCpu() {
         currentCpu = cpuSampler.sample()
-        let fraction = min(1.0, max(0.0, currentCpu / 100.0))
-        currentFps = 4.0 + (18.0 - 4.0) * fraction
+        updateFpsFromCpu()
         if panel?.isVisible == true {
             pushPanelState()
         }
+    }
+
+    private func tintCG(_ cg: CGImage, color: NSColor) -> CGImage? {
+        let w = cg.width
+        let h = cg.height
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        let rect = CGRect(x: 0, y: 0, width: w, height: h)
+        ctx.clip(to: rect, mask: cg)
+        ctx.setFillColor(color.cgColor)
+        ctx.fill(rect)
+        return ctx.makeImage()
+    }
+
+    func installLayerAnimation() {
+        guard let decoded, !decoded.frames.isEmpty, let button = item.button else { return }
+        let canvasW = decoded.drawSize.width + decoded.pad * 2
+        item.length = canvasW
+        let barH = button.bounds.height > 0 ? button.bounds.height : 22
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        spriteLayer.frame = CGRect(
+            x: decoded.pad,
+            y: (barH - decoded.drawSize.height) / 2,
+            width: decoded.drawSize.width,
+            height: decoded.drawSize.height
+        )
+        CATransaction.commit()
+
+        let animFrames: [CGImage]
+        if decoded.tint {
+            if settings.rainbow {
+                let steps = 18
+                let sat: CGFloat = isDarkBar ? 0.58 : 0.78
+                let bri: CGFloat = isDarkBar ? 0.98 : 0.68
+                var all: [CGImage] = []
+                all.reserveCapacity(steps * decoded.frames.count)
+                for s in 0..<steps {
+                    let color = NSColor(calibratedHue: CGFloat(s) / CGFloat(steps), saturation: sat, brightness: bri, alpha: 1.0)
+                    for cg in decoded.frames {
+                        if let tinted = tintCG(cg, color: color) { all.append(tinted) }
+                    }
+                }
+                animFrames = all.isEmpty ? decoded.frames : all
+            } else {
+                let mono = isDarkBar ? NSColor(white: 0.96, alpha: 1) : NSColor(white: 0.1, alpha: 1)
+                let tinted = decoded.frames.compactMap { tintCG($0, color: mono) }
+                animFrames = tinted.isEmpty ? decoded.frames : tinted
+            }
+        } else {
+            animFrames = decoded.frames
+        }
+
+        spriteLayer.removeAnimation(forKey: "run")
+        spriteLayer.contents = animFrames.first
+        if animFrames.count > 1 {
+            let anim = CAKeyframeAnimation(keyPath: "contents")
+            anim.values = animFrames
+            anim.calculationMode = .discrete
+            anim.duration = Double(animFrames.count) / 10.0
+            anim.repeatCount = .infinity
+            anim.isRemovedOnCompletion = false
+            spriteLayer.timeOffset = 0
+            spriteLayer.beginTime = CACurrentMediaTime()
+            spriteLayer.speed = Float(currentFps / 10.0)
+            spriteLayer.add(anim, forKey: "run")
+        }
+    }
+
+    func applyLayerSpeed() {
+        let newSpeed = Float(currentFps / 10.0)
+        guard abs(spriteLayer.speed - newSpeed) > 0.05 else { return }
+        let now = CACurrentMediaTime()
+        let localTime = spriteLayer.convertTime(now, from: nil)
+        spriteLayer.speed = newSpeed
+        spriteLayer.beginTime = now
+        spriteLayer.timeOffset = localTime
     }
 
     func loadActiveRunner() {
@@ -310,50 +430,14 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         loading = true
         pushPanelState()
         let tint = settings.tint
-        loader.load(id: settings.runnerId, urls: settings.urls, tint: tint) { [weak self] imgs in
+        loader.load(id: settings.runnerId, urls: settings.urls, tint: tint) { [weak self] result in
             guard let self, self.loadGeneration == gen else { return }
             self.loading = false
-            if !imgs.isEmpty {
-                self.frames = imgs
-                self.frameIndex = 0
-                self.renderCurrentFrame()
+            if let result {
+                self.decoded = result
+                self.installLayerAnimation()
             }
             self.pushPanelState()
-        }
-    }
-
-    func scheduleNextFrame() {
-        animTimer?.invalidate()
-        let interval = max(1.0 / 18.0, min(0.25, 1.0 / currentFps))
-        animTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            self.advanceFrame()
-            self.scheduleNextFrame()
-        }
-    }
-
-    func advanceFrame() {
-        guard !frames.isEmpty else { return }
-        frameIndex = (frameIndex + 1) % frames.count
-        renderCurrentFrame()
-    }
-
-    func renderCurrentFrame() {
-        guard !frames.isEmpty, let button = item.button else { return }
-        let base = frames[frameIndex % frames.count]
-        button.image = base
-        if settings.tint && settings.rainbow {
-            let elapsedMs = Date().timeIntervalSince(startTime) * 1000.0
-            let hue = ((elapsedMs * 0.12).truncatingRemainder(dividingBy: 360.0)) / 360.0
-            let dark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            button.contentTintColor = NSColor(
-                calibratedHue: CGFloat(hue),
-                saturation: dark ? 0.58 : 0.78,
-                brightness: dark ? 0.98 : 0.68,
-                alpha: 1.0
-            )
-        } else {
-            button.contentTintColor = nil
         }
     }
 
@@ -391,6 +475,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         let payload = RunnerStatePayload(
             runnerId: settings.runnerId,
             rainbow: settings.rainbow,
+            invertSpeed: settings.invertSpeed,
             cpu: currentCpu,
             fps: currentFps,
             loading: loading
@@ -471,7 +556,12 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         case "rainbow":
             settings.rainbow = body["on"] as? Bool ?? true
             saveSettings()
-            renderCurrentFrame()
+            installLayerAnimation()
+            pushPanelState()
+        case "invertSpeed":
+            settings.invertSpeed = body["on"] as? Bool ?? false
+            saveSettings()
+            updateFpsFromCpu()
             pushPanelState()
         case "close":
             hidePanel()

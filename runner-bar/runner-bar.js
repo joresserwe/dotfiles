@@ -3,7 +3,7 @@
   const post = (msg) => window.webkit?.messageHandlers?.runnerbar?.postMessage(msg);
   const runners = window.barRunners?.list || [];
 
-  let state = { runnerId: 'cat', rainbow: true, cpu: 0, fps: 4, loading: false };
+  let state = { runnerId: 'cat', rainbow: true, invertSpeed: false, cpu: 0, fps: 3, loading: false };
   let mounted = false;
 
   function esc(str) {
@@ -37,11 +37,17 @@
           <h1>러너</h1>
           <span class="stat" id="runner-stat"></span>
         </div>
-        <label class="rainbow-opt" id="rainbow-wrap">
-          <input type="checkbox" switch id="opt-rainbow" />
-          무지개
-        </label>
       </header>
+      <div class="opts">
+        <label class="opt-toggle">
+          <input type="checkbox" switch id="opt-invert" />
+          속도 반전
+        </label>
+        <label class="opt-toggle" id="rainbow-wrap">
+          <input type="checkbox" switch id="opt-rainbow" />
+          무지개 색
+        </label>
+      </div>
       <div class="grid">${tiles}</div>
       <footer class="foot">
         <span>WinOS와 동일한 17종 캐릭터</span>
@@ -70,6 +76,12 @@
       post({ type: 'rainbow', on: state.rainbow });
     });
 
+    const invertEl = document.getElementById('opt-invert');
+    invertEl?.addEventListener('change', () => {
+      state.invertSpeed = invertEl.checked;
+      post({ type: 'invertSpeed', on: state.invertSpeed });
+    });
+
     mounted = true;
     update();
 
@@ -95,8 +107,10 @@
     const activeRunner = runners.find((r) => r.id === state.runnerId);
     const rainbowWrap = document.getElementById('rainbow-wrap');
     const rainbowEl = document.getElementById('opt-rainbow');
+    const invertEl = document.getElementById('opt-invert');
     if (rainbowWrap) rainbowWrap.hidden = !activeRunner?.tint;
     if (rainbowEl) rainbowEl.checked = Boolean(state.rainbow);
+    if (invertEl) invertEl.checked = Boolean(state.invertSpeed);
 
     root.querySelectorAll('[data-runner]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.runner === state.runnerId);

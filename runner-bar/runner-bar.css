@@ -92,13 +92,28 @@ input:focus-visible {
   color: var(--fg-dim);
 }
 
-.rainbow-opt {
+.opts {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+}
+
+.opt-toggle {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   font-size: 11px;
   color: var(--fg-mid);
   cursor: pointer;
+}
+
+.opt-toggle[hidden] {
+  display: none;
 }
 
 input[type="checkbox"][switch] {
