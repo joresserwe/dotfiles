@@ -58,12 +58,18 @@ rsync -rlt --delete --exclude 'mac-bar/profile.js' --exclude 'mac-bar/ime-state.
   --exclude 'mac-bar/quotes.json' --exclude 'mac-bar/quotes-hist.json' \
   "$DOTFILES_PATH/zebar/" "$mirror/zebar/" || status=1
 profile="$(cat "$state_dir/profile" 2>/dev/null || true)"
+ai_bar_js="true"
+if grep -qx -- '-ai-bar' "$state_dir/apps" 2>/dev/null; then
+  ai_bar_js="false"
+fi
+{
+  case "$profile" in
+    light|full) printf 'window.DOTFILES_PROFILE = "%s";\n' "$profile" ;;
+  esac
+  printf 'window.DOTFILES_AI_BAR = %s;\n' "$ai_bar_js"
+} > "$mirror/zebar/mac-bar/profile.js"
 case "$profile" in
-  light|full)
-    printf 'window.DOTFILES_PROFILE = "%s";\n' "$profile" \
-      > "$mirror/zebar/mac-bar/profile.js"
-    printf '%s' "$profile" > "$mirror/.dotfiles-profile"
-    ;;
+  light|full) printf '%s' "$profile" > "$mirror/.dotfiles-profile" ;;
 esac
 
 # tacky-borders/config.yaml is mirror-owned runtime state (rotate.ps1 and the

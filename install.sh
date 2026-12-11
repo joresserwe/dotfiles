@@ -311,8 +311,12 @@ defaults write com.pilotmoon.scroll-reverser InvertScrollingOn -int 1
 
 sh "$DOTFILES_PATH/usage-bar/setup.sh" install \
 	|| log_manual "usage bar: install failed; run sh \"$DOTFILES_PATH/usage-bar/setup.sh\" install"
-sh "$DOTFILES_PATH/ai-bar/setup.sh" install \
-	|| log_manual "ai bar: install failed; run sh \"$DOTFILES_PATH/ai-bar/setup.sh\" install"
+if app_enabled ai-bar; then
+	sh "$DOTFILES_PATH/ai-bar/setup.sh" install \
+		|| log_manual "ai bar: install failed; run sh \"$DOTFILES_PATH/ai-bar/setup.sh\" install"
+else
+	sh "$DOTFILES_PATH/ai-bar/setup.sh" uninstall >/dev/null 2>&1 || true
+fi
 sh "$DOTFILES_PATH/runner-bar/setup.sh" install \
 	|| log_manual "runner bar: install failed; run sh \"$DOTFILES_PATH/runner-bar/setup.sh\" install"
 

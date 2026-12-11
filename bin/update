@@ -7,7 +7,7 @@ ZSH="${ZSH:-$XDG_CONFIG_HOME/zsh/oh-my-zsh}"
 # shellcheck source=../lib/common.sh
 source "$DOTFILES_PATH/lib/common.sh"
 
-DEFAULT_STEPS="os brew mise pnpm uv web omz yazi tmux nvim fonts gcloud codex codex-plugins kiro claude agy"
+DEFAULT_STEPS="os brew mise pnpm uv web omz yazi tmux nvim fonts gcloud codex codex-plugins kiro claude agy codexbar"
 EXTRA_STEPS="winget"
 
 usage() {
@@ -230,6 +230,35 @@ step_agy() {
   have agy || { log_skip "agy not found"; return 0; }
   run agy update </dev/null || return 1
   [ -n "$dry" ] || [ ! -f "$DOTFILES_PATH/bin/term-mcp" ] || python3 "$DOTFILES_PATH/bin/term-mcp" install --agent agy --quiet
+}
+
+step_codexbar() {
+  [ "$(detect_os)" = linux ] || { log_skip "macOS codexbar updates via brew cask"; return 0; }
+  local dir="${XDG_DATA_HOME:-$HOME/.local/share}/codexbar" arch installed url tag tmp
+  [ -x "$dir/CodexBarCLI" ] || have codexbar || { log_skip "codexbar not found"; return 0; }
+  case "$(uname -m)" in
+    x86_64) arch="linux-x86_64" ;;
+    aarch64|arm64) arch="linux-aarch64" ;;
+    *) log_skip "unsupported arch: $(uname -m)"; return 0 ;;
+  esac
+  installed="$(tr -d '[:space:]' < "$dir/VERSION" 2>/dev/null || true)"
+  installed="${installed#v}"
+  url="$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/steipete/CodexBar/releases/latest)" || return 1
+  tag="${url##*/}"
+  [[ "$tag" == v* ]] || return 1
+  if [ -x "$dir/CodexBarCLI" ] && [ "$installed" = "${tag#v}" ]; then
+    log_skip "CodexBarCLI already at $tag"
+    return 0
+  fi
+  tmp="$(mktemp -d)"
+  run curl -fsSL -o "$tmp/codexbar.tar.gz" "https://github.com/steipete/CodexBar/releases/download/${tag}/CodexBarCLI-${tag}-${arch}.tar.gz" \
+    && run mkdir -p "$dir" "$HOME/.local/bin" \
+    && { [ -n "$dry" ] || rm -rf "$dir/CodexBar_CodexBarCore.bundle"; } \
+    && run tar -xzf "$tmp/codexbar.tar.gz" -C "$dir" \
+    && run chmod +x "$dir/CodexBarCLI" \
+    && run ln -sf "$dir/CodexBarCLI" "$HOME/.local/bin/codexbar" \
+    || { rm -rf "$tmp"; return 1; }
+  rm -rf "$tmp"
 }
 
 # Trailing ".0" segments are dropped before comparing: winget reports the

@@ -417,6 +417,40 @@ if app_enabled codex; then
   create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
 fi
 
+# SwiftPM bundle CodexBar_CodexBarCore.bundle must stay adjacent to CodexBarCLI.
+if app_enabled ai-bar; then
+  CODEXBAR_DIR="$XDG_DATA_HOME/codexbar"
+  if [ ! -x "$CODEXBAR_DIR/CodexBarCLI" ]; then
+    case "$(uname -m)" in
+      x86_64) codexbar_arch="linux-x86_64" ;;
+      aarch64|arm64) codexbar_arch="linux-aarch64" ;;
+      *) codexbar_arch="" ;;
+    esac
+    codexbar_url="$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/steipete/CodexBar/releases/latest || true)"
+    codexbar_tag="${codexbar_url##*/}"
+    if [ -n "$codexbar_arch" ] && [[ "$codexbar_tag" == v* ]]; then
+      codexbar_tmp="$(mktemp -d)"
+      if curl -fsSL -o "$codexbar_tmp/codexbar.tar.gz" \
+          "https://github.com/steipete/CodexBar/releases/download/${codexbar_tag}/CodexBarCLI-${codexbar_tag}-${codexbar_arch}.tar.gz" \
+        && mkdir -p "$CODEXBAR_DIR" \
+        && tar -xzf "$codexbar_tmp/codexbar.tar.gz" -C "$CODEXBAR_DIR" \
+        && chmod +x "$CODEXBAR_DIR/CodexBarCLI"; then
+        log_done "CodexBarCLI ${codexbar_tag}"
+      else
+        log_manual "CodexBarCLI: download failed"
+      fi
+      rm -rf "$codexbar_tmp"
+    else
+      log_skip "CodexBarCLI: unsupported arch or release tag lookup failed"
+    fi
+  fi
+  if [ -x "$CODEXBAR_DIR/CodexBarCLI" ]; then
+    create_link "$CODEXBAR_DIR/CodexBarCLI" "$HOME/.local/bin/codexbar"
+  fi
+else
+  log_skip "ai-bar: optional app is off"
+fi
+
 # xdg-open and Kiro image clipboard bridge (WSL-only). WSLg is disabled on
 # this machine, so Kiro reads image/png from a dedicated headless X11 display.
 if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
@@ -1440,7 +1474,7 @@ fi
 # mirror sync.
 "$DOTFILES_PATH/zebar/build/build.sh" \
   || log_manual "zebar bundles: build failed, run $DOTFILES_PATH/zebar/build/build.sh"
-if [ -f "$DOTFILES_PATH/zebar/mac-bar/vendor.js" ] && [ -f "$DOTFILES_PATH/zebar/mac-bar/bar.js" ]; then
+if [ -f "$DOTFILES_PATH/zebar/mac-bar/vendor.js" ] && [ -f "$DOTFILES_PATH/zebar/mac-bar/bar.js" ] && [ -f "$DOTFILES_PATH/zebar/mac-bar/ai.js" ]; then
   bash "$DOTFILES_PATH/wsl/sync-mirror.sh" \
     || log_skip "mirror sync after bundle build reported errors — non-fatal"
   log_done "zebar bundles built and mirrored"

@@ -4,8 +4,13 @@ DOTFILES_SELECT=0
 
 apps_all() {
   printf '%s\n' codex antigravity kiro telegram bitwarden gcloud wrangler oci
-  if [ -n "${WSL_DISTRO_NAME:-}" ]; then printf '%s\n' market guard; fi
-  if [ "$(detect_os)" = darwin ]; then printf '%s\n' market maccare rustdesk-lid guard; fi
+  if [ -n "${WSL_DISTRO_NAME:-}" ]; then printf '%s\n' ai-bar market guard; fi
+  if [ "$(detect_os)" = darwin ]; then printf '%s\n' ai-bar market maccare rustdesk-lid guard; fi
+}
+
+_apps_default_on() {
+  case "$1" in ai-bar) return 0 ;; esac
+  return 1
 }
 
 apps_describe() {
@@ -24,6 +29,9 @@ apps_describe() {
     gcloud) echo "Google Cloud CLI (gcloud, gsutil, bq)" ;;
     wrangler) echo "Cloudflare Wrangler CLI (logs in right after install)" ;;
     oci) echo "Oracle Cloud CLI (logs in right after install)" ;;
+    ai-bar)
+      if [ "$(detect_os)" = darwin ]; then echo "AI usage menu bar app (Antigravity, Claude, Codex; on by default)"
+      else echo "AI usage bar & panel for zebar (Antigravity, Claude, Codex; on by default)"; fi ;;
     market)
       if [ "$(detect_os)" = darwin ]; then echo "market gauge menu bar app (asks for its password)"
       else echo "market gauge for zebar (asks for its password)"; fi ;;
@@ -99,6 +107,7 @@ _apps_detect() {
     gcloud) command -v gcloud >/dev/null 2>&1 ;;
     wrangler) command -v wrangler >/dev/null 2>&1 ;;
     oci) command -v oci >/dev/null 2>&1 ;;
+    ai-bar) return 0 ;;
     market) [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key" ] ;;
     maccare) [ -L "$HOME/.local/bin/mac-care" ] || [ -d /Applications/KnockKnock.app ] ;;
     rustdesk-lid) [ -f /Library/LaunchDaemons/com.dotfiles.rustdesk-lid.plist ] ;;
@@ -108,16 +117,26 @@ _apps_detect() {
 }
 
 apps_load() {
-  local line n
+  local line n off=" "
   DOTFILES_APPS=" "
   if [ -f "$DOTFILES_APPS_FILE" ]; then
     while IFS= read -r line; do
-      if _apps_known "$line"; then apps_set "$line" on; fi
+      case "$line" in
+        -*)
+          if _apps_known "${line#-}"; then off="$off${line#-} "; fi ;;
+        *)
+          if _apps_known "$line"; then apps_set "$line" on; fi ;;
+      esac
     done <"$DOTFILES_APPS_FILE"
+    for n in $(apps_all); do
+      if _apps_default_on "$n"; then
+        case "$off" in *" $n "*) ;; *) apps_set "$n" on ;; esac
+      fi
+    done
     return 0
   fi
   for n in $(apps_all); do
-    if _apps_detect "$n"; then apps_set "$n" on; fi
+    if _apps_default_on "$n" || _apps_detect "$n"; then apps_set "$n" on; fi
   done
   return 0
 }
@@ -126,7 +145,8 @@ apps_save() {
   local n
   mkdir -p "$(dirname "$DOTFILES_APPS_FILE")"
   for n in $(apps_all); do
-    if app_enabled "$n"; then printf '%s\n' "$n"; fi
+    if app_enabled "$n"; then printf '%s\n' "$n"
+    elif _apps_default_on "$n"; then printf -- '-%s\n' "$n"; fi
   done >"$DOTFILES_APPS_FILE"
 }
 
@@ -478,6 +498,34 @@ _apps_remove_oci() {
     rm -rf "$HOME/.oci" "$(dirname "$(_apps_oci_config)")" "${XDG_DATA_HOME:-$HOME/.local/share}/oci"
   fi
   log_done "oci removed$([ "$1" = 1 ] && printf ' (its API key stays registered in the Oracle Cloud console)')"
+}
+
+_apps_remove_ai-bar() {
+  local win
+  if [ "$(detect_os)" = darwin ]; then
+    if [ -f "$DOTFILES_PATH/ai-bar/setup.sh" ]; then
+      sh "$DOTFILES_PATH/ai-bar/setup.sh" uninstall \
+        || log_manual "ai bar: uninstall failed; run sh \"$DOTFILES_PATH/ai-bar/setup.sh\" uninstall"
+    fi
+    _apps_brew_remove cask codexbar "$1"
+    if [ "$1" = 1 ]; then
+      rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/ai-bar" "${XDG_CACHE_HOME:-$HOME/.cache}/ai-bar"
+    fi
+    log_done "ai-bar removed (menu bar app, CodexBar)"
+    return 0
+  fi
+  rm -f "$HOME/.local/bin/codexbar"
+  rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/codexbar"
+  if [ "$1" = 1 ]; then
+    rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/ai-bar"
+    if win="$(_apps_win_home)"; then
+      rm -rf "$win/AppData/Local/ai-bar"
+    fi
+  fi
+  if [ -f "$DOTFILES_PATH/wsl/sync-mirror.sh" ]; then
+    bash "$DOTFILES_PATH/wsl/sync-mirror.sh" || true
+  fi
+  log_done "ai-bar removed (CodexBarCLI, zebar widget disabled)"
 }
 
 _apps_remove_market() {
