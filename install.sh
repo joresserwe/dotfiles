@@ -472,7 +472,11 @@ if [ ! -e "$XDG_CONFIG_HOME/kitty/sessions/default.kitty-session" ]; then
 	(umask 077; set -C; echo launch > "$XDG_CONFIG_HOME/kitty/sessions/default.kitty-session")
 fi
 for raycast_script in "$DOTFILES_PATH"/raycast/scripts/*.sh; do
-	create_link "$raycast_script" "$XDG_CONFIG_HOME/raycast/scripts/$(basename "$raycast_script")"
+	raycast_name="$(basename "$raycast_script")"
+	if [[ "$raycast_name" == "rustdesk-second-display.sh" ]] && ! app_enabled rustdesk-lid; then
+		continue
+	fi
+	create_link "$raycast_script" "$XDG_CONFIG_HOME/raycast/scripts/$raycast_name"
 done
 ensure_dir "$HOME/Pictures/MacShot/Recording"
 if (( ${new_apps[(Ie)macshot]} )); then

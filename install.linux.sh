@@ -459,9 +459,12 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
   create_link "$DOTFILES_PATH/wsl/win-to-wsl-path" "$HOME/.local/bin/win-to-wsl-path"
   create_link "$DOTFILES_PATH/wsl/playwright-win.sh" "$HOME/.local/bin/playwright-win"
   rm -f "$HOME/.local/bin/kiro-image-paste"
-  create_link "$DOTFILES_PATH/bin/wsl-clipboard-paste" "$HOME/.local/bin/wsl-clipboard-paste"
   create_link "$DOTFILES_PATH/bin/winps" "$HOME/.local/bin/winps"
-  log_done "WSL helpers: xdg-open + win-to-wsl-path + playwright-win + wsl-clipboard-paste + winps"
+  log_done "WSL helpers: xdg-open + win-to-wsl-path + playwright-win + winps"
+
+  if app_enabled kiro || app_enabled antigravity; then
+    create_link "$DOTFILES_PATH/bin/wsl-clipboard-paste" "$HOME/.local/bin/wsl-clipboard-paste"
+  fi
 
   if [ -d /run/systemd/system ]; then
     ensure_dir "$XDG_CONFIG_HOME/systemd/user" "$XDG_CONFIG_HOME/user-tmpfiles.d"

@@ -60,43 +60,51 @@ alias lg="lazygit"
 # kiro — launch kiro-cli on the V3 agent engine. Under WSL, only Kiro and agy get
 # the authenticated headless X11 clipboard; exporting DISPLAY for all tmux
 # panes makes Claude prefer this clipboard over its Windows-native fallback.
-kiro-cli() {
-  (( $# )) || set -- chat --effort high
-  if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
-    systemctl --user start kiro-clipboard-xvfb.service >/dev/null 2>&1 || {
-      print -u2 'kiro-cli: failed to start the image clipboard service'
-      return 1
-    }
-    DISPLAY=:99 \
-      XAUTHORITY="${XDG_RUNTIME_DIR:-/run/user/$UID}/kiro-clipboard.Xauthority" \
+if whence -p kiro-cli >/dev/null 2>&1; then
+  kiro-cli() {
+    (( $# )) || set -- chat --effort high
+    if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
+      systemctl --user start kiro-clipboard-xvfb.service >/dev/null 2>&1 || {
+        print -u2 'kiro-cli: failed to start the image clipboard service'
+        return 1
+      }
+      DISPLAY=:99 \
+        XAUTHORITY="${XDG_RUNTIME_DIR:-/run/user/$UID}/kiro-clipboard.Xauthority" \
+        command kiro-cli "$@"
+    else
       command kiro-cli "$@"
-  else
-    command kiro-cli "$@"
-  fi
-}
-kiro() {
-  kiro-cli --v3 chat --effort high "$@"
-}
-kirod() {
-  kiro-cli --v3 chat --effort high --trust-all-tools "$@"
-}
+    fi
+  }
+  kiro() {
+    kiro-cli --v3 chat --effort high "$@"
+  }
+  kirod() {
+    kiro-cli --v3 chat --effort high --trust-all-tools "$@"
+  }
+else
+  unfunction kiro-cli kiro kirod 2>/dev/null || true
+fi
 
-agy() {
-  local rc=0
-  set -- --dangerously-skip-permissions "$@"
-  if [[ -n "${WSL_DISTRO_NAME:-}" ]] \
-    && systemctl --user start kiro-clipboard-xvfb.service >/dev/null 2>&1; then
-    DISPLAY=:99 \
-      XAUTHORITY="${XDG_RUNTIME_DIR:-/run/user/$UID}/kiro-clipboard.Xauthority" \
+if whence -p agy >/dev/null 2>&1; then
+  agy() {
+    local rc=0
+    set -- --dangerously-skip-permissions "$@"
+    if [[ -n "${WSL_DISTRO_NAME:-}" ]] \
+      && systemctl --user start kiro-clipboard-xvfb.service >/dev/null 2>&1; then
+      DISPLAY=:99 \
+        XAUTHORITY="${XDG_RUNTIME_DIR:-/run/user/$UID}/kiro-clipboard.Xauthority" \
+        command agy "$@" || rc=$?
+    else
       command agy "$@" || rc=$?
-  else
-    command agy "$@" || rc=$?
-  fi
-  if [[ -n "${TMUX_PANE:-}" && -t 1 ]]; then
-    sh "${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/tmux-status.sh" clear </dev/null
-  fi
-  return $rc
-}
+    fi
+    if [[ -n "${TMUX_PANE:-}" && -t 1 ]]; then
+      sh "${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/tmux-status.sh" clear </dev/null
+    fi
+    return $rc
+  }
+else
+  unfunction agy 2>/dev/null || true
+fi
 
 # bottom — btm sees only WSL-side processes; btmw runs the Windows build
 # via interop to monitor Windows processes (Task Manager replacement)
@@ -215,7 +223,6 @@ fh() {
 
 # legacy
 alias edot='nvim $(fd --type f . "$DOTFILES_PATH" | fzf --preview "bat --color=always {}")'
-alias dsync='"$DOTFILES_PATH/wsl/sync-mirror.sh"'
 # fa: find alias/function and execute
 fa() {
   local out key cmd name
@@ -259,6 +266,7 @@ function y() {
 }
 
 if [[ -n "$WSL_DISTRO_NAME" || -n "$WSL_INTEROP" ]]; then
+  alias dsync='"$DOTFILES_PATH/wsl/sync-mirror.sh"'
   alias winhosts='nvim /mnt/c/Windows/System32/drivers/etc/hosts'
   powershell() {
     (( $# )) && { winps "$@"; return; }
@@ -268,20 +276,24 @@ if [[ -n "$WSL_DISTRO_NAME" || -n "$WSL_INTEROP" ]]; then
 fi
 
 if [[ $OSTYPE == darwin* ]]; then
-  alias mac-care=${(q)DOTFILES_PATH}/bin/mac-care
-  _mac_care() {
-    if (( CURRENT == 2 )); then
-      compadd -- status scan clean uninstall disk optimize help -h --help
-    else
-      shift words
-      (( CURRENT-- ))
-      case $words[1] in
-        clean) _arguments '--dry-run[preview cleanup]' ;;
-        uninstall) _arguments '--dry-run[preview removal]' '--list[list installed apps]' '*:app:_files' ;;
-      esac
-    fi
-  }
-  (( $+functions[compdef] )) && compdef _mac_care mac-care
+  unalias mac-care 2>/dev/null || true
+  if whence -p mac-care >/dev/null 2>&1; then
+    _mac_care() {
+      if (( CURRENT == 2 )); then
+        compadd -- status scan clean uninstall disk optimize help -h --help
+      else
+        shift words
+        (( CURRENT-- ))
+        case $words[1] in
+          clean) _arguments '--dry-run[preview cleanup]' ;;
+          uninstall) _arguments '--dry-run[preview removal]' '--list[list installed apps]' '*:app:_files' ;;
+        esac
+      fi
+    }
+    (( $+functions[compdef] )) && compdef _mac_care mac-care
+  else
+    unfunction _mac_care 2>/dev/null || true
+  fi
 fi
 
 if [[ $OSTYPE == darwin* || -n "$WSL_DISTRO_NAME" || -n "$WSL_INTEROP" ]]; then

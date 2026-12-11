@@ -98,7 +98,7 @@ _apps_detect() {
   case "$1" in
     codex) [ -x "$HOME/.local/bin/codex" ] ;;
     antigravity) [ -x "$HOME/.local/bin/agy" ] ;;
-    kiro) [ -x "$HOME/.local/bin/kiro-cli" ] || [ -d "/Applications/Kiro CLI.app" ] ;;
+    kiro) command -v kiro-cli >/dev/null 2>&1 || [ -x "$HOME/.local/bin/kiro-cli" ] || [ -d "/Applications/Kiro CLI.app" ] ;;
     telegram)
       if [ -d /Applications/Telegram.app ]; then return 0; fi
       win="$(_apps_win_home)" || return 1
@@ -109,7 +109,7 @@ _apps_detect() {
     oci) command -v oci >/dev/null 2>&1 ;;
     ai-bar) return 0 ;;
     market) [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key" ] ;;
-    maccare) [ -L "$HOME/.local/bin/mac-care" ] || [ -d /Applications/KnockKnock.app ] ;;
+    maccare) [ -L "$HOME/.local/bin/mac-care" ] || command -v mole >/dev/null 2>&1 || [ -d /Applications/Malwarebytes.app ] ;;
     rustdesk-lid) [ -f /Library/LaunchDaemons/com.dotfiles.rustdesk-lid.plist ] ;;
     guard) [ -f /Library/LaunchDaemons/com.dotfiles.guard-capture.plist ] || [ -f /etc/default/dotfiles-guard ] ;;
     *) return 1 ;;
@@ -555,6 +555,7 @@ _apps_remove_maccare() {
 
 _apps_remove_rustdesk-lid() {
   sh "$DOTFILES_PATH/rustdesk-lid/setup-displays.sh" uninstall || return 1
+  rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/raycast/scripts/rustdesk-second-display.sh"
   sh "$DOTFILES_PATH/rustdesk-lid/setup.sh" uninstall \
     || log_manual "RustDesk lid service: removal failed; run sh \"$DOTFILES_PATH/rustdesk-lid/setup.sh\" uninstall"
 }
@@ -614,6 +615,7 @@ _apps_remove_guard() {
 _apps_clipboard_cleanup() {
   [ -n "${WSL_DISTRO_NAME:-}" ] || return 0
   if app_enabled kiro || app_enabled antigravity; then return 0; fi
+  rm -f "$HOME/.local/bin/wsl-clipboard-paste"
   if [ -d /run/systemd/system ]; then
     systemctl --user disable --now kiro-clipboard-xvfb.service >/dev/null 2>&1 || true
     rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/kiro-clipboard-xvfb.service"
