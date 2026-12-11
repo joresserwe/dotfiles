@@ -72,7 +72,9 @@
       "Bash(diff:*)",
       "Bash(playwright-cli:*)",
       "Bash(playwright-win:*)",
-      "Bash(codex-task:*)"
+      "Bash(codex-task:*)",
+      "Bash(agent-mail:*)",
+      "mcp__agent-mail__*"
     ],
     "deny": [
       "Read(~/.config/git/config.local)",
@@ -108,6 +110,10 @@
           {
             "type": "command",
             "command": "sh \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/tmux-status.sh\" start"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/bin/agent-mail\" hook claude"
           }
         ]
       }
@@ -122,6 +128,10 @@
           {
             "type": "command",
             "command": "bash \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/telegram-long-task.sh\" start"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/bin/agent-mail\" hook claude"
           }
         ]
       }
@@ -204,6 +214,7 @@
   "prefersReducedMotion": false,
   "skipDangerousModePermissionPrompt": true,
   "skipWorkflowUsageWarning": true,
+  "crossSessionInbound": "accept",
   "theme": "dark",
   "switchModelsOnFlag": false
 }

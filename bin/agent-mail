@@ -1,0 +1,1144 @@
+#!/usr/bin/env python3
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+KNOWN_AGENTS = {'claude', 'codex', 'agy'}
+PROC_MAP = {
+    'claude': 'claude',
+    'codex': 'codex',
+    'agy': 'agy',
+}
+SUPPORTED_MCP_VERSIONS = {'2024-11-05', '2025-03-26', '2025-06-18'}
+PRUNE_SESSION_SECONDS = 7 * 86400
+PRUNE_MESSAGE_SECONDS = 14 * 86400
+
+
+def state_db_path():
+    override = os.environ.get('AGENT_MAIL_DB')
+    if override:
+        path = Path(override).expanduser()
+    else:
+        xdg = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
+        path = Path(xdg) / 'agent-mail' / 'mail.sqlite3'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def connect_db():
+    db_file = state_db_path()
+    existed = db_file.exists()
+    conn = sqlite3.connect(str(db_file), timeout=10.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    if not existed:
+        try:
+            os.chmod(db_file, 0o600)
+        except OSError:
+            pass
+    conn.execute('PRAGMA journal_mode=WAL')
+    conn.execute('PRAGMA busy_timeout=5000')
+    conn.execute('PRAGMA foreign_keys=ON')
+    conn.executescript(
+        '''
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            agent TEXT NOT NULL,
+            name TEXT NOT NULL DEFAULT '',
+            cwd TEXT NOT NULL DEFAULT '',
+            pid INTEGER NOT NULL DEFAULT 0,
+            native_id TEXT NOT NULL DEFAULT '',
+            updated_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_native ON sessions(native_id);
+
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at REAL NOT NULL,
+            from_session TEXT NOT NULL,
+            from_agent TEXT NOT NULL,
+            from_name TEXT NOT NULL DEFAULT '',
+            from_cwd TEXT NOT NULL DEFAULT '',
+            to_session TEXT,
+            to_agent TEXT,
+            to_name TEXT,
+            to_cwd_hint TEXT,
+            broadcast INTEGER NOT NULL DEFAULT 0,
+            reply_to INTEGER,
+            body TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at ASC);
+
+        CREATE TABLE IF NOT EXISTS receipts (
+            message_id INTEGER NOT NULL,
+            session_id TEXT NOT NULL,
+            read_at REAL NOT NULL,
+            PRIMARY KEY (message_id, session_id)
+        );
+        '''
+    )
+    return conn
+
+
+def is_pid_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def proc_info(pid):
+    proc_stat = Path(f'/proc/{pid}/comm')
+    proc_status = Path(f'/proc/{pid}/status')
+    if proc_stat.exists() and proc_status.exists():
+        try:
+            comm = proc_stat.read_text(encoding='utf-8', errors='replace').strip()
+            ppid = 0
+            for line in proc_status.read_text(encoding='utf-8', errors='replace').splitlines():
+                if line.startswith('PPid:'):
+                    ppid = int(line.split(':', 1)[1].strip())
+                    break
+            return ppid, os.path.basename(comm)
+        except Exception:
+            pass
+    try:
+        out = subprocess.check_output(
+            ['ps', '-o', 'ppid=,comm=', '-p', str(pid)],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        ).strip()
+        if not out:
+            return 0, ''
+        parts = out.split(None, 1)
+        if len(parts) < 2:
+            return 0, ''
+        return int(parts[0]), os.path.basename(parts[1].strip())
+    except Exception:
+        return 0, ''
+
+
+def find_owner_process(preferred_agent=None):
+    cur = os.getppid()
+    fallback_pid = cur
+    visited = set()
+    for _ in range(8):
+        if not cur or cur <= 1 or cur in visited:
+            break
+        visited.add(cur)
+        ppid, comm = proc_info(cur)
+        low = comm.lower()
+        for key, agent in PROC_MAP.items():
+            if low == key or low.startswith(key + '-'):
+                if preferred_agent and preferred_agent in KNOWN_AGENTS and agent != preferred_agent:
+                    continue
+                return cur, agent
+        cur = ppid
+    if preferred_agent in KNOWN_AGENTS:
+        return fallback_pid, preferred_agent
+    if os.environ.get('ANTIGRAVITY_AGENT') or os.environ.get('ANTIGRAVITY_CONVERSATION_ID'):
+        return fallback_pid, 'agy'
+    return fallback_pid, preferred_agent or 'cli'
+
+
+def default_alias(agent, cwd):
+    folder = os.path.basename(os.path.normpath(cwd)) if cwd else ''
+    if folder and folder not in ('/', '.'):
+        safe = re.sub(r'[^A-Za-z0-9._-]+', '-', folder).strip('-')
+        if safe:
+            return f'{agent}-{safe}'
+    return agent
+
+
+def resolve_identity(agent=None, session_id=None, name=None, cwd=None, native_id=None):
+    env_session = os.environ.get('AGENT_MAIL_SESSION') or ''
+    env_agent = os.environ.get('AGENT_MAIL_AGENT') or ''
+    env_name = os.environ.get('AGENT_MAIL_NAME') or ''
+
+    eff_cwd = os.path.abspath(cwd or os.getcwd())
+    owner_pid, detected_agent = find_owner_process(agent or env_agent or None)
+    eff_agent = (agent or env_agent or detected_agent or 'cli').strip().lower()
+
+    eff_native = (
+        native_id
+        or os.environ.get('ANTIGRAVITY_CONVERSATION_ID')
+        or os.environ.get('CLAUDE_SESSION_ID')
+        or os.environ.get('CODEX_THREAD_ID')
+        or ''
+    ).strip()
+
+    eff_session = (session_id or env_session or f'{eff_agent}-{owner_pid}').strip()
+    eff_name = (name or env_name or '').strip()
+    return {
+        'session_id': eff_session,
+        'agent': eff_agent,
+        'name': eff_name,
+        'cwd': eff_cwd,
+        'pid': int(owner_pid or 0),
+        'native_id': eff_native,
+    }
+
+
+def prune_old(conn, now=None):
+    ts = now or time.time()
+    conn.execute('DELETE FROM sessions WHERE updated_at < ?', (ts - PRUNE_SESSION_SECONDS,))
+    conn.execute('DELETE FROM messages WHERE created_at < ?', (ts - PRUNE_MESSAGE_SECONDS,))
+    conn.execute('DELETE FROM receipts WHERE message_id NOT IN (SELECT id FROM messages)')
+
+
+def upsert_session(conn, ident):
+    now = time.time()
+    existing = conn.execute(
+        'SELECT name, cwd, native_id FROM sessions WHERE session_id = ?',
+        (ident['session_id'],),
+    ).fetchone()
+    name = ident['name'] or (existing['name'] if existing and existing['name'] else default_alias(ident['agent'], ident['cwd']))
+    cwd = ident['cwd'] or (existing['cwd'] if existing else '')
+    native_id = ident['native_id'] or (existing['native_id'] if existing else '')
+    conn.execute(
+        '''
+        INSERT INTO sessions (session_id, agent, name, cwd, pid, native_id, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+            agent = excluded.agent,
+            name = excluded.name,
+            cwd = excluded.cwd,
+            pid = excluded.pid,
+            native_id = CASE WHEN excluded.native_id != '' THEN excluded.native_id ELSE sessions.native_id END,
+            updated_at = excluded.updated_at
+        ''',
+        (ident['session_id'], ident['agent'], name, cwd, ident['pid'], native_id, now),
+    )
+    out = dict(ident)
+    out['name'] = name
+    out['cwd'] = cwd
+    out['native_id'] = native_id
+    out['updated_at'] = now
+    return out
+
+
+def session_alive(row, now=None):
+    ts = now or time.time()
+    pid = int(row['pid'] or 0)
+    if pid > 0:
+        return is_pid_alive(pid)
+    return (ts - float(row['updated_at'])) < 600
+
+
+def list_sessions(conn, include_dead=False):
+    now = time.time()
+    rows = conn.execute('SELECT * FROM sessions ORDER BY updated_at DESC').fetchall()
+    items = []
+    for row in rows:
+        alive = session_alive(row, now)
+        if not include_dead and not alive:
+            continue
+        items.append({
+            'session_id': row['session_id'],
+            'agent': row['agent'],
+            'name': row['name'],
+            'cwd': row['cwd'],
+            'pid': row['pid'],
+            'native_id': row['native_id'],
+            'alive': alive,
+            'last_seen': fmt_ts(row['updated_at']),
+            'updated_at': row['updated_at'],
+        })
+    return items
+
+
+def resolve_target(conn, target, sender_session_id):
+    raw = (target or '').strip()
+    if not raw:
+        raise ValueError('recipient target is required')
+    if raw.lower() in ('*', 'all', 'broadcast'):
+        return {
+            'broadcast': 1,
+            'to_session': None,
+            'to_agent': None,
+            'to_name': None,
+            'to_cwd_hint': None,
+            'matched': None,
+        }
+
+    alive = [s for s in list_sessions(conn, include_dead=False) if s['session_id'] != sender_session_id]
+
+    for s in alive:
+        if raw == s['session_id'] or (s['native_id'] and raw == s['native_id']):
+            return {
+                'broadcast': 0,
+                'to_session': s['session_id'],
+                'to_agent': s['agent'],
+                'to_name': s['name'],
+                'to_cwd_hint': None,
+                'matched': s,
+            }
+
+    for s in alive:
+        if s['name'] and raw.lower() == s['name'].lower():
+            return {
+                'broadcast': 0,
+                'to_session': s['session_id'],
+                'to_agent': s['agent'],
+                'to_name': s['name'],
+                'to_cwd_hint': None,
+                'matched': s,
+            }
+
+    if ':' in raw:
+        ag, hint = raw.split(':', 1)
+        ag_low = ag.strip().lower()
+        hint_val = hint.strip()
+        if ag_low in KNOWN_AGENTS:
+            for s in alive:
+                if s['agent'] == ag_low and (
+                    hint_val.lower() in s['cwd'].lower()
+                    or hint_val == s['native_id']
+                    or hint_val.lower() == s['name'].lower()
+                ):
+                    return {
+                        'broadcast': 0,
+                        'to_session': s['session_id'],
+                        'to_agent': ag_low,
+                        'to_name': s['name'],
+                        'to_cwd_hint': hint_val,
+                        'matched': s,
+                    }
+            return {
+                'broadcast': 0,
+                'to_session': None,
+                'to_agent': ag_low,
+                'to_name': None,
+                'to_cwd_hint': hint_val,
+                'matched': None,
+            }
+
+    raw_low = raw.lower()
+    if raw_low in KNOWN_AGENTS:
+        for s in alive:
+            if s['agent'] == raw_low:
+                return {
+                    'broadcast': 0,
+                    'to_session': s['session_id'],
+                    'to_agent': raw_low,
+                    'to_name': s['name'],
+                    'to_cwd_hint': None,
+                    'matched': s,
+                }
+        return {
+            'broadcast': 0,
+            'to_session': None,
+            'to_agent': raw_low,
+            'to_name': None,
+            'to_cwd_hint': None,
+            'matched': None,
+        }
+
+    all_known = list_sessions(conn, include_dead=True)
+    for s in all_known:
+        if raw == s['session_id'] or (s['native_id'] and raw == s['native_id']):
+            return {
+                'broadcast': 0,
+                'to_session': s['session_id'],
+                'to_agent': s['agent'],
+                'to_name': s['name'],
+                'to_cwd_hint': None,
+                'matched': s,
+            }
+
+    return {
+        'broadcast': 0,
+        'to_session': None,
+        'to_agent': None,
+        'to_name': raw,
+        'to_cwd_hint': None,
+        'matched': None,
+    }
+
+
+def send_message(conn, sender, to, body, reply_to=None, wake_codex=False):
+    text = (body or '').strip()
+    if not text:
+        raise ValueError('message body cannot be empty')
+    prune_old(conn)
+    sender = upsert_session(conn, sender)
+    resolved = resolve_target(conn, to, sender['session_id'])
+    now = time.time()
+    cur = conn.execute(
+        '''
+        INSERT INTO messages (
+            created_at, from_session, from_agent, from_name, from_cwd,
+            to_session, to_agent, to_name, to_cwd_hint, broadcast, reply_to, body
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''',
+        (
+            now,
+            sender['session_id'],
+            sender['agent'],
+            sender['name'],
+            sender['cwd'],
+            resolved['to_session'],
+            resolved['to_agent'],
+            resolved['to_name'],
+            resolved['to_cwd_hint'],
+            resolved['broadcast'],
+            int(reply_to) if reply_to else None,
+            text,
+        ),
+    )
+    msg_id = cur.lastrowid
+    codex_queued = False
+    matched = resolved['matched']
+    thread_id = ''
+    if wake_codex:
+        if matched and matched['agent'] == 'codex' and matched['native_id']:
+            thread_id = matched['native_id']
+        elif to.lower().startswith('codex:') and len(to.split(':', 1)[1].strip()) >= 8:
+            thread_id = to.split(':', 1)[1].strip()
+        if thread_id:
+            try:
+                queued_text = f'[세션 우편함 #{msg_id} | 보낸이: {sender["name"]} ({sender["agent"]})]\n{text}'
+                subprocess.run(
+                    ['codex', 'queue', '--thread', thread_id, '--message', queued_text, '--resume'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+                codex_queued = True
+            except Exception:
+                codex_queued = False
+
+    return {
+        'id': msg_id,
+        'created_at': fmt_ts(now),
+        'from_session': sender['session_id'],
+        'from_name': sender['name'],
+        'from_agent': sender['agent'],
+        'to': to,
+        'resolved_session': resolved['to_session'],
+        'queued_until_seen': resolved['broadcast'] == 0 and resolved['to_session'] is None,
+        'broadcast': bool(resolved['broadcast']),
+        'codex_queued': codex_queued,
+    }
+
+
+def message_matches_recipient(row, ident):
+    sid = ident['session_id']
+    if row['from_session'] == sid:
+        return False
+    if row['broadcast']:
+        return True
+    if row['to_session']:
+        if row['to_session'] == sid:
+            return True
+        if ident['native_id'] and row['to_session'] == ident['native_id']:
+            return True
+        return False
+    if row['to_name'] and ident['name'] and row['to_name'].lower() == ident['name'].lower():
+        return True
+    if row['to_agent'] and row['to_agent'] == ident['agent']:
+        hint = row['to_cwd_hint'] or ''
+        if not hint or hint.lower() in (ident['cwd'] or '').lower():
+            return True
+    return False
+
+
+def fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=50):
+    ident = upsert_session(conn, ident)
+    sid = ident['session_id']
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        if unread_only:
+            rows = conn.execute(
+                '''
+                SELECT m.*
+                FROM messages m
+                LEFT JOIN receipts r ON r.message_id = m.id AND r.session_id = ?
+                WHERE r.message_id IS NULL
+                ORDER BY m.id ASC
+                ''',
+                (sid,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                '''
+                SELECT m.*, (r.message_id IS NOT NULL) AS is_read
+                FROM messages m
+                LEFT JOIN receipts r ON r.message_id = m.id AND r.session_id = ?
+                ORDER BY m.id DESC
+                LIMIT ?
+                ''',
+                (sid, int(limit) * 3),
+            ).fetchall()
+            rows = list(reversed(rows))
+
+        matched = []
+        now = time.time()
+        for row in rows:
+            if not message_matches_recipient(row, ident):
+                continue
+            if not row['broadcast'] and row['to_session'] is None and mark_read:
+                claimed = conn.execute(
+                    'UPDATE messages SET to_session = ? WHERE id = ? AND to_session IS NULL',
+                    (sid, row['id']),
+                ).rowcount
+                if claimed == 0:
+                    continue
+            if mark_read:
+                conn.execute(
+                    'INSERT OR IGNORE INTO receipts (message_id, session_id, read_at) VALUES (?, ?, ?)',
+                    (row['id'], sid, now),
+                )
+            matched.append({
+                'id': row['id'],
+                'created_at': fmt_ts(row['created_at']),
+                'from_session': row['from_session'],
+                'from_agent': row['from_agent'],
+                'from_name': row['from_name'] or row['from_agent'],
+                'from_cwd': row['from_cwd'],
+                'reply_to': row['reply_to'],
+                'broadcast': bool(row['broadcast']),
+                'body': row['body'],
+            })
+            if len(matched) >= limit:
+                break
+        conn.execute('COMMIT')
+    except Exception:
+        conn.execute('ROLLBACK')
+        raise
+    return ident, matched
+
+
+def count_unread(conn, ident):
+    _, items = fetch_inbox(conn, ident, unread_only=True, mark_read=False, limit=100)
+    return len(items)
+
+
+def fmt_ts(epoch):
+    return dt.datetime.fromtimestamp(float(epoch)).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def format_hook_messages(ident, items):
+    lines = [
+        f'[세션 우편함 | 내 세션: {ident["name"]} ({ident["session_id"]})] 새 메시지 {len(items)}건:'
+    ]
+    for m in items:
+        tag = '전체' if m['broadcast'] else '직접'
+        rep = f' (답장대상 #{m["reply_to"]})' if m['reply_to'] else ''
+        lines.append(
+            f'- #{m["id"]} [{tag}] {m["from_name"]} ({m["from_agent"]}, {m["created_at"]}){rep}:\n  {m["body"]}'
+        )
+    lines.append('답장하려면 agent-mail(또는 mail_send 도구)로 보낸이에게 메시지를 보내세요.')
+    return '\n'.join(lines)
+
+
+def run_hook(kind):
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    if kind == 'agy':
+        event = payload.get('hookEventName') or ''
+        if event == 'PreInvocation' and int(payload.get('invocationNum', 0) or 0) != 0:
+            print('{}')
+            return
+        conv_id = payload.get('conversationId') or ''
+        cwd = payload.get('cwd') or os.getcwd()
+        ident = resolve_identity(agent='agy', cwd=cwd, native_id=conv_id)
+        conn = connect_db()
+        try:
+            ident, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True)
+        finally:
+            conn.close()
+        if not items:
+            print('{}')
+            return
+        msg = format_hook_messages(ident, items)
+        print(json.dumps({
+            'injectSteps': [
+                {
+                    'systemMessage': {
+                        'systemMessage': msg,
+                    }
+                }
+            ]
+        }, ensure_ascii=False))
+        return
+
+    if kind == 'claude':
+        event = payload.get('hook_event_name') or 'UserPromptSubmit'
+        sess_id = payload.get('session_id') or ''
+        cwd = payload.get('cwd') or os.getcwd()
+        ident = resolve_identity(agent='claude', cwd=cwd, native_id=sess_id)
+        conn = connect_db()
+        try:
+            ident, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True)
+        finally:
+            conn.close()
+        if not items:
+            return
+        msg = format_hook_messages(ident, items)
+        print(json.dumps({
+            'hookSpecificOutput': {
+                'hookEventName': event,
+                'additionalContext': msg,
+            }
+        }, ensure_ascii=False))
+        return
+
+    if kind == 'codex':
+        event = payload.get('hook_event_name') or payload.get('hookEventName') or 'UserPromptSubmit'
+        sess_id = payload.get('session_id') or payload.get('thread_id') or ''
+        cwd = payload.get('cwd') or os.getcwd()
+        ident = resolve_identity(agent='codex', cwd=cwd, native_id=sess_id)
+        conn = connect_db()
+        try:
+            ident, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True)
+        finally:
+            conn.close()
+        if not items:
+            return
+        msg = format_hook_messages(ident, items)
+        print(json.dumps({
+            'hookSpecificOutput': {
+                'hookEventName': event,
+                'additionalContext': msg,
+            }
+        }, ensure_ascii=False))
+        return
+
+
+MCP_TOOLS = [
+    {
+        'name': 'mail_whoami',
+        'description': 'Register or update this session in the shared Claude/Codex/Antigravity mailbox and inspect its session_id, alias name, and unread count.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'name': {
+                    'type': 'string',
+                    'description': 'Optional friendly alias for this session (e.g. map, survey, reviewer).',
+                },
+                'cwd': {
+                    'type': 'string',
+                    'description': 'Optional working directory override.',
+                },
+                'native_id': {
+                    'type': 'string',
+                    'description': 'Optional native conversation/thread UUID (e.g. Codex thread ID for codex queue).',
+                },
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'mail_peers',
+        'description': 'List active Claude Code, Codex CLI, and Antigravity sessions registered in the local shared mailbox.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'include_dead': {
+                    'type': 'boolean',
+                    'description': 'Include exited sessions from recent history (default false).',
+                },
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'mail_send',
+        'description': 'Send a message to another Claude, Codex, or Antigravity session (by alias name, session_id, agent name claude/codex/agy, agent:folder, or all).',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'to': {
+                    'type': 'string',
+                    'description': 'Recipient: session alias (e.g. survey), session_id, agent type (claude, codex, agy), agent:folder (claude:restaurant-explorer), or all.',
+                },
+                'body': {
+                    'type': 'string',
+                    'description': 'Plain-text message content to deliver.',
+                },
+                'reply_to': {
+                    'type': 'integer',
+                    'description': 'Optional message ID being replied to.',
+                },
+                'wake_codex': {
+                    'type': 'boolean',
+                    'description': 'If recipient is a Codex session with a known thread ID, also push into codex queue (default false).',
+                },
+            },
+            'required': ['to', 'body'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'mail_inbox',
+        'description': 'Fetch messages addressed to this session from the shared mailbox.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'unread_only': {
+                    'type': 'boolean',
+                    'description': 'Return only unread messages (default true).',
+                },
+                'mark_read': {
+                    'type': 'boolean',
+                    'description': 'Mark returned messages as read (default true).',
+                },
+                'limit': {
+                    'type': 'integer',
+                    'description': 'Maximum messages to return (default 20).',
+                },
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'mail_wait',
+        'description': 'Wait for a new unread message to arrive for this session (useful right after mail_send when expecting a live reply).',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'timeout_seconds': {
+                    'type': 'number',
+                    'description': 'Seconds to wait before returning (default 30, max 120).',
+                },
+            },
+            'additionalProperties': False,
+        },
+    },
+]
+
+
+def read_mcp_message(stream):
+    while True:
+        line = stream.readline()
+        if not line:
+            return None, None
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith(b'content-length:'):
+            length = int(stripped.split(b':', 1)[1].strip())
+            while True:
+                hdr = stream.readline()
+                if not hdr or not hdr.strip():
+                    break
+            body = stream.read(length)
+            if not body:
+                return None, None
+            return json.loads(body.decode('utf-8')), 'lsp'
+        return json.loads(stripped.decode('utf-8')), 'line'
+
+
+def write_mcp_message(stream, obj, mode):
+    raw = json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    if mode == 'lsp':
+        header = f'Content-Length: {len(raw)}\r\n\r\n'.encode('ascii')
+        stream.write(header + raw)
+    else:
+        stream.write(raw + b'\n')
+    stream.flush()
+
+
+def run_mcp(agent, session_id=None, name=None):
+    ident = resolve_identity(agent=agent, session_id=session_id, name=name)
+    conn = connect_db()
+    try:
+        ident = upsert_session(conn, ident)
+    finally:
+        conn.close()
+
+    stdin_buf = sys.stdin.buffer
+    stdout_buf = sys.stdout.buffer
+
+    while True:
+        try:
+            msg, mode = read_mcp_message(stdin_buf)
+        except Exception:
+            continue
+        if msg is None:
+            break
+        if not isinstance(msg, dict):
+            continue
+
+        method = msg.get('method') or ''
+        req_id = msg.get('id', None)
+        is_notification = 'id' not in msg
+
+        if is_notification:
+            continue
+
+        if method == 'initialize':
+            params = msg.get('params') or {}
+            client_ver = params.get('protocolVersion') or '2024-11-05'
+            ver = client_ver if client_ver in SUPPORTED_MCP_VERSIONS else '2025-03-26'
+            write_mcp_message(
+                stdout_buf,
+                {
+                    'jsonrpc': '2.0',
+                    'id': req_id,
+                    'result': {
+                        'protocolVersion': ver,
+                        'capabilities': {'tools': {}},
+                        'serverInfo': {'name': 'agent-mail', 'version': '1.0.0'},
+                    },
+                },
+                mode,
+            )
+            continue
+
+        if method == 'ping':
+            write_mcp_message(stdout_buf, {'jsonrpc': '2.0', 'id': req_id, 'result': {}}, mode)
+            continue
+
+        if method == 'tools/list':
+            write_mcp_message(
+                stdout_buf,
+                {'jsonrpc': '2.0', 'id': req_id, 'result': {'tools': MCP_TOOLS}},
+                mode,
+            )
+            continue
+
+        if method == 'tools/call':
+            params = msg.get('params') or {}
+            tname = params.get('name') or ''
+            targs = params.get('arguments') or {}
+            try:
+                result_obj = handle_mcp_tool(ident, tname, targs)
+                write_mcp_message(
+                    stdout_buf,
+                    {
+                        'jsonrpc': '2.0',
+                        'id': req_id,
+                        'result': {
+                            'content': [
+                                {
+                                    'type': 'text',
+                                    'text': json.dumps(result_obj, ensure_ascii=False, indent=2),
+                                }
+                            ],
+                            'isError': False,
+                        },
+                    },
+                    mode,
+                )
+            except Exception as exc:
+                write_mcp_message(
+                    stdout_buf,
+                    {
+                        'jsonrpc': '2.0',
+                        'id': req_id,
+                        'result': {
+                            'content': [{'type': 'text', 'text': f'Error: {exc}'}],
+                            'isError': True,
+                        },
+                    },
+                    mode,
+                )
+            continue
+
+        write_mcp_message(
+            stdout_buf,
+            {
+                'jsonrpc': '2.0',
+                'id': req_id,
+                'error': {'code': -32601, 'message': f'Method not found: {method}'},
+            },
+            mode,
+        )
+
+
+def handle_mcp_tool(ident, tname, targs):
+    if tname == 'mail_whoami':
+        if targs.get('name'):
+            ident['name'] = str(targs['name']).strip()
+        if targs.get('cwd'):
+            ident['cwd'] = os.path.abspath(str(targs['cwd']))
+        if targs.get('native_id'):
+            ident['native_id'] = str(targs['native_id']).strip()
+        conn = connect_db()
+        try:
+            updated = upsert_session(conn, ident)
+            ident.update(updated)
+            unread = count_unread(conn, ident)
+            return {
+                'session_id': ident['session_id'],
+                'agent': ident['agent'],
+                'name': ident['name'],
+                'cwd': ident['cwd'],
+                'pid': ident['pid'],
+                'native_id': ident['native_id'],
+                'unread_count': unread,
+            }
+        finally:
+            conn.close()
+
+    if tname == 'mail_peers':
+        include_dead = bool(targs.get('include_dead', False))
+        conn = connect_db()
+        try:
+            upsert_session(conn, ident)
+            return {'self': ident['session_id'], 'sessions': list_sessions(conn, include_dead=include_dead)}
+        finally:
+            conn.close()
+
+    if tname == 'mail_send':
+        conn = connect_db()
+        try:
+            return send_message(
+                conn,
+                ident,
+                to=str(targs.get('to') or ''),
+                body=str(targs.get('body') or ''),
+                reply_to=targs.get('reply_to'),
+                wake_codex=bool(targs.get('wake_codex', False)),
+            )
+        finally:
+            conn.close()
+
+    if tname == 'mail_inbox':
+        unread_only = bool(targs.get('unread_only', True))
+        mark_read = bool(targs.get('mark_read', True))
+        limit = max(1, min(100, int(targs.get('limit', 20) or 20)))
+        conn = connect_db()
+        try:
+            updated, items = fetch_inbox(
+                conn, ident, unread_only=unread_only, mark_read=mark_read, limit=limit
+            )
+            ident.update(updated)
+            return {'session_id': ident['session_id'], 'name': ident['name'], 'messages': items}
+        finally:
+            conn.close()
+
+    if tname == 'mail_wait':
+        timeout = max(1.0, min(120.0, float(targs.get('timeout_seconds', 30) or 30)))
+        deadline = time.time() + timeout
+        while True:
+            conn = connect_db()
+            try:
+                updated, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=20)
+                ident.update(updated)
+            finally:
+                conn.close()
+            if items or time.time() >= deadline:
+                return {
+                    'session_id': ident['session_id'],
+                    'name': ident['name'],
+                    'timed_out': len(items) == 0,
+                    'messages': items,
+                }
+            time.sleep(0.5)
+
+    raise ValueError(f'Unknown tool: {tname}')
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog='agent-mail',
+        description='Shared local session mailbox for Claude Code, Codex CLI, and Antigravity.',
+    )
+    sub = p.add_subparsers(dest='cmd')
+
+    for sname in ('whoami', 'register'):
+        sp = sub.add_parser(sname, help='Register or inspect current session identity.')
+        sp.add_argument('--agent', choices=['claude', 'codex', 'agy', 'cli'])
+        sp.add_argument('--session', help='Explicit session_id override.')
+        sp.add_argument('--name', help='Friendly alias for this session.')
+        sp.add_argument('--cwd', help='Working directory.')
+        sp.add_argument('--native-id', help='Native conversation or Codex thread UUID.')
+
+    sp_peers = sub.add_parser('peers', help='List active sessions.')
+    sp_peers.add_argument('--all', action='store_true', help='Include exited sessions.')
+    sp_peers.add_argument('--json', action='store_true', help='Output JSON.')
+
+    sp_send = sub.add_parser('send', help='Send a message to another session.')
+    sp_send.add_argument('--to', required=True, help='Recipient name, session_id, agent, agent:folder, or all.')
+    sp_send.add_argument('--agent', choices=['claude', 'codex', 'agy', 'cli'], help='Sender agent override.')
+    sp_send.add_argument('--session', help='Sender session_id override.')
+    sp_send.add_argument('--name', help='Sender alias override.')
+    sp_send.add_argument('--reply-to', type=int, help='Message ID being replied to.')
+    sp_send.add_argument('--wake-codex', action='store_true', help='Also push into codex queue when thread ID is known.')
+    sp_send.add_argument('body', nargs='*', help='Message body (reads stdin if omitted).')
+
+    sp_inbox = sub.add_parser('inbox', help='Read messages for this session.')
+    sp_inbox.add_argument('--agent', choices=['claude', 'codex', 'agy', 'cli'])
+    sp_inbox.add_argument('--session', help='Recipient session_id override.')
+    sp_inbox.add_argument('--name', help='Recipient alias override.')
+    sp_inbox.add_argument('--all', action='store_true', help='Include already-read messages.')
+    sp_inbox.add_argument('--peek', action='store_true', help='Do not mark messages as read.')
+    sp_inbox.add_argument('--limit', type=int, default=20)
+    sp_inbox.add_argument('--json', action='store_true', help='Output JSON.')
+
+    sp_wait = sub.add_parser('wait', help='Wait for a new unread message.')
+    sp_wait.add_argument('--agent', choices=['claude', 'codex', 'agy', 'cli'])
+    sp_wait.add_argument('--session', help='Recipient session_id override.')
+    sp_wait.add_argument('--name', help='Recipient alias override.')
+    sp_wait.add_argument('--timeout', type=float, default=30.0)
+    sp_wait.add_argument('--json', action='store_true', help='Output JSON.')
+
+    sp_del = sub.add_parser('delete-message', help='Delete a message by ID (for test cleanup).')
+    sp_del.add_argument('ids', nargs='+', type=int)
+
+    sp_unreg = sub.add_parser('unregister', help='Remove a session record by session_id.')
+    sp_unreg.add_argument('session_ids', nargs='+')
+
+    sp_mcp = sub.add_parser('mcp', help='Start the stdio MCP server.')
+    sp_mcp.add_argument('--agent', choices=['claude', 'codex', 'agy', 'cli'])
+    sp_mcp.add_argument('--session')
+    sp_mcp.add_argument('--name')
+
+    sp_hook = sub.add_parser('hook', help='Run lifecycle hook handler.')
+    sp_hook.add_argument('kind', choices=['claude', 'agy', 'codex'])
+
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    cmd = args.cmd or 'peers'
+
+    if cmd == 'hook':
+        run_hook(args.kind)
+        return
+
+    if cmd == 'mcp':
+        run_mcp(args.agent, session_id=args.session, name=args.name)
+        return
+
+    if cmd in ('whoami', 'register'):
+        ident = resolve_identity(
+            agent=args.agent,
+            session_id=args.session,
+            name=args.name,
+            cwd=args.cwd,
+            native_id=args.native_id,
+        )
+        conn = connect_db()
+        try:
+            saved = upsert_session(conn, ident)
+            saved['unread_count'] = count_unread(conn, saved)
+        finally:
+            conn.close()
+        print(json.dumps(saved, ensure_ascii=False, indent=2))
+        return
+
+    if cmd == 'peers':
+        conn = connect_db()
+        try:
+            items = list_sessions(conn, include_dead=bool(getattr(args, 'all', False)))
+        finally:
+            conn.close()
+        if getattr(args, 'json', False):
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+            return
+        if not items:
+            print('No active sessions.')
+            return
+        for s in items:
+            st = 'alive' if s['alive'] else 'dead'
+            print(f'{s["session_id"]:<16} {s["agent"]:<7} {s["name"]:<26} {st:<6} {s["last_seen"]}  {s["cwd"]}')
+        return
+
+    if cmd == 'send':
+        body = ' '.join(args.body).strip() if args.body else sys.stdin.read().strip()
+        ident = resolve_identity(agent=args.agent, session_id=args.session, name=args.name)
+        conn = connect_db()
+        try:
+            res = send_message(
+                conn,
+                ident,
+                to=args.to,
+                body=body,
+                reply_to=args.reply_to,
+                wake_codex=args.wake_codex,
+            )
+        finally:
+            conn.close()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    if cmd == 'inbox':
+        ident = resolve_identity(agent=args.agent, session_id=args.session, name=args.name)
+        conn = connect_db()
+        try:
+            saved, items = fetch_inbox(
+                conn,
+                ident,
+                unread_only=not args.all,
+                mark_read=not args.peek,
+                limit=args.limit,
+            )
+        finally:
+            conn.close()
+        if args.json:
+            print(json.dumps({'session_id': saved['session_id'], 'name': saved['name'], 'messages': items}, ensure_ascii=False, indent=2))
+            return
+        if not items:
+            print(f'No {"" if args.all else "unread "}messages for {saved["name"]} ({saved["session_id"]}).')
+            return
+        for m in items:
+            print(f'#{m["id"]} [{m["created_at"]}] {m["from_name"]} ({m["from_agent"]}): {m["body"]}')
+        return
+
+    if cmd == 'wait':
+        ident = resolve_identity(agent=args.agent, session_id=args.session, name=args.name)
+        res = handle_mcp_tool(ident, 'mail_wait', {'timeout_seconds': args.timeout})
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        if not res['messages']:
+            print('Timed out with no new messages.')
+            return
+        for m in res['messages']:
+            print(f'#{m["id"]} [{m["created_at"]}] {m["from_name"]} ({m["from_agent"]}): {m["body"]}')
+        return
+
+    if cmd == 'delete-message':
+        conn = connect_db()
+        try:
+            for mid in args.ids:
+                conn.execute('DELETE FROM receipts WHERE message_id = ?', (mid,))
+                conn.execute('DELETE FROM messages WHERE id = ?', (mid,))
+        finally:
+            conn.close()
+        return
+
+    if cmd == 'unregister':
+        conn = connect_db()
+        try:
+            for sid in args.session_ids:
+                conn.execute('DELETE FROM receipts WHERE session_id = ?', (sid,))
+                conn.execute('DELETE FROM sessions WHERE session_id = ?', (sid,))
+        finally:
+            conn.close()
+        return
+
+
+if __name__ == '__main__':
+    main()

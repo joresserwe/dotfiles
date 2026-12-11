@@ -57,6 +57,35 @@ install_claude_settings() {
   fi
 }
 
+install_claude_mcp() {
+  local target="${CLAUDE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/claude}/.claude.json"
+  local cmd='if [ -n "$DOTFILES_PATH" ]; then d="$DOTFILES_PATH"; elif [ -n "$XDG_CONFIG_HOME" ]; then d="$XDG_CONFIG_HOME/.dotfiles"; else d="$HOME/.config/.dotfiles"; fi; exec python3 "$d/bin/agent-mail" mcp --agent claude'
+  local base merged tmp
+  mkdir -p "$(dirname "$target")"
+  if [ -s "$target" ]; then
+    base="$(cat "$target")" || return 1
+  else
+    base='{}'
+  fi
+  merged="$(jq --arg cmd "$cmd" '
+    .mcpServers = ((.mcpServers // {}) + {
+      "agent-mail": {
+        "type": "stdio",
+        "command": "sh",
+        "args": ["-c", $cmd],
+        "env": {}
+      }
+    })
+  ' <<< "$base")" || return 1
+  if [ -s "$target" ] && jq -e --argjson want "$merged" '. == $want' "$target" >/dev/null 2>&1; then
+    log_skip "claude mcp already up to date: agent-mail"
+    return 0
+  fi
+  tmp="$target.tmp.$$"
+  (umask 077 && printf '%s\n' "$merged" > "$tmp") && mv "$tmp" "$target" || return 1
+  log_done "claude mcp configured: agent-mail"
+}
+
 configure_git_filters() {
   git -C "$DOTFILES_PATH" config filter.strip-claude-model.clean 'sh claude/settings-filter.sh clean'
   git -C "$DOTFILES_PATH" config filter.strip-claude-model.smudge 'sh claude/settings-filter.sh smudge'
@@ -294,6 +323,30 @@ install_antigravity() {
     skill_name="$(basename "$skill_dir")"
     _agy_link_skill "$skill_dir" "$config_dir/skills/$skill_name" || return 1
   done
+
+  local mcp_target="$config_dir/mcp_config.json"
+  local mcp_cmd='if [ -n "$DOTFILES_PATH" ]; then d="$DOTFILES_PATH"; elif [ -n "$XDG_CONFIG_HOME" ]; then d="$XDG_CONFIG_HOME/.dotfiles"; else d="$HOME/.config/.dotfiles"; fi; exec python3 "$d/bin/agent-mail" mcp --agent agy'
+  local mcp_base mcp_merged
+  if [ -s "$mcp_target" ]; then
+    mcp_base="$(cat "$mcp_target")" || return 1
+  else
+    mcp_base='{}'
+  fi
+  mcp_merged="$(jq --arg cmd "$mcp_cmd" '
+    .mcpServers = ((.mcpServers // {}) + {
+      "agent-mail": {
+        "command": "sh",
+        "args": ["-c", $cmd]
+      }
+    })
+  ' <<< "$mcp_base")" || return 1
+  if [ -s "$mcp_target" ] && jq -e --argjson want "$mcp_merged" '. == $want' "$mcp_target" >/dev/null 2>&1; then
+    log_skip "agy mcp already up to date: agent-mail"
+  else
+    tmp="$mcp_target.tmp.$$"
+    (umask 077 && printf '%s\n' "$mcp_merged" > "$tmp") && mv "$tmp" "$mcp_target" || return 1
+    log_done "agy mcp configured: agent-mail"
+  fi
 
   plugins="$("$cli" plugin list --json 2>/dev/null)" || plugins="[]"
   if [ -d "$config_dir/plugins/modern-web-guidance" ] \

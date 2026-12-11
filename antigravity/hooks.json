@@ -42,5 +42,21 @@
         "timeout": 5
       }
     ]
+  },
+  "agent-mail": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/bin/agent-mail\" hook agy",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/bin/agent-mail\" hook agy",
+        "timeout": 5
+      }
+    ]
   }
 }

@@ -411,6 +411,7 @@ if app_enabled bitwarden; then
 fi
 create_link "$DOTFILES_PATH/bin/trust-proxy-ca" "$HOME/.local/bin/trust-proxy-ca"
 create_link "$DOTFILES_PATH/bin/tmux-rebuild-patched" "$HOME/.local/bin/tmux-rebuild-patched"
+create_link "$DOTFILES_PATH/bin/agent-mail" "$HOME/.local/bin/agent-mail"
 if app_enabled codex; then
   create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
 fi
@@ -1523,6 +1524,7 @@ fi
 ensure_dir "$XDG_DATA_HOME/claude"
 
 install_claude_settings
+install_claude_mcp
 configure_git_filters
 log_done "git filter set: machine-local claude/settings.json fields kept out of git"
 create_link "$DOTFILES_PATH/claude/CLAUDE.md" "$XDG_DATA_HOME/claude/CLAUDE.md"

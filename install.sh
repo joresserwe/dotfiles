@@ -518,6 +518,7 @@ if app_enabled bitwarden; then
 fi
 rm -f "$HOME/.local/bin/bw-type"
 create_link "$DOTFILES_PATH/bin/secret-type" "$HOME/.local/bin/secret-type"
+create_link "$DOTFILES_PATH/bin/agent-mail" "$HOME/.local/bin/agent-mail"
 if app_enabled codex; then
 	create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
 fi
@@ -611,6 +612,7 @@ fi
 echo "Configuring Claude Code..."
 ensure_dir "$XDG_DATA_HOME/claude"
 install_claude_settings
+install_claude_mcp
 configure_git_filters
 create_link "$DOTFILES_PATH/claude/CLAUDE.md" "$XDG_DATA_HOME/claude/CLAUDE.md"
 if [ -L "$XDG_DATA_HOME/claude/skills" ] || [ ! -e "$XDG_DATA_HOME/claude/skills" ]; then
