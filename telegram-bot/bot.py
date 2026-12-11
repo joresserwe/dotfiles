@@ -72,7 +72,7 @@ SECRET_TYPE = MIRROR / "winget" / "secret-type.ahk"
 VOLUME_SCRIPT = Path(__file__).resolve().parent / "volume.ahk"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HOLD_SECONDS = 300
-CLAUDE_TIMEOUT = 900
+AGY_TIMEOUT = 900
 DOWNLOAD_LIMIT = 20 * 1024 * 1024
 UPLOAD_LIMIT = 50 * 1024 * 1024
 MESSAGE_LIMIT = 4000
@@ -82,7 +82,7 @@ WAKE_PORT = 9
 WAKE_REPEATS = 10
 
 log = logging.getLogger("telegram-bot")
-claude_lock = asyncio.Lock()
+agy_lock = asyncio.Lock()
 held_slots: list[subprocess.Popen] = []
 WSL: dict = {}
 
@@ -176,12 +176,13 @@ def windows_to_display(path: Path) -> str:
     return s
 
 
-async def run(*args: str, stdin: bytes | None = None, timeout: float = 60) -> tuple[int, bytes, bytes]:
+async def run(*args: str, stdin: bytes | None = None, timeout: float = 60, cwd: Path | str | None = None) -> tuple[int, bytes, bytes]:
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        cwd=cwd,
         creationflags=NO_WINDOW,
     )
     try:
@@ -785,46 +786,53 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     tg_file = await media.get_file()
     await tg_file.download_to_drive(dest)
     if msg.caption:
-        await ask_claude(update, ctx, f"사용자가 휴대폰에서 파일을 보냈다: {wsl_path}\n\n요청: {msg.caption}")
+        await ask_agy(update, ctx, f"사용자가 휴대폰에서 파일을 보냈다: {wsl_path}\n\n요청: {msg.caption}")
     else:
         await msg.reply_text(f"📥 {windows_to_display(dest)}")
 
 
-async def ask_claude(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prompt: str) -> None:
+async def ask_agy(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prompt: str) -> None:
     typing = asyncio.create_task(keep_typing(update, ctx))
     try:
-        async with claude_lock:
+        async with agy_lock:
             state = load_json(STATE_FILE)
-            session = state.get("claude_session", "")
-            argv = macos.claude_command(session, state.get("claude_model")) if MAC else wsl_script(
-                "claude-run.sh", uuid.uuid4().hex, session or "-", state.get("claude_model") or "-"
-            )
+            session = state.get("agy_session", "")
+            model = state.get("agy_model", DEFAULT_MODEL)
+            if MAC:
+                argv = macos.agy_command(prompt, session, model)
+                stdin_data, cwd = None, macos.AGY_WORKSPACE
+            else:
+                argv = wsl_script("agy-run.sh", uuid.uuid4().hex, session or "-", model or "-")
+                stdin_data, cwd = prompt.encode("utf-8"), None
             try:
-                rc, out, err = await run(*argv, stdin=prompt.encode("utf-8"), timeout=CLAUDE_TIMEOUT)
+                rc, out, err = await run(*argv, stdin=stdin_data, timeout=AGY_TIMEOUT, cwd=cwd)
             except TimeoutError:
-                await update.effective_message.reply_text(f"⚠️ Claude가 {CLAUDE_TIMEOUT // 60}분 안에 끝내지 못했어요")
+                await update.effective_message.reply_text(f"⚠️ agy가 {AGY_TIMEOUT // 60}분 안에 끝내지 못했어요")
                 return
             try:
                 result = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
             except (ValueError, IndexError):
                 detail = (err or out).decode("utf-8", "replace").strip()[-1500:]
                 if session:
-                    state.pop("claude_session", None)
+                    state.pop("agy_session", None)
                     save_state(state)
-                await update.effective_message.reply_text(f"⚠️ Claude 실행 실패 (대화는 새로 시작돼요)\n{detail}")
+                await update.effective_message.reply_text(f"⚠️ agy 실행 실패 (대화는 새로 시작돼요)\n{detail}")
                 return
-            if result.get("session_id"):
-                state["claude_session"] = result["session_id"]
-            usage = result.get("modelUsage") or {}
-            if usage:
-                main_model = max(usage, key=lambda m: usage[m].get("outputTokens", 0))
-                state.setdefault("claude_seen", {})[state.get("claude_model") or "default"] = main_model
+            if result.get("status") not in (None, "SUCCESS"):
+                detail = (result.get("error") or err.decode("utf-8", "replace")).strip()[-1500:]
+                if session:
+                    state.pop("agy_session", None)
+                    save_state(state)
+                await update.effective_message.reply_text(f"⚠️ agy 실행 실패 (대화는 새로 시작돼요)\n{detail}")
+                return
+            if result.get("conversation_id"):
+                state["agy_session"] = result["conversation_id"]
             save_state(state)
     finally:
         typing.cancel()
     if result.get("prompt_reset"):
-        await update.effective_message.reply_text("🆕 봇 기능이 바뀌어서 Claude 대화를 새로 시작했어요")
-    await reply_long(update, result.get("result") or "")
+        await update.effective_message.reply_text("🆕 봇 기능이 바뀌어서 agy 대화를 새로 시작했어요")
+    await reply_long(update, result.get("response") or "")
     if MAC:
         return
     for f in result.get("files", []):
@@ -835,47 +843,47 @@ async def ask_claude(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prompt: str
 
 @owner_only
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await ask_claude(update, ctx, update.effective_message.text)
+    await ask_agy(update, ctx, update.effective_message.text)
 
 
 @owner_only
 async def cmd_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     state = load_json(STATE_FILE)
-    state.pop("claude_session", None)
+    state.pop("agy_session", None)
     save_state(state)
-    await update.effective_message.reply_text("🆕 Claude 대화를 새로 시작해요")
+    await update.effective_message.reply_text("🆕 agy 대화를 새로 시작해요")
 
 
+DEFAULT_MODEL = "gemini-4-neon-medium"
 MODELS = [
-    ("haiku", "Haiku", "가장 빠름"),
-    ("sonnet", "Sonnet", "빠르고 가벼움"),
-    ("opus", "Opus", "가장 똑똑함"),
+    ("gemini-4-neon-low", "Neon Low", "가장 빠름"),
+    ("gemini-4-neon-medium", "Neon Medium", "기본 · 균형"),
+    ("gemini-4-neon-high", "Neon High", "복잡한 추론"),
+    ("gemini-4-neon-xhigh", "Neon XHigh", "최대 추론"),
+    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "계획·실행 분업"),
     ("", "계정 기본값", ""),
 ]
 
 
 def default_model_desc() -> str:
-    return f"Claude Code 설정: {WSL['claude_default']}" if WSL.get("claude_default") else "Claude Code 기본 설정"
+    return f"agy 설정: {WSL['agy_default']}" if WSL.get("agy_default") else "agy 기본 설정"
 
 
 def model_menu(state: dict):
-    current = state.get("claude_model", "")
+    current = state.get("agy_model", DEFAULT_MODEL)
     rows = [[InlineKeyboardButton(
         f"{'✅ ' if key == current else ''}{label} · {desc or default_model_desc()}", callback_data=f"model:{key}"
     )] for key, label, desc in MODELS]
     label = next((label for key, label, _ in MODELS if key == current), current)
     if not current:
         label += f" ({default_model_desc()})"
-    seen = state.get("claude_seen", {}).get(current or "default")
-    used = f"\n마지막 응답 모델: {seen}" if seen else ""
-    return f"🧠 지금 모델: {label}{used}\n바꿀 모델을 골라주세요 (대화는 이어져요)", InlineKeyboardMarkup(rows)
+    return f"🧠 지금 모델: {label}\n바꿀 모델을 골라주세요 (대화는 이어져요)", InlineKeyboardMarkup(rows)
 
 
 @owner_only
 async def cmd_model(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if MAC:
-        config_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
-        WSL["claude_default"] = load_json(config_dir / "settings.json").get("model")
+        WSL["agy_default"] = load_json(Path.home() / ".gemini/antigravity-cli/settings.json").get("model")
     else:
         try:
             await wsl_env()
@@ -913,8 +921,8 @@ COMMANDS = [
     ("get", "파일 받기 (/get ~/경로)"),
     ("v", "Hyper+V로 입력할 텍스트 (/v 텍스트)"),
     ("volume", "볼륨 조절 (/volume 30, +10, mute)"),
-    ("new", "Claude 대화 새로 시작"),
-    ("model", "Claude 모델 선택"),
+    ("new", "agy 대화 새로 시작"),
+    ("model", "agy 모델 선택"),
     ("btw", "실행 중인 Claude·Codex 세션 현황"),
     ("lock", "화면 잠금"),
     ("screenoff", "화면 끄기"),
@@ -941,14 +949,14 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if MAC:
         await update.effective_message.reply_text(
             "Mac 명령 목록\n\n" + lines +
-            "\n\n일반 메시지는 Claude와 대화해요. 받은 파일은 ~/Documents/telegram-inbox에 저장해요. "
+            "\n\n일반 메시지는 agy와 대화해요. 받은 파일은 ~/Documents/telegram-inbox에 저장해요. "
             "/get 파일명은 이 폴더를 기준으로 찾아요. 다른 홈 폴더의 파일과 클립보드 공유는 Mac에서 승인하세요."
         )
         return
     await update.effective_message.reply_text(
-        "그냥 보낸 텍스트는 Claude가 처리해요 (예: 다운로드 폴더에 있는 pdf 보내줘, 볼륨 30으로 해줘).\n"
+        "그냥 보낸 텍스트는 agy가 처리해요 (예: 다운로드 폴더에 있는 pdf 보내줘, 볼륨 30으로 해줘).\n"
         "아래 명령도 말로 시켜도 돼요 (예: 화면 잠가줘, 스크린샷 찍어줘).\n"
-        "사진·파일은 Documents/telegram-inbox에 저장되고, 설명을 붙이면 Claude가 그 파일로 작업해요.\n\n"
+        "사진·파일은 Documents/telegram-inbox에 저장되고, 설명을 붙이면 agy가 그 파일로 작업해요.\n\n"
         + lines
     )
 
@@ -957,7 +965,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data or ""
-    if data.startswith("model:") and data.split(":", 1)[1] == load_json(STATE_FILE).get("claude_model", ""):
+    if data.startswith("model:") and data.split(":", 1)[1] == load_json(STATE_FILE).get("agy_model", DEFAULT_MODEL):
         await query.answer("이미 선택된 모델이에요")
         return
     await query.answer()
@@ -982,7 +990,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if key not in {k for k, _, _ in MODELS}:
             return
         state = load_json(STATE_FILE)
-        state["claude_model"] = key
+        state["agy_model"] = key
         save_state(state)
         text, keys = model_menu(state)
         await edit(query, text, reply_markup=keys)

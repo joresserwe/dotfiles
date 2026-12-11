@@ -43,15 +43,15 @@ while IFS= read -r line || [ -n "$line" ]; do
   esac
 done <"$here/blocked-paths.txt"
 
-claude_default="$(jq -r '.model // empty' "$(var_value CLAUDE_CONFIG_DIR)/settings.json" 2>/dev/null)"
+agy_default="$(jq -r '.model // empty' "$HOME/.gemini/antigravity-cli/settings.json" 2>/dev/null)"
 
 jq -cn \
   --arg home "$HOME" \
-  --arg claude_default "$claude_default" \
+  --arg agy_default "$agy_default" \
   --arg win_home "$win_home" \
   --arg inbox "$docs/telegram-inbox" \
   --arg runtime "${XDG_RUNTIME_DIR:-/tmp}/telegram-bot" \
   --argjson paths "$(printf '%s\n' "${paths[@]}" | jq -R . | jq -cs .)" \
   --argjson names "$(printf '%s\n' "${names[@]}" | jq -R . | jq -cs .)" \
-  '{home: $home, win_home: $win_home, inbox: $inbox, runtime: $runtime, claude_default: $claude_default,
+  '{home: $home, win_home: $win_home, inbox: $inbox, runtime: $runtime, agy_default: $agy_default,
     blocked: {paths: $paths, names: $names}}'

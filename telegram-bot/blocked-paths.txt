@@ -9,6 +9,7 @@ $XDG_CONFIG_HOME/git/credentials
 ~/.password-store
 ~/.claude
 $CLAUDE_CONFIG_DIR
+~/.gemini
 $XDG_DATA_HOME/keyrings
 $XDG_CONFIG_HOME/gh
 $XDG_CONFIG_HOME/Bitwarden CLI

@@ -127,9 +127,93 @@ class MacCommands(unittest.IsolatedAsyncioTestCase):
 
     async def test_reset_persists_model(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(bot, "STATE_FILE", Path(tmp) / "state.json"):
-            bot.save_state({"claude_session": "example", "claude_model": "sonnet"})
+            bot.save_state({"agy_session": "example", "agy_model": "gemini-4-neon-high"})
             await self.command("/new")
-            self.assertEqual(bot.load_json(bot.STATE_FILE), {"claude_model": "sonnet"})
+            self.assertEqual(bot.load_json(bot.STATE_FILE), {"agy_model": "gemini-4-neon-high"})
+
+    async def test_agy_default_model_and_chat_flow(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bot, "STATE_FILE", Path(tmp) / "state.json"):
+            text, _ = bot.model_menu(bot.load_json(bot.STATE_FILE))
+            self.assertIn("Neon Medium", text)
+            seen = []
+
+            async def fake_run(*argv, **kwargs):
+                seen.append((argv, kwargs))
+                return 0, json.dumps({
+                    "conversation_id": "conv-123",
+                    "status": "SUCCESS",
+                    "response": "안녕",
+                }).encode(), b""
+
+            payload = {"update_id": 2, "message": {"message_id": 3, "date": 1, "text": "-leading dash",
+                       "from": {"id": 42, "is_bot": False, "first_name": "Test"},
+                       "chat": {"id": 42, "type": "private"}}}
+            with patch.object(bot, "run", fake_run):
+                self.transport.calls.clear()
+                await self.app.process_update(Update.de_json(payload, self.app.bot))
+                argv, kwargs = seen[-1]
+                self.assertEqual(argv[0], "agy")
+                self.assertIn("--model", argv)
+                self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon-medium")
+                self.assertEqual(argv[-1], "-p=-leading dash")
+                self.assertEqual(kwargs["cwd"], bot.macos.AGY_WORKSPACE)
+                self.assertEqual(bot.load_json(bot.STATE_FILE)["agy_session"], "conv-123")
+
+                await self.app.process_update(Update.de_json(payload, self.app.bot))
+                argv2, _ = seen[-1]
+                self.assertIn("--resume", argv2)
+                self.assertEqual(argv2[argv2.index("--resume") + 1], "conv-123")
+
+            async def failing_run(*argv, **kwargs):
+                return 1, json.dumps({"conversation_id": "", "status": "ERROR", "error": "boom"}).encode(), b""
+
+            with patch.object(bot, "run", failing_run):
+                self.transport.calls.clear()
+                await self.app.process_update(Update.de_json(payload, self.app.bot))
+                self.assertNotIn("agy_session", bot.load_json(bot.STATE_FILE))
+
+    def test_agy_guard_policy(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("agy_guard", Path(__file__).parent / "agy-guard.py")
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret_dir = root / ".ssh"
+            secret_dir.mkdir()
+            (secret_dir / "id_ed25519").write_text("secret")
+            safe_dir = root / "Downloads"
+            safe_dir.mkdir()
+            safe_file = safe_dir / "report.pdf"
+            safe_file.write_text("ok")
+            escape_link = safe_dir / "escape"
+            escape_link.symlink_to(secret_dir / "id_ed25519")
+
+            blocked_paths = [str(secret_dir), str(secret_dir.resolve())]
+            blocked_names = [".env", ".env.*", "*.pem", "*.key"]
+            ev = lambda name, args: guard.evaluate(
+                {"toolCall": {"name": name, "args": args}, "cwd": str(root)},
+                blocked_paths, blocked_names, str(root),
+            )["decision"]
+
+            self.assertEqual(ev("read_file", {"Path": str(safe_file)}), "auto_approve")
+            self.assertEqual(ev("read_file", {"Path": str(secret_dir / "id_ed25519")}), "deny")
+            self.assertEqual(ev("read_file", {"Path": str(escape_link)}), "deny")
+            self.assertEqual(ev("read_file", {"Path": str(safe_dir / ".env.local")}), "deny")
+            self.assertEqual(ev("read_file", {"Path": str(safe_dir / "cert.pem")}), "deny")
+            self.assertEqual(ev("write_file", {"Path": str(safe_file)}), "deny")
+            self.assertEqual(ev("run_command", {"CommandLine": f"tg-send {safe_file}"}), "auto_approve")
+            self.assertEqual(ev("run_command", {"CommandLine": 'tg-cmd v "hello & world"'}), "auto_approve")
+            self.assertEqual(ev("run_command", {"CommandLine": f"ls {safe_dir}"}), "auto_approve")
+            self.assertEqual(ev("run_command", {"CommandLine": f"tg-send {safe_file}; rm -rf /"}), "deny")
+            self.assertEqual(ev("run_command", {"CommandLine": "tg-send $(whoami)"}), "deny")
+            self.assertEqual(ev("run_command", {"CommandLine": "/tmp/tg-send foo"}), "deny")
+            self.assertEqual(ev("run_command", {"CommandLine": f"find {safe_dir} -exec sh -c id \\;"}), "deny")
+            self.assertEqual(ev("run_command", {"CommandLine": f"fd -x rm {safe_dir}"}), "deny")
+            self.assertEqual(ev("run_command", {"CommandLine": f"rg --pre=sh foo {safe_dir}"}), "deny")
+            self.assertEqual(ev("run_command", {"CommandLine": f"ls {secret_dir}"}), "deny")
+            self.assertEqual(ev("run_command", {"CommandLine": "rm -rf /tmp/x"}), "deny")
 
 
 if __name__ == "__main__":
