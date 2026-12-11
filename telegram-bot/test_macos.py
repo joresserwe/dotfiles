@@ -131,6 +131,23 @@ class MacCommands(unittest.IsolatedAsyncioTestCase):
             await self.command("/new")
             self.assertEqual(bot.load_json(bot.STATE_FILE), {"agy_model": "gemini-4-neon-high"})
 
+    async def test_quiet_command(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bot, "STATE_FILE", Path(tmp) / "state.json"):
+            [reply] = await self.command("/quiet")
+            self.assertIn("00:00~08:00", reply["text"])
+            self.assertIn("reply_markup", reply)
+
+            [reply] = await self.command("/quiet 23-7")
+            self.assertIn("23:00~07:00", reply["text"])
+            self.assertEqual(bot.load_json(bot.STATE_FILE)["quiet_hours"], [23, 7])
+
+            [reply] = await self.command("/quiet off")
+            self.assertIn("꺼짐", reply["text"])
+            self.assertIsNone(bot.load_json(bot.STATE_FILE)["quiet_hours"])
+
+            [reply] = await self.command("/quiet 8-8")
+            self.assertIn("사용법", reply["text"])
+
     async def test_agy_default_model_and_chat_flow(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(bot, "STATE_FILE", Path(tmp) / "state.json"):
             text, _ = bot.model_menu(bot.load_json(bot.STATE_FILE))

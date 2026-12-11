@@ -901,10 +901,87 @@ async def cmd_model(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(text, reply_markup=keys)
 
 
+DEFAULT_QUIET = [0, 8]
+QUIET_PRESETS = [
+    ([23, 7], "23:00~07:00"),
+    ([0, 8], "00:00~08:00"),
+    ([1, 9], "01:00~09:00"),
+    ([22, 7], "22:00~07:00"),
+]
+
+
+def get_quiet_hours(state: dict) -> list[int] | None:
+    if "quiet_hours" not in state:
+        return list(DEFAULT_QUIET)
+    qh = state["quiet_hours"]
+    if qh is None:
+        return None
+    if (
+        isinstance(qh, list)
+        and len(qh) == 2
+        and all(isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 23 for v in qh)
+        and qh[0] != qh[1]
+    ):
+        return qh
+    return list(DEFAULT_QUIET)
+
+
+def parse_quiet_arg(raw: str) -> tuple[bool, list[int] | None]:
+    s = raw.strip().lower()
+    if s in ("off", "none", "disable", "끄기", "해제"):
+        return True, None
+    m = re.fullmatch(r"(\d{1,2})(?::00)?\s*(?:[-~]|\s)\s*(\d{1,2})(?::00)?", s)
+    if not m:
+        return False, None
+    start, end = int(m[1]), int(m[2])
+    if start == 24:
+        start = 0
+    if end == 24:
+        end = 0
+    if not (0 <= start <= 23 and 0 <= end <= 23 and start != end):
+        return False, None
+    return True, [start, end]
+
+
+def quiet_menu(state: dict):
+    current = get_quiet_hours(state)
+    label = f"{current[0]:02d}:00~{current[1]:02d}:00" if current else "꺼짐 (항상 울림)"
+    rows = []
+    for i in range(0, len(QUIET_PRESETS), 2):
+        row = []
+        for pair, text in QUIET_PRESETS[i:i + 2]:
+            mark = "✅ " if current == pair else ""
+            row.append(InlineKeyboardButton(f"{mark}{text}", callback_data=f"quiet:{pair[0]}-{pair[1]}"))
+        rows.append(row)
+    off_mark = "✅ " if current is None else ""
+    rows.append([InlineKeyboardButton(f"{off_mark}끄기 (항상 울림)", callback_data="quiet:off")])
+    return (
+        f"🔕 무음 시간: {label}\n"
+        "이 시간대 자동 알림은 소리·진동 없이 도착해요.\n"
+        "직접 설정: /quiet 23-7 또는 /quiet off",
+        InlineKeyboardMarkup(rows),
+    )
+
+
+@owner_only
+async def cmd_quiet(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    raw = " ".join(ctx.args or []).strip()
+    if raw:
+        ok, value = parse_quiet_arg(raw)
+        if not ok:
+            await update.effective_message.reply_text("사용법: /quiet 23-7, /quiet 0-8, /quiet off (0~23시, 시작≠끝)")
+            return
+        state = load_json(STATE_FILE)
+        state["quiet_hours"] = value
+        save_state(state)
+    text, keys = quiet_menu(load_json(STATE_FILE))
+    await update.effective_message.reply_text(text, reply_markup=keys)
+
+
 def chat_actions() -> dict:
     return {
         "status": cmd_status, "screenshot": cmd_screenshot, "clip": cmd_clip, "btw": cmd_btw,
-        "model": cmd_model, "new": cmd_new, "volume": cmd_volume, "lock": cmd_lock,
+        "model": cmd_model, "new": cmd_new, "volume": cmd_volume, "quiet": cmd_quiet, "lock": cmd_lock,
         "screenoff": cmd_screenoff, **{a: power_command(a) for a in POWER},
         **({} if MAC else {"wakemac": cmd_wakemac}),
     }
@@ -929,6 +1006,7 @@ COMMANDS = [
     ("get", "파일 받기 (/get ~/경로)"),
     ("v", "Hyper+V로 입력할 텍스트 (/v 텍스트)"),
     ("volume", "볼륨 조절 (/volume 30, +10, mute)"),
+    ("quiet", "알림 무음 시간 (/quiet 23-7, off)"),
     ("new", "agy 대화 새로 시작"),
     ("model", "agy 모델 선택"),
     ("btw", "실행 중인 Claude·Codex 세션 현황"),
@@ -975,6 +1053,21 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     data = query.data or ""
     if data.startswith("model:") and data.split(":", 1)[1] == load_json(STATE_FILE).get("agy_model", DEFAULT_MODEL):
         await query.answer("이미 선택된 모델이에요")
+        return
+    if data.startswith("quiet:"):
+        ok, value = parse_quiet_arg(data.split(":", 1)[1])
+        if not ok:
+            await query.answer()
+            return
+        state = load_json(STATE_FILE)
+        if get_quiet_hours(state) == value:
+            await query.answer("이미 선택된 설정이에요")
+            return
+        await query.answer()
+        state["quiet_hours"] = value
+        save_state(state)
+        text, keys = quiet_menu(state)
+        await edit(query, text, reply_markup=keys)
         return
     await query.answer()
     if data == "status":
@@ -1038,6 +1131,7 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("get", cmd_get))
     app.add_handler(CommandHandler("v", cmd_v))
     app.add_handler(CommandHandler(["volume", "vol"], cmd_volume))
+    app.add_handler(CommandHandler("quiet", cmd_quiet))
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("lock", cmd_lock))

@@ -12,14 +12,41 @@ elif [ -z "$config" ]; then
 fi
 [ -r "$config" ] || die "no bot config at $config (run telegram-bot/setup.sh)"
 
+state="${TELEGRAM_BOT_STATE:-}"
+if [ -z "$state" ]; then
+  if [ -n "${TELEGRAM_BOT_CONFIG:-}" ] && [ -r "$(dirname "$config")/state.json" ]; then
+    state="$(dirname "$config")/state.json"
+  elif [ "$(uname -s)" = Darwin ]; then
+    state="${XDG_STATE_HOME:-$HOME/.local/state}/telegram-bot/state.json"
+  else
+    state="$(dirname "$config")/state.json"
+  fi
+fi
+
 if [ $# -gt 0 ]; then text="$*"; else text="$(cat)"; fi
 [ -n "$text" ] || die "usage: tg-notify <message>  (or pipe it in)"
 
 token="$(jq -r .token "$config")"
 user_id="$(jq -r .user_id "$config")"
+quiet="0 8"
+if [ -r "$state" ]; then
+  parsed="$(jq -r '
+    if (has("quiet_hours") | not) then "0 8"
+    elif .quiet_hours == null then "off"
+    elif (.quiet_hours | type == "array" and length == 2 and (.[0] | type == "number") and (.[1] | type == "number"))
+      then "\(.quiet_hours[0] | floor) \(.quiet_hours[1] | floor)"
+    else "0 8" end
+  ' "$state" 2>/dev/null || printf '0 8')"
+  [ -n "$parsed" ] && quiet="$parsed"
+fi
 extra=()
-if [ "$((10#$(date +%H)))" -lt 8 ]; then
-  extra+=(--data-urlencode "disable_notification=true")
+if [ "$quiet" != "off" ]; then
+  read -r q_start q_end <<<"$quiet"
+  hour=$((10#$(date +%H)))
+  if { [ "$q_start" -lt "$q_end" ] && [ "$hour" -ge "$q_start" ] && [ "$hour" -lt "$q_end" ]; } \
+     || { [ "$q_start" -gt "$q_end" ] && { [ "$hour" -ge "$q_start" ] || [ "$hour" -lt "$q_end" ]; }; }; then
+    extra+=(--data-urlencode "disable_notification=true")
+  fi
 fi
 curl -fsS --max-time 15 -o /dev/null \
   --data-urlencode "chat_id=$user_id" --data-urlencode "text=$text" "${extra[@]}" \

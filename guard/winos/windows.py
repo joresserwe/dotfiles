@@ -992,11 +992,33 @@ class Watcher(base.Watcher):
             "$m::CreateToastNotifier($env:GUARD_APP).Show([Windows.UI.Notifications.ToastNotification]::new($x))",
             GUARD_HEADING=heading, GUARD_BODY=body, GUARD_APP=TOAST_APP)
 
+    @staticmethod
+    def is_quiet_hour(state_path, hour=None):
+        start, end = 0, 8
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if "quiet_hours" in state:
+                qh = state["quiet_hours"]
+                if qh is None:
+                    return False
+                if isinstance(qh, list) and len(qh) == 2 and all(
+                    isinstance(v, int) and not isinstance(v, bool) for v in qh
+                ):
+                    start, end = qh
+        except (OSError, ValueError, TypeError):
+            pass
+        hour = datetime.datetime.now().hour if hour is None else hour
+        if start < end:
+            return start <= hour < end
+        if start > end:
+            return hour >= start or hour < end
+        return False
+
     def deliver(self, text):
         try:
             config = json.loads(base.TELEGRAM_CONFIG.read_text(encoding="utf-8"))
             payload = {"chat_id": config["user_id"], "text": text}
-            if datetime.datetime.now().hour < 8:
+            if self.is_quiet_hour(base.TELEGRAM_CONFIG.with_name("state.json")):
                 payload["disable_notification"] = "true"
             body = urllib.parse.urlencode(payload).encode()
             url = f"https://api.telegram.org/bot{config['token']}/sendMessage"
