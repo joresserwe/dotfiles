@@ -44,6 +44,15 @@ fi
 
 have_esbuild() { [ -x "$esbuild" ] && "$esbuild" --version >/dev/null 2>&1; }
 
+if ! command -v pnpm >/dev/null 2>&1; then
+  for brew_bin in /home/linuxbrew/.linuxbrew/bin /opt/homebrew/bin /usr/local/bin; do
+    if [ -x "$brew_bin/pnpm" ]; then
+      PATH="$brew_bin:$PATH"
+      break
+    fi
+  done
+fi
+
 if ! command -v pnpm >/dev/null 2>&1 && ! have_esbuild; then
   say "web-build: pnpm not found — keeping existing bundles"
   exit 0
