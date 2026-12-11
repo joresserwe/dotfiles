@@ -189,12 +189,28 @@ _agy_link_skill() {
   log_done "link: $target -> $source"
 }
 
+_agy_is_business() {
+  local cli="$1" target="$2" login_status email domain
+  if [ -f "$target" ] && jq -e '(.gcp // null) | type == "object" and length > 0' "$target" >/dev/null 2>&1; then
+    return 0
+  fi
+  [ -x "$cli" ] || return 1
+  login_status="$("$cli" login --status 2>/dev/null)" || return 1
+  email="$(printf '%s\n' "$login_status" | sed -nE 's/(^|.*[^[:alnum:]._%+-])([[:alnum:]._%+-]+@[[:alnum:]_-]+(\.[[:alnum:]_-]+)+).*/\2/p' | head -n 1)"
+  [ -n "$email" ] || return 1
+  domain="$(printf '%s' "${email##*@}" | tr '[:upper:]' '[:lower:]')"
+  case "$domain" in
+    gmail.com|googlemail.com) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 install_antigravity() {
   local cli="$HOME/.local/bin/agy"
   local managed="$DOTFILES_PATH/antigravity/settings.json"
   local target="$HOME/.gemini/antigravity-cli/settings.json"
   local config_dir="${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/config}"
-  local profile light_speed merged tmp skill_dir skill_name plugins
+  local profile light_speed keep_unsandboxed merged tmp skill_dir skill_name plugins
 
   profile="$(dotfiles_profile)"
   light_speed="medium"
@@ -205,6 +221,14 @@ install_antigravity() {
   else
     curl -fsSL https://antigravity.google/cli/install.sh | bash || return 1
     log_done "agy CLI installed: $cli"
+  fi
+
+  # agy ignores unsandboxed(...) rules and warns on startup for personal
+  # accounts (command(...) covers both sandboxed and unsandboxed runs);
+  # keep them only on business/enterprise accounts.
+  keep_unsandboxed=false
+  if _agy_is_business "$cli" "$target"; then
+    keep_unsandboxed=true
   fi
 
   # agy rewrites settings.json via atomic replace (and normalizes it at
@@ -224,17 +248,19 @@ install_antigravity() {
         | if . == ("read_file(" + $h + "/.ssh/id_*)") then "read_file(" + $h + "/.ssh)"
           else . end
       else . end;
+    def keep_rule($allow_unsandboxed):
+      $allow_unsandboxed or ((type == "string" and startswith("unsandboxed(")) | not);
   '
   mkdir -p "$(dirname "$target")"
   if [ -f "$target" ]; then
-    merged="$(jq -s --arg speed "$light_speed" --arg home "${HOME%/}" "
+    merged="$(jq -s --arg speed "$light_speed" --arg home "${HOME%/}" --argjson keep_unsandboxed "$keep_unsandboxed" "
       $expand_home_jq
       .[0] as \$cur | .[1] as \$mgd | (\$cur * \$mgd)
       | .runningLightSpeed = \$speed
       | if ((\$mgd.permissions // null) | type) == \"object\" then
-          .permissions.allow = (((\$cur.permissions.allow // []) + (\$mgd.permissions.allow // [])) | map(expand_home(\$home)) | unique)
-          | .permissions.ask = (((\$cur.permissions.ask // []) + (\$mgd.permissions.ask // [])) | map(expand_home(\$home)) | unique)
-          | .permissions.deny = (((\$cur.permissions.deny // []) + (\$mgd.permissions.deny // [])) | map(expand_home(\$home)) | unique)
+          .permissions.allow = (((\$cur.permissions.allow // []) + (\$mgd.permissions.allow // [])) | map(expand_home(\$home)) | map(select(keep_rule(\$keep_unsandboxed))) | unique)
+          | .permissions.ask = (((\$cur.permissions.ask // []) + (\$mgd.permissions.ask // [])) | map(expand_home(\$home)) | map(select(keep_rule(\$keep_unsandboxed))) | unique)
+          | .permissions.deny = (((\$cur.permissions.deny // []) + (\$mgd.permissions.deny // [])) | map(expand_home(\$home)) | map(select(keep_rule(\$keep_unsandboxed))) | unique)
         else . end
     " "$target" "$managed")" || return 1
     if jq -e --argjson want "$merged" '. == $want' "$target" >/dev/null; then
@@ -242,21 +268,21 @@ install_antigravity() {
     else
       tmp="$target.tmp.$$"
       (umask 077 && printf '%s\n' "$merged" > "$tmp") && mv "$tmp" "$target" || return 1
-      log_done "agy settings merged ($profile: runningLightSpeed=$light_speed): $target"
+      log_done "agy settings merged ($profile: runningLightSpeed=$light_speed, unsandboxed=$keep_unsandboxed): $target"
     fi
   else
-    merged="$(jq --arg speed "$light_speed" --arg home "${HOME%/}" "
+    merged="$(jq --arg speed "$light_speed" --arg home "${HOME%/}" --argjson keep_unsandboxed "$keep_unsandboxed" "
       $expand_home_jq
       .runningLightSpeed = \$speed
       | if ((.permissions // null) | type) == \"object\" then
-          .permissions.allow = ((.permissions.allow // []) | map(expand_home(\$home)) | unique)
-          | .permissions.ask = ((.permissions.ask // []) | map(expand_home(\$home)) | unique)
-          | .permissions.deny = ((.permissions.deny // []) | map(expand_home(\$home)) | unique)
+          .permissions.allow = ((.permissions.allow // []) | map(expand_home(\$home)) | map(select(keep_rule(\$keep_unsandboxed))) | unique)
+          | .permissions.ask = ((.permissions.ask // []) | map(expand_home(\$home)) | map(select(keep_rule(\$keep_unsandboxed))) | unique)
+          | .permissions.deny = ((.permissions.deny // []) | map(expand_home(\$home)) | map(select(keep_rule(\$keep_unsandboxed))) | unique)
         else . end
     " "$managed")" || return 1
     tmp="$target.tmp.$$"
     (umask 077 && printf '%s\n' "$merged" > "$tmp") && mv "$tmp" "$target" || return 1
-    log_done "agy settings merged ($profile: runningLightSpeed=$light_speed): $target"
+    log_done "agy settings merged ($profile: runningLightSpeed=$light_speed, unsandboxed=$keep_unsandboxed): $target"
   fi
 
   mkdir -p "$config_dir/skills"
