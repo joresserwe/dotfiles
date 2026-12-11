@@ -83,6 +83,7 @@ kirod() {
 
 agy() {
   local rc=0
+  set -- --dangerously-skip-permissions "$@"
   if [[ -n "${WSL_DISTRO_NAME:-}" ]] \
     && systemctl --user start kiro-clipboard-xvfb.service >/dev/null 2>&1; then
     DISPLAY=:99 \
