@@ -39,7 +39,11 @@ loop {
         }
     }
     loop {
-        result := DllCall("WaitForSingleObject", "Ptr", changes, "UInt", 10000)
+        ; A blocking file wait left AHK's hidden window unresponsive for up to 10 seconds.
+        result := DllCall("user32\MsgWaitForMultipleObjects", "UInt", 1, "Ptr*", &changes,
+            "Int", false, "UInt", 10000, "UInt", 0x04FF, "UInt") ; QS_ALLINPUT
+        if result = 1
+            Sleep(-1)
         ; Zebar's stdin pipe closes on restart, or goes silent if a destroyed WebView leaks the handle.
         avail := 0
         if !DllCall("PeekNamedPipe", "Ptr", stdin, "Ptr", 0, "UInt", 0, "Ptr", 0, "UInt*", &avail, "Ptr", 0)
@@ -56,7 +60,7 @@ loop {
             ExitApp()
         if result = 0
             break
-        if result != 258 ; WAIT_TIMEOUT
+        if result != 1 && result != 258 ; WAIT_TIMEOUT
             ExitApp(1)
     }
     if !DllCall("FindNextChangeNotification", "Ptr", changes)
