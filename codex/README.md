@@ -1,8 +1,10 @@
 # Codex 설정
 
-기본 모델은 `gpt-6.2-astra` + `high`다. Astra가 문제 정의·분석·계획·조사·설계·중요 판단과 맥락 의존적이거나 복잡한 구현·검증을 직접 수행하고 최종 결과를 책임진다. 변경 위치·방법·기대 결과가 확정된 단순·기계적 수정과 좁은 검증에만 `gpt-5.6-luna` + `xhigh`를 비용 절감이 있을 때 선택하며, 질문·대상·기대 산출물이 명확한 독립 읽기 전용 분석·조사에는 `gpt-5.6-sol` + `high`를 사용한다. `gpt-5.6-terra`는 사용자가 명시적으로 요청한 경우에만 사용한다.
+[AGENTS.md](AGENTS.md)는 세션 시작 시 읽는 전역 지침이다. 작업별 검토 사례는 [GOTCHAS.md](GOTCHAS.md)에 주제별로 모아 둔다. 새 사례는 해당 절에 추가한다. 변경된 전역 지침은 새 세션에서 확인한다. `codex debug prompt-input`으로 모델에 전달되는 내용을 로컬에서 볼 수 있다.
 
-기본 TUI는 Catppuccin Mocha 테마와 `model-with-reasoning`, `context-remaining`, `used-tokens`, 브랜치, `five-hour-limit`, `weekly-limit`을 간결한 footer에 표시한다. 자동 위임 기본은 `gpt-5.6-sol` + `high`이며, 단순 수정에는 `gpt-5.6-luna` + `xhigh`를 명시적으로 선택하고 Terra는 명시 요청용으로만 사용한다. 기본 설정의 sandbox·approval을 운영체제 수준에서 바꾸지 않으며, `astra-readonly`는 명시 선택하는 별도 read-only 프로필이다. 직접 쓰기 방지는 이 프로필의 `read-only` sandbox, `approval_policy = "never"`, `agents.enabled = false`에서만 추가로 적용된다.
+기본 모델은 [config.toml](config.toml)의 `gpt-6.3-astra` + `high`다. `astra-readonly`는 `gpt-6.3-astra` + `medium`으로 실행하며 `read-only` 샌드박스, `approval_policy = "never"`, `agents.enabled = false`를 적용한다. 위임 기본값은 읽기 전용 조사용 Sol이다. 확정된 단순 수정에는 Luna를 쓰고 Terra는 명시 요청에만 쓴다. 역할별 모델과 추론 수준은 [agents/](agents/)에서 관리한다.
+
+기본 TUI는 Catppuccin Mocha 테마를 사용하고 하단에 현재 경로, 모델과 추론 수준, 남은 컨텍스트, 사용 토큰, 브랜치와 사용 한도를 표시한다.
 
 프로필을 직접 실행할 때는 다음처럼 쓴다.
 
