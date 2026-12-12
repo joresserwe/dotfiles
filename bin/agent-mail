@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 import argparse
 import datetime as dt
+import glob
 import json
 import os
 import re
+import select
+import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -19,6 +24,8 @@ PROC_MAP = {
 SUPPORTED_MCP_VERSIONS = {'2024-11-05', '2025-03-26', '2025-06-18'}
 PRUNE_SESSION_SECONDS = 7 * 86400
 PRUNE_MESSAGE_SECONDS = 14 * 86400
+STOP_WATCH_SECONDS = 86000
+TERMINAL_WAKE_PROMPT = '우편함(mail_inbox)에 새 메시지가 도착했어. 확인하고 처리해줘.'
 
 
 def state_db_path():
@@ -34,6 +41,268 @@ def state_db_path():
     except OSError:
         pass
     return path
+
+
+def watchers_dir():
+    wdir = state_db_path().parent / 'watchers'
+    wdir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(wdir, 0o700)
+    except OSError:
+        pass
+    return wdir
+
+
+def watcher_file_for(key):
+    safe = re.sub(r'[^A-Za-z0-9._-]+', '_', str(key)).strip('_') or 'session'
+    return watchers_dir() / f'{safe}.json'
+
+
+def write_watcher_record(path, record):
+    tmp = path.with_suffix(f'.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def read_watcher_record(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+
+
+def remove_owned_watcher(path, pid=None):
+    owner = os.getpid() if pid is None else int(pid)
+    rec = read_watcher_record(path)
+    if rec and int(rec.get('pid') or 0) != owner and is_pid_alive(rec.get('pid')):
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def cancel_claude_watchers(session_id='', native_id='', exclude_pid=None):
+    keep = int(exclude_pid or 0)
+    for path in watchers_dir().glob('*.json'):
+        rec = read_watcher_record(path)
+        if not rec or rec.get('kind') != 'claude_stop':
+            continue
+        wpid = int(rec.get('pid') or 0)
+        if not is_pid_alive(wpid):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            continue
+        if wpid == keep:
+            continue
+        same_sid = bool(session_id and rec.get('session_id') == session_id)
+        same_nat = bool(native_id and rec.get('native_id') and rec.get('native_id') == native_id)
+        if same_sid or same_nat:
+            try:
+                os.kill(wpid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def signal_matching_watchers(target_sessions, broadcast=False, sender_sid=''):
+    by_sid = {s['session_id']: s for s in target_sessions if s.get('session_id')}
+    by_nat = {s['native_id']: s for s in target_sessions if s.get('native_id')}
+    woken_claude = set()
+    for path in watchers_dir().glob('*.json'):
+        rec = read_watcher_record(path)
+        if not rec:
+            continue
+        wpid = int(rec.get('pid') or 0)
+        if not is_pid_alive(wpid):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            continue
+        rsid = rec.get('session_id') or ''
+        rnat = rec.get('native_id') or ''
+        if rsid and rsid == sender_sid:
+            continue
+        matched_sid = ''
+        if broadcast:
+            matched_sid = rsid
+        elif rsid in by_sid:
+            matched_sid = rsid
+        elif rnat and rnat in by_nat:
+            matched_sid = by_nat[rnat]['session_id']
+        if not matched_sid:
+            continue
+        try:
+            os.kill(wpid, signal.SIGUSR1)
+            if rec.get('kind') == 'claude_stop':
+                woken_claude.add(matched_sid)
+        except OSError:
+            pass
+    return woken_claude
+
+
+def pid_is_descendant(child_pid, ancestor_pid, table):
+    cur = int(child_pid or 0)
+    anc = int(ancestor_pid or 0)
+    if not cur or not anc:
+        return False
+    seen = set()
+    for _ in range(12):
+        if cur == anc:
+            return True
+        if cur <= 1 or cur in seen:
+            return False
+        seen.add(cur)
+        ppid, _ = table.get(cur, (0, ''))
+        cur = ppid
+    return False
+
+
+def kitty_sockets():
+    found = []
+    seen = set()
+    candidates = []
+    if os.environ.get('KITTY_LISTEN_ON'):
+        candidates.append(os.environ['KITTY_LISTEN_ON'])
+    dirs = ['/tmp']
+    if os.environ.get('TMPDIR'):
+        dirs.append(os.environ['TMPDIR'].rstrip('/'))
+    dirs.append(tempfile.gettempdir().rstrip('/'))
+    for d in dirs:
+        for sock in glob.glob(os.path.join(d, 'kitty-*')):
+            candidates.append(f'unix:{sock}')
+    for uri in candidates:
+        key = uri[5:] if uri.startswith('unix:') else uri
+        if key in seen:
+            continue
+        if uri.startswith('unix:') and not os.path.exists(key):
+            continue
+        seen.add(key)
+        found.append(uri)
+    return found
+
+
+def try_terminal_wake(session_info, table=None):
+    target_pid = int(session_info.get('pid') or 0)
+    target_native = (session_info.get('native_id') or '').strip()
+    if not target_pid and not target_native:
+        return False
+    if table is None:
+        table = ps_table()
+
+    kitten = shutil.which('kitten') or ('/Applications/kitty.app/Contents/MacOS/kitten' if os.path.exists('/Applications/kitty.app/Contents/MacOS/kitten') else None)
+    if kitten:
+        for sock in kitty_sockets():
+            try:
+                raw = subprocess.check_output(
+                    [kitten, '@', '--to', sock, 'ls'],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.5,
+                )
+                os_wins = json.loads(raw)
+            except Exception:
+                continue
+            for osw in os_wins:
+                for tab in osw.get('tabs') or []:
+                    for win in tab.get('windows') or []:
+                        wid = str(win.get('id') or '')
+                        if not wid:
+                            continue
+                        uvars = win.get('user_vars') or {}
+                        win_pid = int(win.get('pid') or 0)
+                        fg_pids = [int(fp.get('pid') or 0) for fp in (win.get('foreground_processes') or [])]
+                        matched = False
+                        if target_native and uvars.get('cc_session') == target_native:
+                            matched = True
+                        elif target_pid and (
+                            target_pid == win_pid
+                            or target_pid in fg_pids
+                            or pid_is_descendant(target_pid, win_pid, table)
+                        ):
+                            matched = True
+                        if not matched:
+                            continue
+                        state = (uvars.get('cc_state') or '').strip().lower()
+                        if state in ('working', 'attention', 'waiting'):
+                            return False
+                        try:
+                            subprocess.run(
+                                [kitten, '@', '--to', sock, 'send-text', '--match', f'id:{wid}', '--stdin'],
+                                input=TERMINAL_WAKE_PROMPT,
+                                text=True,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=2.0,
+                                check=True,
+                            )
+                            time.sleep(0.08)
+                            subprocess.run(
+                                [kitten, '@', '--to', sock, 'send-text', '--match', f'id:{wid}', r'\r'],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=2.0,
+                                check=True,
+                            )
+                            return True
+                        except Exception:
+                            return False
+
+    tmux = shutil.which('tmux')
+    if tmux and target_pid:
+        try:
+            raw = subprocess.check_output(
+                [tmux, 'list-panes', '-a', '-F', '#{pane_id}\t#{pane_pid}\t#{@cc_state}'],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.5,
+            )
+        except Exception:
+            raw = ''
+        for line in raw.splitlines():
+            parts = line.split('\t')
+            if len(parts) < 2:
+                continue
+            pane_id = parts[0].strip()
+            try:
+                pane_pid = int(parts[1].strip())
+            except ValueError:
+                continue
+            badge = parts[2].strip() if len(parts) > 2 else ''
+            if target_pid != pane_pid and not pid_is_descendant(target_pid, pane_pid, table):
+                continue
+            if '1e66f5' in badge or 'd20f39' in badge:
+                return False
+            try:
+                subprocess.run(
+                    [tmux, 'send-keys', '-t', pane_id, '-l', TERMINAL_WAKE_PROMPT],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=True,
+                )
+                time.sleep(0.08)
+                subprocess.run(
+                    [tmux, 'send-keys', '-t', pane_id, 'Enter'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=True,
+                )
+                return True
+            except Exception:
+                return False
+    return False
 
 
 def connect_db():
@@ -76,7 +345,8 @@ def connect_db():
             to_cwd_hint TEXT,
             broadcast INTEGER NOT NULL DEFAULT 0,
             reply_to INTEGER,
-            body TEXT NOT NULL
+            body TEXT NOT NULL,
+            wake INTEGER NOT NULL DEFAULT 1
         );
         CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at ASC);
 
@@ -88,6 +358,9 @@ def connect_db():
         );
         '''
     )
+    cols = {r[1] for r in conn.execute('PRAGMA table_info(messages)').fetchall()}
+    if 'wake' not in cols:
+        conn.execute('ALTER TABLE messages ADD COLUMN wake INTEGER NOT NULL DEFAULT 1')
     return conn
 
 
@@ -105,7 +378,40 @@ def is_pid_alive(pid):
         return False
 
 
-def proc_info(pid):
+def normalize_comm(raw_comm):
+    raw_comm = (raw_comm or '').strip()
+    base = os.path.basename(raw_comm)
+    if '/claude/' in raw_comm.lower() and base[0:1].isdigit():
+        base = 'claude'
+    return base
+
+
+def ps_table():
+    table = {}
+    try:
+        out = subprocess.check_output(
+            ['ps', '-axo', 'pid=,ppid=,comm='],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        )
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) < 3:
+                continue
+            try:
+                pid, ppid = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
+            table[pid] = (ppid, normalize_comm(parts[2]))
+    except Exception:
+        pass
+    return table
+
+
+def proc_info(pid, table=None):
+    if table is not None:
+        return table.get(pid, (0, ''))
     proc_stat = Path(f'/proc/{pid}/comm')
     proc_status = Path(f'/proc/{pid}/status')
     if proc_stat.exists() and proc_status.exists():
@@ -131,11 +437,7 @@ def proc_info(pid):
         parts = out.split(None, 1)
         if len(parts) < 2:
             return 0, ''
-        raw_comm = parts[1].strip()
-        base = os.path.basename(raw_comm)
-        if '/claude/' in raw_comm.lower() and base[0:1].isdigit():
-            base = 'claude'
-        return int(parts[0]), base
+        return int(parts[0]), normalize_comm(parts[1])
     except Exception:
         return 0, ''
 
@@ -143,12 +445,13 @@ def proc_info(pid):
 def find_owner_process(preferred_agent=None):
     cur = os.getppid()
     fallback_pid = cur
+    table = None if os.path.exists('/proc/self/status') else ps_table()
     visited = set()
     for _ in range(8):
         if not cur or cur <= 1 or cur in visited:
             break
         visited.add(cur)
-        ppid, comm = proc_info(cur)
+        ppid, comm = proc_info(cur, table)
         low = comm.lower()
         for key, agent in PROC_MAP.items():
             if low == key or low.startswith(key + '-'):
@@ -386,20 +689,25 @@ def resolve_target(conn, target, sender_session_id):
     }
 
 
-def send_message(conn, sender, to, body, reply_to=None, wake_codex=False):
+def send_message(conn, sender, to, body, reply_to=None, wake=None, wake_codex=False):
     text = (body or '').strip()
     if not text:
         raise ValueError('message body cannot be empty')
     prune_old(conn)
     sender = upsert_session(conn, sender)
     resolved = resolve_target(conn, to, sender['session_id'])
+    is_broadcast = bool(resolved['broadcast'])
+    if wake is None:
+        do_wake = (not is_broadcast) or bool(wake_codex)
+    else:
+        do_wake = bool(wake) or bool(wake_codex)
     now = time.time()
     cur = conn.execute(
         '''
         INSERT INTO messages (
             created_at, from_session, from_agent, from_name, from_cwd,
-            to_session, to_agent, to_name, to_cwd_hint, broadcast, reply_to, body
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            to_session, to_agent, to_name, to_cwd_hint, broadcast, reply_to, body, wake
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''',
         (
             now,
@@ -414,18 +722,52 @@ def send_message(conn, sender, to, body, reply_to=None, wake_codex=False):
             resolved['broadcast'],
             int(reply_to) if reply_to else None,
             text,
+            1 if do_wake else 0,
         ),
     )
     msg_id = cur.lastrowid
-    codex_queued = False
     matched = resolved['matched']
-    thread_id = ''
-    if wake_codex:
-        if matched and matched['agent'] == 'codex' and matched['native_id']:
-            thread_id = matched['native_id']
-        elif to.lower().startswith('codex:') and len(to.split(':', 1)[1].strip()) >= 8:
+    targets = (
+        [s for s in list_sessions(conn, include_dead=False) if s['session_id'] != sender['session_id']]
+        if is_broadcast
+        else ([matched] if matched else [])
+    )
+
+    codex_queued = False
+    woken = []
+    if do_wake:
+        woken_claude = signal_matching_watchers(targets, broadcast=is_broadcast, sender_sid=sender['session_id'])
+        for sid in sorted(woken_claude):
+            woken.append({'session_id': sid, 'method': 'claude_async_rewake'})
+
+        table = None
+        for target_sess in targets:
+            tsid = target_sess['session_id']
+            if tsid in woken_claude:
+                continue
+            if target_sess['agent'] == 'codex' and target_sess.get('native_id'):
+                try:
+                    queued_text = f'[세션 우편함 #{msg_id} | 보낸이: {sender["name"]} ({sender["agent"]})]\n{text}'
+                    subprocess.run(
+                        ['codex', 'queue', '--thread', target_sess['native_id'], '--message', queued_text, '--resume'],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False,
+                    )
+                    codex_queued = True
+                    woken.append({'session_id': tsid, 'method': 'codex_queue'})
+                    continue
+                except Exception:
+                    pass
+            if not is_broadcast:
+                if table is None:
+                    table = ps_table()
+                if try_terminal_wake(target_sess, table=table):
+                    woken.append({'session_id': tsid, 'method': 'terminal_wake'})
+
+        if not targets and (wake_codex or do_wake) and to.lower().startswith('codex:') and len(to.split(':', 1)[1].strip()) >= 8:
             thread_id = to.split(':', 1)[1].strip()
-        if thread_id:
             try:
                 queued_text = f'[세션 우편함 #{msg_id} | 보낸이: {sender["name"]} ({sender["agent"]})]\n{text}'
                 subprocess.run(
@@ -436,8 +778,17 @@ def send_message(conn, sender, to, body, reply_to=None, wake_codex=False):
                     check=False,
                 )
                 codex_queued = True
+                woken.append({'session_id': f'codex:{thread_id}', 'method': 'codex_queue'})
             except Exception:
                 codex_queued = False
+    else:
+        for path in watchers_dir().glob('wait-*.json'):
+            rec = read_watcher_record(path)
+            if rec and is_pid_alive(rec.get('pid')):
+                try:
+                    os.kill(int(rec['pid']), signal.SIGUSR1)
+                except OSError:
+                    pass
 
     return {
         'id': msg_id,
@@ -448,8 +799,9 @@ def send_message(conn, sender, to, body, reply_to=None, wake_codex=False):
         'to': to,
         'resolved_session': resolved['to_session'],
         'queued_until_seen': resolved['broadcast'] == 0 and resolved['to_session'] is None,
-        'broadcast': bool(resolved['broadcast']),
+        'broadcast': is_broadcast,
         'codex_queued': codex_queued,
+        'woken': woken,
     }
 
 
@@ -540,6 +892,22 @@ def fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=50):
     return ident, matched
 
 
+def has_wakeable_unread(conn, ident):
+    ident = upsert_session(conn, ident)
+    sid = ident['session_id']
+    rows = conn.execute(
+        '''
+        SELECT m.*
+        FROM messages m
+        LEFT JOIN receipts r ON r.message_id = m.id AND r.session_id = ?
+        WHERE r.message_id IS NULL AND COALESCE(m.wake, 1) != 0
+        ORDER BY m.id ASC
+        ''',
+        (sid,),
+    ).fetchall()
+    return any(message_matches_recipient(row, ident) for row in rows)
+
+
 def count_unread(conn, ident):
     _, items = fetch_inbox(conn, ident, unread_only=True, mark_read=False, limit=100)
     return len(items)
@@ -561,6 +929,95 @@ def format_hook_messages(ident, items):
         )
     lines.append('답장하려면 agent-mail(또는 mail_send 도구)로 보낸이에게 메시지를 보내세요.')
     return '\n'.join(lines)
+
+
+def wait_for_messages(ident, timeout_seconds, watcher_kind='mail_wait', check_owner=False):
+    conn = connect_db()
+    try:
+        ident = upsert_session(conn, ident)
+    finally:
+        conn.close()
+
+    my_pid = os.getpid()
+    if watcher_kind == 'claude_stop':
+        cancel_claude_watchers(ident['session_id'], ident['native_id'], exclude_pid=my_pid)
+        wpath = watcher_file_for(f'claude-{ident["session_id"]}')
+    else:
+        wpath = watcher_file_for(f'wait-{my_pid}')
+
+    write_watcher_record(
+        wpath,
+        {
+            'kind': watcher_kind,
+            'pid': my_pid,
+            'session_id': ident['session_id'],
+            'native_id': ident['native_id'],
+            'agent': ident['agent'],
+            'name': ident['name'],
+            'owner_pid': int(ident.get('pid') or 0),
+            'started_at': time.time(),
+        },
+    )
+
+    rfd, wfd = os.pipe()
+    os.set_blocking(rfd, False)
+    os.set_blocking(wfd, False)
+    state = {'stop': False}
+
+    def on_wake(_signum, _frame):
+        try:
+            os.write(wfd, b'w')
+        except OSError:
+            pass
+
+    def on_cancel(_signum, _frame):
+        state['stop'] = True
+        try:
+            os.write(wfd, b'x')
+        except OSError:
+            pass
+
+    prev_usr1 = signal.signal(signal.SIGUSR1, on_wake)
+    prev_term = signal.signal(signal.SIGTERM, on_cancel)
+    prev_int = signal.signal(signal.SIGINT, on_cancel)
+
+    deadline = time.time() + float(timeout_seconds)
+    owner_pid = int(ident.get('pid') or 0)
+    try:
+        while not state['stop']:
+            conn = connect_db()
+            try:
+                if watcher_kind == 'claude_stop' and not has_wakeable_unread(conn, ident):
+                    items = []
+                else:
+                    ident, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=20)
+            finally:
+                conn.close()
+            if items:
+                return ident, items, False
+            now = time.time()
+            if now >= deadline:
+                return ident, [], True
+            if check_owner and owner_pid > 1 and not is_pid_alive(owner_pid):
+                return ident, [], True
+            rec = read_watcher_record(wpath)
+            if not rec or int(rec.get('pid') or 0) != my_pid:
+                return ident, [], True
+            wait_step = min(5.0, max(0.05, deadline - now))
+            ready, _, _ = select.select([rfd], [], [], wait_step)
+            if ready:
+                try:
+                    os.read(rfd, 256)
+                except OSError:
+                    pass
+        return ident, [], True
+    finally:
+        signal.signal(signal.SIGUSR1, prev_usr1)
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+        os.close(rfd)
+        os.close(wfd)
+        remove_owned_watcher(wpath, my_pid)
 
 
 def run_hook(kind):
@@ -605,6 +1062,22 @@ def run_hook(kind):
         sess_id = payload.get('session_id') or ''
         cwd = payload.get('cwd') or os.getcwd()
         ident = resolve_identity(agent='claude', cwd=cwd, native_id=sess_id)
+        if event == 'SessionEnd':
+            cancel_claude_watchers(ident['session_id'], sess_id)
+            return
+        if event == 'Stop':
+            ident, items, _ = wait_for_messages(
+                ident,
+                timeout_seconds=STOP_WATCH_SECONDS,
+                watcher_kind='claude_stop',
+                check_owner=True,
+            )
+            if not items:
+                return
+            sys.stderr.write(format_hook_messages(ident, items) + '\n')
+            sys.stderr.flush()
+            sys.exit(2)
+        cancel_claude_watchers(ident['session_id'], sess_id)
         conn = connect_db()
         try:
             ident, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True)
@@ -698,9 +1171,13 @@ MCP_TOOLS = [
                     'type': 'integer',
                     'description': 'Optional message ID being replied to.',
                 },
+                'wake': {
+                    'type': 'boolean',
+                    'description': 'Automatically wake an idle recipient session immediately (default true for direct messages, false for broadcast).',
+                },
                 'wake_codex': {
                     'type': 'boolean',
-                    'description': 'If recipient is a Codex session with a known thread ID, also push into codex queue (default false).',
+                    'description': 'Legacy alias for waking a Codex session via codex queue (covered automatically when wake is true).',
                 },
             },
             'required': ['to', 'body'],
@@ -928,6 +1405,7 @@ def handle_mcp_tool(ident, tname, targs):
                 to=str(targs.get('to') or ''),
                 body=str(targs.get('body') or ''),
                 reply_to=targs.get('reply_to'),
+                wake=targs.get('wake') if 'wake' in targs else None,
                 wake_codex=bool(targs.get('wake_codex', False)),
             )
         finally:
@@ -949,22 +1427,14 @@ def handle_mcp_tool(ident, tname, targs):
 
     if tname == 'mail_wait':
         timeout = max(1.0, min(120.0, float(targs.get('timeout_seconds', 30) or 30)))
-        deadline = time.time() + timeout
-        while True:
-            conn = connect_db()
-            try:
-                updated, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=20)
-                ident.update(updated)
-            finally:
-                conn.close()
-            if items or time.time() >= deadline:
-                return {
-                    'session_id': ident['session_id'],
-                    'name': ident['name'],
-                    'timed_out': len(items) == 0,
-                    'messages': items,
-                }
-            time.sleep(0.5)
+        updated, items, timed_out = wait_for_messages(ident, timeout_seconds=timeout, watcher_kind='mail_wait')
+        ident.update(updated)
+        return {
+            'session_id': ident['session_id'],
+            'name': ident['name'],
+            'timed_out': timed_out,
+            'messages': items,
+        }
 
     raise ValueError(f'Unknown tool: {tname}')
 
@@ -994,6 +1464,8 @@ def build_parser():
     sp_send.add_argument('--session', help='Sender session_id override.')
     sp_send.add_argument('--name', help='Sender alias override.')
     sp_send.add_argument('--reply-to', type=int, help='Message ID being replied to.')
+    sp_send.add_argument('--wake', dest='wake', action='store_true', default=None, help='Wake idle recipient session immediately (default for direct messages).')
+    sp_send.add_argument('--no-wake', dest='wake', action='store_false', help='Queue without waking an idle recipient session.')
     sp_send.add_argument('--wake-codex', action='store_true', help='Also push into codex queue when thread ID is known.')
     sp_send.add_argument('body', nargs='*', help='Message body (reads stdin if omitted).')
 
@@ -1088,6 +1560,7 @@ def main():
                 to=args.to,
                 body=body,
                 reply_to=args.reply_to,
+                wake=args.wake,
                 wake_codex=args.wake_codex,
             )
         finally:

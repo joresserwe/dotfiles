@@ -148,6 +148,12 @@
           {
             "type": "command",
             "command": "bash \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/telegram-long-task.sh\" stop"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/bin/agent-mail\" hook claude",
+            "asyncRewake": true,
+            "timeout": 86400
           }
         ]
       }
@@ -168,6 +174,10 @@
           {
             "type": "command",
             "command": "sh \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/tmux-status.sh\" clear"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/bin/agent-mail\" hook claude"
           }
         ]
       }
