@@ -93,7 +93,9 @@ SetTimer(() => (GameForeground() || hanjaHeld || macOptionHeld || macCommandHeld
 ; never flashes back permanently. StuckRects3 auto-hide (registry.ps1)
 ; stays as a safety net — if this script dies the taskbar falls back to
 ; auto-hide rather than always-visible.
+global taskbarHwnds := Map(), taskbarExplorerPid := 0
 HideShellTaskbars() {
+    global taskbarHwnds, taskbarExplorerPid
     ; Explorer's live auto-hide state sticks at OFF across RDP reconnects
     ; (StuckRects3 is read only at shell startup), and a hidden taskbar in
     ; that state keeps its work-area reservation — hence the ABM_SETSTATE.
@@ -101,10 +103,18 @@ HideShellTaskbars() {
     NumPut("UInt", abd.Size, abd)
     NumPut("Int", 1, abd, A_PtrSize = 8 ? 40 : 32)   ; lParam = ABS_AUTOHIDE
     DllCall("shell32\SHAppBarMessage", "UInt", 0xA, "Ptr", abd)  ; ABM_SETSTATE
+    prevHidden := DetectHiddenWindows(true)
+    taskbarHwnds := Map()
+    taskbarExplorerPid := 0
     for cls in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
-        for hwnd in WinGetList("ahk_class " cls)
+        for hwnd in WinGetList("ahk_class " cls) {
+            taskbarHwnds[hwnd] := true
+            if (!taskbarExplorerPid && cls = "Shell_TrayWnd")
+                try taskbarExplorerPid := WinGetPID(hwnd)
             DllCall("ShowWindow", "Ptr", hwnd, "Int", 0)  ; SW_HIDE
+        }
     }
+    DetectHiddenWindows(prevHidden)
 }
 HideShellTaskbars()
 ; TaskbarCreated fires whenever Explorer (re)creates the shell — cold logon,
@@ -112,38 +122,38 @@ HideShellTaskbars()
 ; same signal so the same shell-settle race that motivates the 5s-post-init
 ; reinstall above also gets handled for mid-session Explorer restarts.
 OnMessage(DllCall("RegisterWindowMessage", "Str", "TaskbarCreated", "UInt"),
-    (*) => (HideShellTaskbars(), InstallTaskbarShowHook(), Rehook()))
+    (*) => (HideShellTaskbars(), Rehook()))
 ; TaskbarCreated only covers RE-CREATION. Explorer also re-SHOWs the existing
 ; taskbar window without recreating it (attention flashes, focus changes,
 ; Start/Win interactions, monitor hotplug) — after that the SW_HIDE is undone
 ; and the auto-hide taskbar pops up on window moves until the next Explorer
-; restart. EVENT_OBJECT_SHOW (0x8002) via SetWinEventHook catches every such
-; re-show and re-hides within the same event dispatch, so no visible flash.
+; restart. EVENT_OBJECT_SHOW (0x8002) via SetWinEventHook must use idProcess=0
+; because SetWinEventHook filters by the calling process, not the window owner:
+; cross-process ShowWindow calls (StartMenuExperienceHost, fullscreen apps, etc.)
+; are missed when scoped to explorer.exe.
 TaskbarShowHook(hHook, event, hwnd, idObject, idChild, idThread, dwmsTime) {
-    if (idObject != 0)  ; OBJID_WINDOW only; ignore child accessibility objects
+    global taskbarHwnds, taskbarExplorerPid
+    if (idObject != 0 || !hwnd)  ; OBJID_WINDOW only; ignore child accessibility objects
+        return
+    if taskbarHwnds.Has(hwnd) {
+        DllCall("ShowWindow", "Ptr", hwnd, "Int", 0)  ; SW_HIDE
+        return
+    }
+    pid := 0
+    DllCall("user32\GetWindowThreadProcessId", "Ptr", hwnd, "UInt*", &pid)
+    if (taskbarExplorerPid && pid != taskbarExplorerPid)
         return
     try {
         cls := WinGetClass(hwnd)
-        if (cls = "Shell_TrayWnd" || cls = "Shell_SecondaryTrayWnd")
+        if (cls = "Shell_TrayWnd" || cls = "Shell_SecondaryTrayWnd") {
+            taskbarHwnds[hwnd] := true
             DllCall("ShowWindow", "Ptr", hwnd, "Int", 0)  ; SW_HIDE
+        }
     }
 }
-global taskbarShowCb := CallbackCreate(TaskbarShowHook, "F")
-global taskbarShowHookHandle := 0
-InstallTaskbarShowHook() {
-    global taskbarShowHookHandle, taskbarShowCb
-    if taskbarShowHookHandle {
-        DllCall("UnhookWinEvent", "Ptr", taskbarShowHookHandle)
-        taskbarShowHookHandle := 0
-    }
-    prevHidden := DetectHiddenWindows(true)
-    trayHwnd := WinExist("ahk_class Shell_TrayWnd")
-    explorerPid := trayHwnd ? WinGetPID(trayHwnd) : 0
-    DetectHiddenWindows(prevHidden)
-    taskbarShowHookHandle := DllCall("SetWinEventHook", "UInt", 0x8002, "UInt", 0x8002, "Ptr", 0,
-        "Ptr", taskbarShowCb, "UInt", explorerPid, "UInt", 0, "UInt", 0, "Ptr")
-}
-InstallTaskbarShowHook()
+DllCall("SetWinEventHook", "UInt", 0x8002, "UInt", 0x8002, "Ptr", 0,
+    "Ptr", CallbackCreate(TaskbarShowHook, "F"), "UInt", 0, "UInt", 0,
+    "UInt", 0)  ; WINEVENT_OUTOFCONTEXT
 
 ; Zebar's bar window survives fullscreen<->windowed resolution changes
 ; but stays invisible after a session disconnect -> reconnect even though
