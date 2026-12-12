@@ -27,7 +27,7 @@ case "$mode" in
       IFS= read -r cwd
       IFS= read -r transcript
     } < <(jq -r '(.cwd // ""), (.transcript_path // "")' <<<"$input" 2>/dev/null) || true
-    mail_sid="$(python3 "$dotfiles/bin/agent-mail" whoami --agent claude --cwd "${cwd:-$PWD}" --native-id "$session" 2>/dev/null | jq -r '.session.session_id // empty' 2>/dev/null || true)"
+    mail_sid="$(python3 "$dotfiles/bin/agent-mail" whoami --agent claude --cwd "${cwd:-$PWD}" --native-id "$session" 2>/dev/null | jq -r '.session.session_id // .session_id // empty' 2>/dev/null || true)"
     [ -n "$mail_sid" ] || mail_sid="$session"
     summary=
     if [ -r "$transcript" ]; then

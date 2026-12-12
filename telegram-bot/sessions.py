@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from __future__ import annotations
 import argparse
 import json
 import os
@@ -21,7 +22,11 @@ MAIL_DB = Path(os.environ.get("AGENT_MAIL_DB") or STATE_HOME / "agent-mail/mail.
 TAIL_BYTES = 4 * 1024 * 1024
 TEXT_LIMIT = 300
 FULL_REPLY_LIMIT = 3500
-WAKE_LINE = "agent-mail 우편함(mail_inbox)에 방금 도착한 Telegram 요청을 확인하고 처리해줘."
+WAKE_LINE = (
+    "세션 우편함(agent-mail)에 방금 도착한 Telegram 요청이 있어. "
+    "시스템 메시지에 이미 주입됐으면 바로 처리하고, 안 보이면 mail_inbox(또는 agent-mail inbox)로 확인해 처리해줘."
+)
+SPINNER_CHARS = set("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
 AGY_SUBCOMMANDS = {
     "acp", "agent", "agents", "changelog", "conversations", "help", "install",
     "login", "logout", "mcp", "mic-serve", "models", "plugin", "plugins",
@@ -206,6 +211,7 @@ def terminal_map(children: dict[int, list[int]]) -> dict[int, dict]:
                 continue
             for osw in os_windows if isinstance(os_windows, list) else []:
                 for tab in osw.get("tabs") or []:
+                    tab_title = str(tab.get("title") or "")
                     for win in tab.get("windows") or []:
                         wid = str(win.get("id") or "")
                         if not wid:
@@ -215,6 +221,8 @@ def terminal_map(children: dict[int, list[int]]) -> dict[int, dict]:
                             "backend": "kitty",
                             "socket": uri,
                             "target": wid,
+                            "title": str(win.get("title") or tab_title or ""),
+                            "tab_title": tab_title,
                             "cc_state": str(uv.get("cc_state") or ""),
                             "cwd": str(win.get("cwd") or ""),
                         }
@@ -230,7 +238,7 @@ def terminal_map(children: dict[int, list[int]]) -> dict[int, dict]:
     if tmux:
         try:
             out = subprocess.check_output(
-                [tmux, "list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{pane_current_path}\t#{@cc_state}"],
+                [tmux, "list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{pane_current_path}\t#{@cc_state}\t#{pane_title}"],
                 stderr=subprocess.DEVNULL,
                 text=True,
                 timeout=2,
@@ -240,6 +248,7 @@ def terminal_map(children: dict[int, list[int]]) -> dict[int, dict]:
                 if len(parts) < 4 or not parts[0]:
                     continue
                 pane_id, pane_pid_s, pane_cwd, cc_state = parts[0], parts[1], parts[2], parts[3]
+                pane_title = parts[4] if len(parts) > 4 else ""
                 try:
                     pane_pid = int(pane_pid_s)
                 except ValueError:
@@ -248,6 +257,8 @@ def terminal_map(children: dict[int, list[int]]) -> dict[int, dict]:
                     "backend": "tmux",
                     "socket": "",
                     "target": pane_id,
+                    "title": pane_title,
+                    "tab_title": "",
                     "cc_state": cc_state,
                     "cwd": pane_cwd,
                 }
@@ -437,6 +448,20 @@ def claude_session(info: dict, base_dir: Path, terms: dict[int, dict], mail_pid:
     }
 
 
+def is_probe_path(text: str) -> bool:
+    low = (text or "").lower()
+    return "claudeprobe" in low or ("codexbar-" in low and "-usage-" in low)
+
+
+def paths_same(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    try:
+        return os.path.realpath(os.path.expanduser(a)) == os.path.realpath(os.path.expanduser(b))
+    except OSError:
+        return os.path.abspath(a) == os.path.abspath(b)
+
+
 def claude_sessions(
     procs: dict[int, dict],
     terms: dict[int, dict],
@@ -466,6 +491,11 @@ def claude_sessions(
             pid = int(info.get("pid") or 0)
             if (only_pid is not None and pid != only_pid) or pid in seen_pids or not live_claude(info, procs):
                 continue
+            p = procs.get(pid) or {}
+            if pid not in terms and p.get("tty") in ("", "?", "??"):
+                continue
+            if is_probe_path(str(info.get("cwd") or "")) or is_probe_path(str(info.get("name") or "")):
+                continue
             seen_pids.add(pid)
             out.append(claude_session(info, base, terms, mail_pid, mail_native))
     return out
@@ -485,56 +515,80 @@ def thread_names(cdir: Path) -> dict[str, str]:
     return names
 
 
-def codex_rollout_linux(pid: int, db) -> Path | None:
-    try:
-        for fd in Path(f"/proc/{pid}/fd").iterdir():
-            target = os.readlink(fd)
-            if target.endswith(".jsonl") and "/sessions/" in target and Path(target).name.startswith("rollout-"):
-                return Path(target)
-        cwd = os.readlink(f"/proc/{pid}/cwd")
-    except OSError:
-        return None
-    if db is None:
-        return None
-    started = proc_start_epoch(pid)
-    row = db.execute(
-        "select rollout_path from threads where cwd = ? and source in ('cli', 'vscode') and updated_at >= ?"
-        " order by updated_at desc limit 1",
-        (cwd, int(started)),
-    ).fetchone()
-    return Path(row[0]) if row else None
+def open_codex_rollouts(pids: list[int], cdir: Path) -> dict[int, list[Path]]:
+    by_pid: dict[int, list[Path]] = {}
+    targets = [int(p) for p in pids if int(p or 0) > 0]
+    if not targets:
+        return by_pid
+    sess_root = cdir / "sessions"
+    need_lsof: list[int] = []
+    for pid in targets:
+        fd_dir = Path(f"/proc/{pid}/fd")
+        if fd_dir.is_dir():
+            try:
+                for fd in fd_dir.iterdir():
+                    target = os.readlink(fd)
+                    tp = Path(target)
+                    if target.endswith(".jsonl") and "/sessions/" in target and tp.name.startswith("rollout-"):
+                        by_pid.setdefault(pid, []).append(tp)
+                continue
+            except OSError:
+                pass
+        try:
+            import psutil
+            files = psutil.Process(pid).open_files()
+            found = [
+                Path(f.path)
+                for f in files
+                if Path(f.path).is_relative_to(sess_root) and Path(f.path).match("rollout-*.jsonl")
+            ]
+            if found:
+                by_pid[pid] = found
+                continue
+        except Exception:
+            pass
+        need_lsof.append(pid)
+
+    lsof = find_bin("lsof")
+    if need_lsof and lsof:
+        try:
+            out = subprocess.check_output(
+                [lsof, "-p", ",".join(str(p) for p in need_lsof), "-Fn"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+            )
+            cur_pid = 0
+            for line in out.splitlines():
+                if line.startswith("p") and line[1:].isdigit():
+                    cur_pid = int(line[1:])
+                elif cur_pid and line.startswith("n/") and line.endswith(".jsonl"):
+                    tp = Path(line[1:])
+                    if "/sessions/" in line and tp.name.startswith("rollout-"):
+                        by_pid.setdefault(cur_pid, []).append(tp)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return by_pid
 
 
-def codex_rollout_mac(pid: int, cwd: str, started: float, argv: list[str], cdir: Path) -> Path | None:
-    try:
-        import psutil
-        files = psutil.Process(pid).open_files()
-        found = next(
-            (Path(f.path) for f in files
-             if Path(f.path).is_relative_to(cdir / "sessions") and Path(f.path).match("rollout-*.jsonl")),
-            None,
-        )
-        if found is not None:
-            return found
-    except Exception:
-        pass
+def load_codex_threads(cdir: Path) -> list[dict]:
     dbfile = cdir / "state_5.sqlite"
     if not dbfile.is_file():
-        return None
+        return []
     try:
-        db = sqlite3.connect(f"{dbfile.as_uri()}?mode=ro", uri=True)
+        db = sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=2)
+        db.row_factory = sqlite3.Row
         try:
             rows = db.execute(
-                "SELECT rollout_path FROM threads WHERE cwd=? AND source='cli' AND created_at BETWEEN ? AND ?",
-                (cwd, int(started) - 1, int(started) + 5),
+                "SELECT id, cwd, source, created_at, updated_at, title, rollout_path "
+                "FROM threads WHERE source IN ('cli', 'vscode') "
+                "ORDER BY updated_at DESC LIMIT 50"
             ).fetchall()
+            return [dict(r) for r in rows]
         finally:
             db.close()
-        if len(rows) == 1 and "resume" not in argv and "fork" not in argv:
-            return Path(rows[0][0])
     except sqlite3.Error:
-        pass
-    return None
+        return []
 
 
 def build_codex_session(
@@ -548,6 +602,7 @@ def build_codex_session(
     cwd: str = "",
     started: float = 0.0,
     names: dict[str, str] | None = None,
+    thread_title: str = "",
 ) -> dict:
     raw_cwd = cwd or proc_cwd(pid, (terms.get(pid) or {}).get("cwd", ""))
     started = started or proc_start_epoch(pid)
@@ -560,7 +615,7 @@ def build_codex_session(
         sess_name = f"PID {pid}"
     else:
         t_names = thread_names(cdir) if names is None else names
-        sess_name = t_names.get(thread) or thread[:8]
+        sess_name = t_names.get(thread) or clip(thread_title, 48) or thread[:8]
     s = {
         "id": mail.get("session_id") or f"codex-{pid}",
         "pid": pid,
@@ -573,7 +628,7 @@ def build_codex_session(
         "since": started,
         "started": started,
         "model": "",
-        "prompt": "",
+        "prompt": clip(thread_title) if thread_title else "",
         "reply": "",
         "full_reply": "",
         "activity": "",
@@ -582,7 +637,7 @@ def build_codex_session(
         "controllable": bool(term),
         "terminal": term,
     }
-    if rollout is None:
+    if rollout is None or not rollout.is_file():
         return s
     raw_reply = ""
     for idx, e in enumerate(tail_lines(rollout), 1):
@@ -622,13 +677,29 @@ def build_codex_session(
                     s["status"] = "busy"
             elif t == "FileChange":
                 s["activity"] = "edit: " + ", ".join(Path(k).name for k in (item.get("changes") or {}))[:120]
+    if term and s["status"] == "idle":
+        titles = f"{term.get('title') or ''} {term.get('tab_title') or ''}"
+        if any(ch in SPINNER_CHARS for ch in titles) and (time.time() - float(s["since"] or 0)) < 180:
+            s["status"] = "busy"
     s["full_reply"] = clip_multiline(raw_reply)
     return s
 
 
-def codex_sessions(procs: dict[int, dict], terms: dict[int, dict], mail_pid: dict[int, dict], mail_native: dict[str, dict]) -> list[dict]:
+def codex_sessions(
+    procs: dict[int, dict],
+    terms: dict[int, dict],
+    mail_pid: dict[int, dict],
+    mail_native: dict[str, dict],
+    *,
+    all_procs: dict[int, dict] | None = None,
+) -> list[dict]:
     cdir = codex_dir()
-    skip_sub = {"exec", "e", "app-server", "mcp", "mcp-server", "proto", "queue"}
+    skip_sub = {
+        "exec", "e", "app-server", "mcp", "mcp-server", "proto", "queue",
+        "doctor", "features", "debug", "login", "logout", "completion",
+        "sandbox", "review", "cloud", "apply", "archive", "unarchive",
+        "delete", "migrate-rollouts", "migrate-nfs-db", "exec-server",
+    }
     candidates = []
     for pid, p in procs.items():
         exe = Path(p["comm"]).name
@@ -636,43 +707,96 @@ def codex_sessions(procs: dict[int, dict], terms: dict[int, dict], mail_pid: dic
         first = Path(tokens[0]).name if tokens else exe
         if exe != "codex" and first != "codex":
             continue
-        if any(tok in skip_sub for tok in tokens[1:]):
+        if any(tok in skip_sub or tok in ("-h", "--help", "-V", "--version") for tok in tokens[1:]):
             continue
         if pid not in terms and p["tty"] in ("", "?", "??"):
             continue
         candidates.append((pid, tokens[1:]))
     if not candidates:
         return []
-    db = None
-    if sys.platform != "darwin" and (cdir / "state_5.sqlite").is_file():
-        try:
-            db = sqlite3.connect(f"file:{cdir / 'state_5.sqlite'}?mode=ro", uri=True)
-        except sqlite3.Error:
-            db = None
-    seen_rollouts = set()
+
+    daemon_pids = []
+    for pid, p in (all_procs or procs).items():
+        exe = Path(p["comm"]).name
+        tokens = p["args"].split()
+        first = Path(tokens[0]).name if tokens else exe
+        if (exe == "codex" or first == "codex") and "app-server" in tokens[1:]:
+            daemon_pids.append(pid)
+
+    open_map = open_codex_rollouts([pid for pid, _ in candidates] + daemon_pids, cdir)
+    all_open = {str(rp) for paths in open_map.values() for rp in paths}
+    threads = load_codex_threads(cdir)
+    used_threads: set[str] = set()
+    seen_rollouts: set[Path] = set()
     names: dict[str, str] | None = None
     out = []
-    try:
-        for pid, argv in candidates:
-            cwd = proc_cwd(pid, (terms.get(pid) or {}).get("cwd", ""))
-            started = proc_start_epoch(pid)
-            if sys.platform == "darwin":
-                rollout = codex_rollout_mac(pid, cwd, started, argv, cdir)
-            else:
-                try:
-                    rollout = codex_rollout_linux(pid, db)
-                except sqlite3.Error:
-                    rollout = None
-            if rollout is not None:
-                if rollout in seen_rollouts:
-                    continue
-                seen_rollouts.add(rollout)
-                if names is None:
-                    names = thread_names(cdir)
-            out.append(build_codex_session(pid, rollout, cdir, terms, mail_pid, mail_native, cwd=cwd, started=started, names=names))
-    finally:
-        if db is not None:
-            db.close()
+
+    for pid, _argv in candidates:
+        cwd = proc_cwd(pid, (terms.get(pid) or {}).get("cwd", ""))
+        if is_probe_path(cwd):
+            continue
+        started = proc_start_epoch(pid)
+        chosen: dict | None = None
+        rollout: Path | None = None
+
+        direct = open_map.get(pid) or []
+        if direct:
+            rollout = direct[0]
+            for th in threads:
+                if th.get("rollout_path") == str(rollout) and th["id"] not in used_threads:
+                    chosen = th
+                    break
+
+        if rollout is None and all_open:
+            open_hits = [
+                th for th in threads
+                if th["id"] not in used_threads
+                and th.get("rollout_path") in all_open
+                and (not cwd or paths_same(str(th.get("cwd") or ""), cwd))
+            ]
+            if open_hits:
+                chosen = open_hits[0]
+                rollout = Path(chosen["rollout_path"])
+
+        if rollout is None and cwd:
+            cwd_hits = [
+                th for th in threads
+                if th["id"] not in used_threads
+                and paths_same(str(th.get("cwd") or ""), cwd)
+                and (not started or float(th.get("updated_at") or 0) >= started - 5)
+            ]
+            if not cwd_hits:
+                cwd_hits = [
+                    th for th in threads
+                    if th["id"] not in used_threads and paths_same(str(th.get("cwd") or ""), cwd)
+                ]
+            if cwd_hits:
+                chosen = cwd_hits[0]
+                if chosen.get("rollout_path"):
+                    rollout = Path(chosen["rollout_path"])
+
+        if chosen and chosen.get("id"):
+            used_threads.add(str(chosen["id"]))
+        if rollout is not None:
+            if rollout in seen_rollouts:
+                continue
+            seen_rollouts.add(rollout)
+            if names is None:
+                names = thread_names(cdir)
+        out.append(
+            build_codex_session(
+                pid,
+                rollout,
+                cdir,
+                terms,
+                mail_pid,
+                mail_native,
+                cwd=cwd,
+                started=started,
+                names=names,
+                thread_title=str((chosen or {}).get("title") or ""),
+            )
+        )
     return out
 
 
@@ -888,7 +1012,10 @@ def inject_terminal_wake(term: dict) -> bool:
         if not kitten or not socket_uri or not target:
             return False
         subprocess.run(
-            [kitten, "@", "--to", socket_uri, "send-text", "--match", f"id:{target}", "--stdin"],
+            [
+                kitten, "@", "--to", socket_uri, "send-text",
+                "--match", f"id:{target}", "--bracketed-paste=auto", "--stdin",
+            ],
             input=WAKE_LINE,
             text=True,
             stdout=subprocess.DEVNULL,
@@ -896,9 +1023,9 @@ def inject_terminal_wake(term: dict) -> bool:
             timeout=3,
             check=True,
         )
-        time.sleep(0.08)
+        time.sleep(0.12)
         subprocess.run(
-            [kitten, "@", "--to", socket_uri, "send-text", "--match", f"id:{target}", r"\r"],
+            [kitten, "@", "--to", socket_uri, "send-key", "--match", f"id:{target}", "enter"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=3,
@@ -916,7 +1043,7 @@ def inject_terminal_wake(term: dict) -> bool:
             timeout=3,
             check=True,
         )
-        time.sleep(0.08)
+        time.sleep(0.12)
         subprocess.run(
             [tmux, "send-keys", "-t", target, "Enter"],
             stdout=subprocess.DEVNULL,
@@ -940,7 +1067,9 @@ def cmd_send(target: str, message: str) -> int:
         return 1
     mail_res = send_to_mailbox(s, text)
     term = s.get("terminal")
-    if not term:
+    if mail_res.get("woken"):
+        state = "woken"
+    elif not term:
         state = "queued_no_tty"
     elif s["status"] == "waiting":
         state = "queued_waiting"
@@ -1005,7 +1134,7 @@ def get_session(target: str) -> dict | None:
         if tool in (None, "claude"):
             found.extend(claude_sessions(procs, terms, mail_pid, mail_native, only_pid=pid))
         if tool in (None, "codex"):
-            found.extend(codex_sessions(sub_procs, terms, mail_pid, mail_native))
+            found.extend(codex_sessions(sub_procs, terms, mail_pid, mail_native, all_procs=procs))
         if tool in (None, "agy"):
             found.extend(agy_sessions(sub_procs, terms, mail_pid))
         exact = [

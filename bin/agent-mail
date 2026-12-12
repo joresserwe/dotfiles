@@ -9,6 +9,7 @@ import select
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,96 @@ SUPPORTED_MCP_VERSIONS = {'2024-11-05', '2025-03-26', '2025-06-18'}
 PRUNE_SESSION_SECONDS = 7 * 86400
 PRUNE_MESSAGE_SECONDS = 14 * 86400
 STOP_WATCH_SECONDS = 86000
-TERMINAL_WAKE_PROMPT = '우편함(mail_inbox)에 새 메시지가 도착했어. 확인하고 처리해줘.'
+BROADCAST_BACKLOG_SECONDS = 300.0
+WAKE_DEBOUNCE_SECONDS = 4.0
+SPINNER_CHARS = set('⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏')
+VERSION_COMM_RE = re.compile(r'^\d+\.\d+(?:\.\d+)?$')
+
+TERMINAL_WAKE_PROMPT = (
+    '세션 우편함(agent-mail)에 새 메시지가 도착했어. '
+    '시스템 메시지에 이미 주입됐으면 바로 처리해 필요 시 mail_send로 답장하고, '
+    '아직 안 보이면 mail_inbox(또는 agent-mail inbox)로 확인해 처리해줘.'
+)
+
+EXTRA_BIN_DIRS = (
+    os.path.expanduser('~/.local/bin'),
+    '/opt/homebrew/bin',
+    '/home/linuxbrew/.linuxbrew/bin',
+    '/usr/local/bin',
+    '/Applications/kitty.app/Contents/MacOS',
+    os.path.expanduser('~/Applications/kitty.app/Contents/MacOS'),
+)
+
+AGY_SUBCOMMANDS = {
+    'acp', 'agent', 'agents', 'changelog', 'conversations', 'help', 'install',
+    'login', 'logout', 'mcp', 'mic-serve', 'models', 'plugin', 'plugins',
+    'remote-control', 'update', 'usage',
+}
+CODEX_SKIP_SUBCOMMANDS = {
+    'exec', 'e', 'app-server', 'mcp', 'mcp-server', 'proto', 'queue',
+    'doctor', 'features', 'debug', 'login', 'logout', 'completion',
+    'sandbox', 'review', 'cloud', 'apply', 'archive', 'unarchive',
+    'delete', 'migrate-rollouts', 'migrate-nfs-db', 'exec-server',
+}
+CLAUDE_SKIP_SUBCOMMANDS = {
+    'agents', 'attach', 'auth', 'auto-mode', 'doctor', 'gateway', 'import',
+    'install', 'logs', 'mcp', 'plugin', 'plugins', 'purge', 'respawn', 'rm',
+    'setup-token', 'stop', 'kill', 'ultrareview', 'update', 'upgrade',
+}
+
+
+def ensure_search_path():
+    current = os.environ.get('PATH') or ''
+    parts = [p for p in current.split(os.pathsep) if p]
+    seen = set(parts)
+    for d in EXTRA_BIN_DIRS:
+        if d not in seen and os.path.isdir(d):
+            parts.append(d)
+            seen.add(d)
+    os.environ['PATH'] = os.pathsep.join(parts)
+
+
+def find_bin(name, extra_paths=()):
+    ensure_search_path()
+    found = shutil.which(name)
+    if found:
+        return found
+    for raw in extra_paths:
+        expanded = os.path.expanduser(raw)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded
+    return None
+
+
+def kitten_bin():
+    return find_bin(
+        'kitten',
+        (
+            '/Applications/kitty.app/Contents/MacOS/kitten',
+            '~/Applications/kitty.app/Contents/MacOS/kitten',
+        ),
+    )
+
+
+def tmux_bin():
+    return find_bin('tmux')
+
+
+def codex_bin():
+    return find_bin('codex')
+
+
+def is_custom_db():
+    return bool(os.environ.get('AGENT_MAIL_DB'))
+
+
+def live_discovery_enabled():
+    flag = (os.environ.get('AGENT_MAIL_DISCOVER_LIVE') or '').strip().lower()
+    if flag in ('1', 'true', 'yes'):
+        return True
+    if flag in ('0', 'false', 'no'):
+        return False
+    return not is_custom_db()
 
 
 def state_db_path():
@@ -86,6 +176,30 @@ def remove_owned_watcher(path, pid=None):
         pass
 
 
+def active_claude_stop_watchers():
+    by_sid = set()
+    by_nat = set()
+    by_owner = set()
+    for path in watchers_dir().glob('claude-*.json'):
+        rec = read_watcher_record(path)
+        if not rec or rec.get('kind') != 'claude_stop':
+            continue
+        wpid = int(rec.get('pid') or 0)
+        if not is_pid_alive(wpid):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            continue
+        if rec.get('session_id'):
+            by_sid.add(rec['session_id'])
+        if rec.get('native_id'):
+            by_nat.add(rec['native_id'])
+        if rec.get('owner_pid'):
+            by_owner.add(int(rec['owner_pid']))
+    return by_sid, by_nat, by_owner
+
+
 def cancel_claude_watchers(session_id='', native_id='', exclude_pid=None):
     keep = int(exclude_pid or 0)
     for path in watchers_dir().glob('*.json'):
@@ -114,13 +228,28 @@ def cancel_claude_watchers(session_id='', native_id='', exclude_pid=None):
                 pass
 
 
-def signal_matching_watchers(target_sessions, broadcast=False, sender_sid=''):
-    by_sid = {s['session_id']: s for s in target_sessions if s.get('session_id')}
-    by_nat = {s['native_id']: s for s in target_sessions if s.get('native_id')}
+def signal_matching_watchers(target_sessions, broadcast=False, sender_sid='', wake_enabled=True):
+    by_sid = {}
+    by_nat = {}
+    for s in target_sessions:
+        sid = s.get('session_id') or ''
+        if sid:
+            by_sid[sid] = s
+        for asid in s.get('alias_sids') or ():
+            if asid:
+                by_sid[asid] = s
+        nat = s.get('native_id') or ''
+        if nat:
+            by_nat[nat] = s
+
     woken_claude = set()
+    woken_wait = set()
     for path in watchers_dir().glob('*.json'):
         rec = read_watcher_record(path)
         if not rec:
+            continue
+        kind = rec.get('kind') or ''
+        if not wake_enabled and kind == 'claude_stop':
             continue
         wpid = int(rec.get('pid') or 0)
         if not is_pid_alive(wpid):
@@ -131,24 +260,154 @@ def signal_matching_watchers(target_sessions, broadcast=False, sender_sid=''):
             continue
         rsid = rec.get('session_id') or ''
         rnat = rec.get('native_id') or ''
+        ralias = set(rec.get('alias_sids') or ())
         if rsid and rsid == sender_sid:
             continue
         matched_sid = ''
         if broadcast:
             matched_sid = rsid
         elif rsid in by_sid:
-            matched_sid = rsid
+            matched_sid = by_sid[rsid]['session_id']
+        elif ralias & set(by_sid.keys()):
+            hit = next(iter(ralias & set(by_sid.keys())))
+            matched_sid = by_sid[hit]['session_id']
         elif rnat and rnat in by_nat:
             matched_sid = by_nat[rnat]['session_id']
         if not matched_sid:
             continue
         try:
             os.kill(wpid, signal.SIGUSR1)
-            if rec.get('kind') == 'claude_stop':
+            if kind == 'claude_stop':
                 woken_claude.add(matched_sid)
+            else:
+                woken_wait.add(matched_sid)
         except OSError:
             pass
-    return woken_claude
+    return woken_claude, woken_wait
+
+
+def is_pid_alive(pid):
+    if not pid or int(pid) <= 0:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def normalize_comm(raw_comm, args=''):
+    raw_comm = (raw_comm or '').strip()
+    base = os.path.basename(raw_comm)
+    if ('/claude/' in raw_comm.lower() or '/claude/' in (args or '').lower()) and VERSION_COMM_RE.match(base):
+        return 'claude'
+    if VERSION_COMM_RE.match(base) and args:
+        first = os.path.basename(args.split(None, 1)[0])
+        if first and not VERSION_COMM_RE.match(first):
+            return first
+    return base
+
+
+def ps_table():
+    table = {}
+    procs, _ = process_snapshot()
+    for pid, info in procs.items():
+        table[pid] = (info['ppid'], info['base_comm'])
+    return table
+
+
+def process_snapshot():
+    uid = os.getuid()
+    procs = {}
+    children = {}
+    try:
+        out = subprocess.check_output(
+            ['ps', '-axo', 'pid=,ppid=,uid=,tty=,comm=,args='],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        )
+    except Exception:
+        return procs, children
+    for line in out.splitlines():
+        parts = line.strip().split(None, 5)
+        if len(parts) < 5:
+            continue
+        try:
+            pid, ppid, puid = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        if puid != uid:
+            continue
+        tty, raw_comm = parts[3], parts[4]
+        args = parts[5] if len(parts) > 5 else raw_comm
+        base_comm = normalize_comm(raw_comm, args)
+        procs[pid] = {
+            'pid': pid,
+            'ppid': ppid,
+            'tty': tty,
+            'comm': raw_comm,
+            'base_comm': base_comm,
+            'args': args,
+        }
+        children.setdefault(ppid, []).append(pid)
+    return procs, children
+
+
+def proc_info_single(pid):
+    proc_comm = Path(f'/proc/{pid}/comm')
+    proc_status = Path(f'/proc/{pid}/status')
+    if proc_comm.exists() and proc_status.exists():
+        try:
+            comm = proc_comm.read_text(encoding='utf-8', errors='replace').strip()
+            raw_cmd = Path(f'/proc/{pid}/cmdline').read_bytes()
+            args = ' '.join(
+                part.decode('utf-8', errors='replace')
+                for part in raw_cmd.split(b'\x00')
+                if part
+            )
+            ppid = 0
+            for line in proc_status.read_text(encoding='utf-8', errors='replace').splitlines():
+                if line.startswith('PPid:'):
+                    ppid = int(line.split(':', 1)[1].strip())
+                    break
+            return ppid, normalize_comm(comm, args), args
+        except Exception:
+            pass
+    try:
+        out = subprocess.check_output(
+            ['ps', '-o', 'ppid=,comm=,args=', '-p', str(pid)],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        ).strip()
+        if not out:
+            return 0, '', ''
+        parts = out.split(None, 2)
+        if len(parts) < 2:
+            return 0, '', ''
+        ppid = int(parts[0])
+        raw_comm = parts[1]
+        args = parts[2] if len(parts) > 2 else raw_comm
+        return ppid, normalize_comm(raw_comm, args), args
+    except Exception:
+        return 0, '', ''
+
+
+def descendants_of(root_pid, children):
+    seen = set()
+    stack = [int(root_pid or 0)]
+    while stack:
+        cur = stack.pop()
+        if cur <= 0 or cur in seen:
+            continue
+        seen.add(cur)
+        stack.extend(children.get(cur, ()))
+    return seen
 
 
 def pid_is_descendant(child_pid, ancestor_pid, table):
@@ -157,30 +416,162 @@ def pid_is_descendant(child_pid, ancestor_pid, table):
     if not cur or not anc:
         return False
     seen = set()
-    for _ in range(12):
+    for _ in range(16):
         if cur == anc:
             return True
         if cur <= 1 or cur in seen:
             return False
         seen.add(cur)
-        ppid, _ = table.get(cur, (0, ''))
-        cur = ppid
+        entry = table.get(cur)
+        if not entry:
+            return False
+        cur = entry[0]
     return False
+
+
+def is_noninteractive_args(agent, args):
+    tokens = (args or '').split()
+    if not tokens:
+        return False
+    rest = tokens[1:]
+    for tok in rest:
+        if tok in ('-h', '--help', '-v', '-V', '--version', '-p', '--print', '--prompt'):
+            return True
+        if tok.startswith(('-p=', '--print=', '--prompt=')):
+            return True
+    if agent == 'agy' and rest and rest[0] in AGY_SUBCOMMANDS:
+        return True
+    if agent == 'codex' and any(tok in CODEX_SKIP_SUBCOMMANDS for tok in rest):
+        return True
+    if agent == 'claude' and rest and rest[0] in CLAUDE_SKIP_SUBCOMMANDS:
+        return True
+    return False
+
+
+def is_codexbar_probe_path(text):
+    low = (text or '').lower()
+    if 'claudeprobe' in low:
+        return True
+    return 'codexbar-' in low and '-usage-' in low
+
+
+def find_owner_process(preferred_agent=None):
+    cur = os.getppid()
+    fallback_pid = cur
+    visited = set()
+    for _ in range(10):
+        if not cur or cur <= 1 or cur in visited:
+            break
+        visited.add(cur)
+        ppid, comm, args = proc_info_single(cur)
+        low = comm.lower()
+        for key, agent in PROC_MAP.items():
+            if low == key or low.startswith(key + '-'):
+                if preferred_agent and preferred_agent in KNOWN_AGENTS and agent != preferred_agent:
+                    continue
+                return cur, agent, args
+        cur = ppid
+    if preferred_agent in KNOWN_AGENTS:
+        _, _, fargs = proc_info_single(fallback_pid)
+        return fallback_pid, preferred_agent, fargs
+    if os.environ.get('ANTIGRAVITY_AGENT') or os.environ.get('ANTIGRAVITY_CONVERSATION_ID'):
+        _, _, fargs = proc_info_single(fallback_pid)
+        return fallback_pid, 'agy', fargs
+    return fallback_pid, preferred_agent or 'cli', ''
+
+
+def default_alias(agent, cwd):
+    folder = os.path.basename(os.path.normpath(cwd)) if cwd else ''
+    if folder and folder not in ('/', '.'):
+        safe = re.sub(r'[^A-Za-z0-9._-]+', '-', folder).strip('-')
+        if safe:
+            return f'{agent}-{safe}'
+    return agent
+
+
+def paths_equal(a, b):
+    if not a or not b:
+        return False
+    try:
+        return os.path.realpath(os.path.expanduser(a)) == os.path.realpath(os.path.expanduser(b))
+    except OSError:
+        return os.path.abspath(a) == os.path.abspath(b)
+
+
+def resolve_identity(agent=None, session_id=None, name=None, cwd=None, native_id=None):
+    env_session = (os.environ.get('AGENT_MAIL_SESSION') or '').strip()
+    env_agent = (os.environ.get('AGENT_MAIL_AGENT') or '').strip()
+    env_name = (os.environ.get('AGENT_MAIL_NAME') or '').strip()
+
+    eff_cwd = os.path.abspath(cwd or os.getcwd())
+    owner_pid, detected_agent, owner_args = find_owner_process(agent or env_agent or None)
+    eff_agent = (agent or env_agent or detected_agent or 'cli').strip().lower()
+
+    if native_id:
+        eff_native = str(native_id).strip()
+    elif eff_agent == 'agy':
+        eff_native = (os.environ.get('ANTIGRAVITY_CONVERSATION_ID') or '').strip()
+    elif eff_agent == 'claude':
+        eff_native = (os.environ.get('CLAUDE_SESSION_ID') or '').strip()
+    elif eff_agent == 'codex':
+        eff_native = (os.environ.get('CODEX_THREAD_ID') or '').strip()
+    else:
+        eff_native = ''
+
+    explicit_session = (session_id or env_session).strip()
+    eff_session = explicit_session or f'{eff_agent}-{owner_pid}'
+    eff_name = (name or env_name or '').strip()
+
+    tokens = (owner_args or '').split()
+    is_codex_daemon = eff_agent == 'codex' and 'app-server' in tokens[1:]
+    ephemeral = False
+    if not explicit_session:
+        if is_codexbar_probe_path(eff_cwd) or is_codexbar_probe_path(eff_name):
+            ephemeral = True
+        elif eff_agent in KNOWN_AGENTS and not is_codex_daemon and is_noninteractive_args(eff_agent, owner_args):
+            ephemeral = True
+
+    return {
+        'session_id': eff_session,
+        'agent': eff_agent,
+        'name': eff_name,
+        'cwd': eff_cwd,
+        'pid': int(owner_pid or 0),
+        'native_id': eff_native,
+        'explicit_session': bool(explicit_session),
+        'is_codex_daemon': is_codex_daemon,
+        'ephemeral': ephemeral,
+        'alias_sids': set(),
+    }
 
 
 def kitty_sockets():
     found = []
     seen = set()
     candidates = []
-    if os.environ.get('KITTY_LISTEN_ON'):
-        candidates.append(os.environ['KITTY_LISTEN_ON'])
-    dirs = ['/tmp']
-    if os.environ.get('TMPDIR'):
-        dirs.append(os.environ['TMPDIR'].rstrip('/'))
-    dirs.append(tempfile.gettempdir().rstrip('/'))
+    env_uri = (os.environ.get('KITTY_LISTEN_ON') or '').strip()
+    if env_uri:
+        candidates.append(env_uri)
+    uid = os.getuid()
+    dirs = []
+    for d in (os.environ.get('TMPDIR'), os.environ.get('XDG_RUNTIME_DIR'), '/tmp', tempfile.gettempdir()):
+        if d:
+            clean = d.rstrip('/')
+            if clean and clean not in dirs and os.path.isdir(clean):
+                dirs.append(clean)
     for d in dirs:
-        for sock in glob.glob(os.path.join(d, 'kitty-*')):
-            candidates.append(f'unix:{sock}')
+        paths = sorted(
+            glob.glob(os.path.join(d, 'kitty*')),
+            key=lambda p: os.stat(p).st_mtime if os.path.exists(p) else 0,
+            reverse=True,
+        )
+        for sock in paths:
+            try:
+                st = os.stat(sock)
+            except OSError:
+                continue
+            if st.st_uid == uid and stat.S_ISSOCK(st.st_mode):
+                candidates.append(f'unix:{sock}')
     for uri in candidates:
         key = uri[5:] if uri.startswith('unix:') else uri
         if key in seen:
@@ -192,20 +583,28 @@ def kitty_sockets():
     return found
 
 
-def try_terminal_wake(session_info, table=None):
-    target_pid = int(session_info.get('pid') or 0)
-    target_native = (session_info.get('native_id') or '').strip()
-    if not target_pid and not target_native:
-        return False
-    if table is None:
-        table = ps_table()
+def normalize_badge_state(raw):
+    low = (raw or '').strip().lower()
+    if not low:
+        return ''
+    if 'working' in low or '#1e66f5' in low:
+        return 'busy'
+    if 'attention' in low or 'waiting' in low or '#d20f39' in low or low.endswith('!'):
+        return 'waiting'
+    if 'done' in low or '#40a02b' in low:
+        return 'idle'
+    return ''
 
-    kitten = shutil.which('kitten') or ('/Applications/kitty.app/Contents/MacOS/kitten' if os.path.exists('/Applications/kitty.app/Contents/MacOS/kitten') else None)
+
+def terminal_topology(children):
+    by_pid = {}
+    by_window = {}
+    kitten = kitten_bin()
     if kitten:
-        for sock in kitty_sockets():
+        for uri in kitty_sockets():
             try:
                 raw = subprocess.check_output(
-                    [kitten, '@', '--to', sock, 'ls'],
+                    [kitten, '@', '--to', uri, 'ls'],
                     stderr=subprocess.DEVNULL,
                     text=True,
                     timeout=1.5,
@@ -213,56 +612,50 @@ def try_terminal_wake(session_info, table=None):
                 os_wins = json.loads(raw)
             except Exception:
                 continue
+            if not isinstance(os_wins, list):
+                continue
             for osw in os_wins:
-                for tab in osw.get('tabs') or []:
+                osw_id = str(osw.get('id') or '')
+                for tab_idx, tab in enumerate(osw.get('tabs') or [], 1):
+                    tab_id = str(tab.get('id') or '')
+                    tab_title = str(tab.get('title') or '')
                     for win in tab.get('windows') or []:
                         wid = str(win.get('id') or '')
                         if not wid:
                             continue
-                        uvars = win.get('user_vars') or {}
-                        win_pid = int(win.get('pid') or 0)
-                        fg_pids = [int(fp.get('pid') or 0) for fp in (win.get('foreground_processes') or [])]
-                        matched = False
-                        if target_native and uvars.get('cc_session') == target_native:
-                            matched = True
-                        elif target_pid and (
-                            target_pid == win_pid
-                            or target_pid in fg_pids
-                            or pid_is_descendant(target_pid, win_pid, table)
-                        ):
-                            matched = True
-                        if not matched:
-                            continue
-                        state = (uvars.get('cc_state') or '').strip().lower()
-                        if state in ('working', 'attention', 'waiting'):
-                            return False
-                        try:
-                            subprocess.run(
-                                [kitten, '@', '--to', sock, 'send-text', '--match', f'id:{wid}', '--stdin'],
-                                input=TERMINAL_WAKE_PROMPT,
-                                text=True,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                timeout=2.0,
-                                check=True,
-                            )
-                            time.sleep(0.08)
-                            subprocess.run(
-                                [kitten, '@', '--to', sock, 'send-text', '--match', f'id:{wid}', r'\r'],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                timeout=2.0,
-                                check=True,
-                            )
-                            return True
-                        except Exception:
-                            return False
+                        uv = win.get('user_vars') or {}
+                        info = {
+                            'backend': 'kitty',
+                            'socket': uri,
+                            'os_window_id': osw_id,
+                            'tab_id': tab_id,
+                            'tab_index': tab_idx,
+                            'tab_key': f'kitty:{uri}:{tab_id}',
+                            'target': wid,
+                            'window_id': wid,
+                            'title': str(win.get('title') or tab_title or ''),
+                            'tab_title': tab_title,
+                            'cc_state': str(uv.get('cc_state') or ''),
+                            'cc_session': str(uv.get('cc_session') or ''),
+                            'cwd': str(win.get('cwd') or ''),
+                        }
+                        by_window[f'kitty:{wid}'] = info
+                        roots = [int(win.get('pid') or 0)]
+                        for fp in win.get('foreground_processes') or []:
+                            if fp.get('pid'):
+                                roots.append(int(fp['pid']))
+                        for rpid in roots:
+                            for dpid in descendants_of(rpid, children):
+                                by_pid.setdefault(dpid, info)
 
-    tmux = shutil.which('tmux')
-    if tmux and target_pid:
+    tmux = tmux_bin()
+    if tmux:
         try:
             raw = subprocess.check_output(
-                [tmux, 'list-panes', '-a', '-F', '#{pane_id}\t#{pane_pid}\t#{@cc_state}'],
+                [
+                    tmux, 'list-panes', '-a', '-F',
+                    '#{session_name}\t#{window_id}\t#{window_index}\t#{pane_id}\t#{pane_pid}\t#{pane_current_path}\t#{pane_title}\t#{@cc_state}',
+                ],
                 stderr=subprocess.DEVNULL,
                 text=True,
                 timeout=1.5,
@@ -271,38 +664,838 @@ def try_terminal_wake(session_info, table=None):
             raw = ''
         for line in raw.splitlines():
             parts = line.split('\t')
-            if len(parts) < 2:
+            if len(parts) < 8 or not parts[3]:
                 continue
-            pane_id = parts[0].strip()
+            sess_name, win_id, win_idx_s, pane_id, pane_pid_s, pane_cwd, pane_title, cc_state = parts[:8]
             try:
-                pane_pid = int(parts[1].strip())
+                pane_pid = int(pane_pid_s)
+                win_idx = int(win_idx_s)
             except ValueError:
                 continue
-            badge = parts[2].strip() if len(parts) > 2 else ''
-            if target_pid != pane_pid and not pid_is_descendant(target_pid, pane_pid, table):
-                continue
-            if '1e66f5' in badge or 'd20f39' in badge:
-                return False
+            info = {
+                'backend': 'tmux',
+                'socket': '',
+                'session_name': sess_name,
+                'tab_id': win_id,
+                'tab_index': win_idx,
+                'tab_key': f'tmux:{sess_name}:{win_id}',
+                'target': pane_id,
+                'pane_id': pane_id,
+                'title': pane_title,
+                'tab_title': '',
+                'cc_state': cc_state,
+                'cc_session': '',
+                'cwd': pane_cwd,
+            }
+            by_window[f'tmux:{pane_id}'] = info
+            for dpid in descendants_of(pane_pid, children):
+                by_pid[dpid] = info
+
+    return by_pid, by_window
+
+
+def caller_terminal_info(ident, terms_by_pid, terms_by_window):
+    env_pane = (os.environ.get('TMUX_PANE') or '').strip()
+    if env_pane and f'tmux:{env_pane}' in terms_by_window:
+        return terms_by_window[f'tmux:{env_pane}']
+    env_wid = (os.environ.get('KITTY_WINDOW_ID') or '').strip()
+    if env_wid and f'kitty:{env_wid}' in terms_by_window:
+        return terms_by_window[f'kitty:{env_wid}']
+    pid = int(ident.get('pid') or 0)
+    if pid and pid in terms_by_pid:
+        return terms_by_pid[pid]
+    cur = os.getpid()
+    seen = set()
+    for _ in range(12):
+        if cur <= 1 or cur in seen:
+            break
+        if cur in terms_by_pid:
+            return terms_by_pid[cur]
+        seen.add(cur)
+        ppid, _, _ = proc_info_single(cur)
+        cur = ppid
+    return None
+
+
+def public_terminal_dict(term):
+    if not term:
+        return None
+    out = {
+        'backend': term['backend'],
+        'tab_index': term['tab_index'],
+        'target': term['target'],
+    }
+    if term['backend'] == 'kitty':
+        out['window_id'] = term['target']
+    else:
+        out['pane_id'] = term['target']
+    return out
+
+
+def tail_jsonl(path, max_bytes=262144):
+    p = Path(path)
+    try:
+        with p.open('rb') as f:
+            f.seek(0, os.SEEK_END)
+            end = f.tell()
+            f.seek(max(0, end - max_bytes))
+            data = f.read()
+    except OSError:
+        return []
+    lines = data.split(b'\n')
+    if end > max_bytes:
+        lines = lines[1:]
+    out = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def clip_one_line(text, limit=120):
+    cleaned = re.sub(r'\s+', ' ', str(text or '')).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 1] + '…'
+
+
+def iso_to_epoch(raw):
+    if not raw:
+        return 0.0
+    try:
+        return dt.datetime.fromisoformat(str(raw).replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def batch_proc_cwds(pids):
+    targets = [int(p) for p in pids if int(p or 0) > 0]
+    result = {}
+    if not targets:
+        return result
+    remaining = []
+    for pid in targets:
+        plink = Path(f'/proc/{pid}/cwd')
+        if plink.exists():
             try:
-                subprocess.run(
-                    [tmux, 'send-keys', '-t', pane_id, '-l', TERMINAL_WAKE_PROMPT],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2.0,
-                    check=True,
-                )
-                time.sleep(0.08)
-                subprocess.run(
-                    [tmux, 'send-keys', '-t', pane_id, 'Enter'],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2.0,
-                    check=True,
-                )
-                return True
+                result[pid] = os.readlink(plink)
+                continue
+            except OSError:
+                pass
+        remaining.append(pid)
+    if remaining and find_bin('lsof'):
+        try:
+            out = subprocess.check_output(
+                ['lsof', '-a', '-p', ','.join(str(p) for p in remaining), '-d', 'cwd', '-Fn'],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.5,
+            )
+            cur_pid = 0
+            for line in out.splitlines():
+                if line.startswith('p') and line[1:].isdigit():
+                    cur_pid = int(line[1:])
+                elif cur_pid and line.startswith('n/'):
+                    result[cur_pid] = line[1:]
+        except Exception:
+            pass
+    return result
+
+
+def batch_open_rollouts(pids):
+    targets = [int(p) for p in pids if int(p or 0) > 0]
+    by_pid = {}
+    if not targets:
+        return by_pid
+    need_lsof = []
+    for pid in targets:
+        fd_dir = Path(f'/proc/{pid}/fd')
+        if fd_dir.is_dir():
+            try:
+                for fd in fd_dir.iterdir():
+                    target = os.readlink(fd)
+                    if target.endswith('.jsonl') and '/sessions/' in target and os.path.basename(target).startswith('rollout-'):
+                        by_pid.setdefault(pid, []).append(target)
+                continue
+            except OSError:
+                pass
+        need_lsof.append(pid)
+    if need_lsof and find_bin('lsof'):
+        try:
+            out = subprocess.check_output(
+                ['lsof', '-p', ','.join(str(p) for p in need_lsof), '-Fn'],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.8,
+            )
+            cur_pid = 0
+            for line in out.splitlines():
+                if line.startswith('p') and line[1:].isdigit():
+                    cur_pid = int(line[1:])
+                elif cur_pid and line.startswith('n/') and line.endswith('.jsonl'):
+                    path_str = line[1:]
+                    if '/sessions/' in path_str and os.path.basename(path_str).startswith('rollout-'):
+                        by_pid.setdefault(cur_pid, []).append(path_str)
+        except Exception:
+            pass
+    return by_pid
+
+
+def claude_data_dirs():
+    home = Path.home()
+    data_home = Path(os.environ.get('XDG_DATA_HOME') or home / '.local/share')
+    candidates = []
+    if os.environ.get('CLAUDE_CONFIG_DIR'):
+        candidates.append(Path(os.environ['CLAUDE_CONFIG_DIR']).expanduser())
+    candidates.extend([data_home / 'claude', home / '.claude'])
+    out = []
+    seen = set()
+    for d in candidates:
+        key = str(d)
+        if key not in seen and d.is_dir():
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+def codex_data_dir():
+    home = Path.home()
+    if os.environ.get('CODEX_HOME'):
+        return Path(os.environ['CODEX_HOME']).expanduser()
+    data_home = Path(os.environ.get('XDG_DATA_HOME') or home / '.local/share')
+    if (data_home / 'codex').is_dir():
+        return data_home / 'codex'
+    return home / '.codex'
+
+
+def agy_app_dir():
+    home = Path.home()
+    if os.environ.get('ANTIGRAVITY_APP_DATA_DIR'):
+        return Path(os.environ['ANTIGRAVITY_APP_DATA_DIR']).expanduser()
+    return home / '.gemini/antigravity-cli'
+
+
+def inspect_codex_rollout(rollout_path, term=None):
+    status = 'idle'
+    cwd = ''
+    updated = 0.0
+    if rollout_path and os.path.isfile(rollout_path):
+        try:
+            updated = os.stat(rollout_path).st_mtime
+        except OSError:
+            updated = 0.0
+        for entry in tail_jsonl(rollout_path):
+            payload = entry.get('payload') or {}
+            etype = entry.get('type') or ''
+            pkind = payload.get('type') or ''
+            ts = iso_to_epoch(entry.get('timestamp'))
+            if ts:
+                updated = max(updated, ts)
+            if etype in ('session_meta', 'turn_context') and payload.get('cwd'):
+                cwd = str(payload['cwd'])
+            if pkind == 'task_started':
+                status = 'busy'
+            elif pkind == 'task_complete':
+                status = 'idle'
+            elif 'approval_request' in pkind:
+                status = 'waiting'
+            elif pkind == 'item_started' and status == 'waiting':
+                status = 'busy'
+    if term and status == 'idle':
+        titles = f'{term.get("title") or ""} {term.get("tab_title") or ""}'
+        if any(ch in SPINNER_CHARS for ch in titles) and (not updated or (time.time() - updated) < 180):
+            status = 'busy'
+    return status, cwd, updated
+
+
+def inspect_agy_transcript(native_id, term=None):
+    badge = normalize_badge_state((term or {}).get('cc_state'))
+    title = ''
+    updated = 0.0
+    last_type = ''
+    last_has_tools = False
+    if native_id:
+        tpath = agy_app_dir() / 'brain' / native_id / '.system_generated/logs/transcript.jsonl'
+        if tpath.is_file():
+            try:
+                updated = tpath.stat().st_mtime
+            except OSError:
+                updated = 0.0
+            for entry in tail_jsonl(tpath):
+                etype = entry.get('type') or ''
+                last_type = etype
+                ts = iso_to_epoch(entry.get('created_at'))
+                if ts:
+                    updated = max(updated, ts)
+                if etype == 'USER_INPUT':
+                    raw = str(entry.get('content') or '')
+                    m = re.search(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', raw, re.DOTALL)
+                    req = (m.group(1) if m else raw).strip()
+                    if req:
+                        title = clip_one_line(req)
+                    last_has_tools = False
+                elif etype == 'PLANNER_RESPONSE':
+                    last_has_tools = bool(entry.get('tool_calls'))
+    if badge:
+        status = badge
+    elif last_type in ('USER_INPUT', 'SYSTEM_MESSAGE', 'GENERIC') or last_has_tools:
+        status = 'busy' if updated and (time.time() - updated) < 900 else 'idle'
+    else:
+        status = 'idle'
+    return status, title, updated
+
+
+def discover_live_sessions(existing_rows):
+    procs, children = process_snapshot()
+    terms_by_pid, terms_by_window = terminal_topology(children)
+    stop_sids, stop_nats, stop_owners = active_claude_stop_watchers()
+
+    db_by_pid = {}
+    db_by_native = {}
+    daemon_codex_rows = []
+    for row in existing_rows:
+        pid = int(row['pid'] or 0)
+        nid = (row['native_id'] or '').strip()
+        if pid > 0 and pid not in db_by_pid:
+            db_by_pid[pid] = row
+        if nid and nid not in db_by_native:
+            db_by_native[nid] = row
+        if row['agent'] == 'codex' and pid in procs and 'app-server' in procs[pid]['args'].split()[1:]:
+            daemon_codex_rows.append(row)
+
+    discovered = []
+    seen_claude_pids = set()
+
+    for base_dir in claude_data_dirs():
+        sess_dir = base_dir / 'sessions'
+        if not sess_dir.is_dir():
+            continue
+        for fpath in sess_dir.glob('*.json'):
+            try:
+                info = json.loads(fpath.read_text(encoding='utf-8'))
             except Exception:
-                return False
+                continue
+            if info.get('kind') != 'interactive' or info.get('entrypoint', 'cli') != 'cli':
+                continue
+            pid = int(info.get('pid') or 0)
+            pinfo = procs.get(pid)
+            if pid <= 0 or pid in seen_claude_pids or not pinfo:
+                continue
+            if 'claude' not in f'{pinfo["base_comm"]} {pinfo["args"]}'.lower():
+                continue
+            if is_noninteractive_args('claude', pinfo['args']):
+                continue
+            if pid not in terms_by_pid and pinfo['tty'] in ('', '?', '??'):
+                continue
+            raw_cwd = str(info.get('cwd') or '')
+            if is_codexbar_probe_path(raw_cwd) or is_codexbar_probe_path(info.get('name')):
+                continue
+            seen_claude_pids.add(pid)
+            native_id = str(info.get('sessionId') or '').strip()
+            db_row = db_by_pid.get(pid) or (db_by_native.get(native_id) if native_id else None)
+            sid = db_row['session_id'] if db_row else f'claude-{pid}'
+            term = terms_by_pid.get(pid)
+            if sid in stop_sids or (native_id and native_id in stop_nats) or pid in stop_owners:
+                status = 'idle'
+            else:
+                raw_st = str(info.get('status') or '').lower()
+                badge = normalize_badge_state((term or {}).get('cc_state'))
+                if raw_st in ('busy', 'working', 'running'):
+                    status = 'busy'
+                elif raw_st in ('waiting', 'attention'):
+                    status = 'waiting'
+                elif badge:
+                    status = badge
+                else:
+                    status = 'idle'
+            title = clip_one_line(info.get('name') or '')
+            if not title and raw_cwd and native_id:
+                proj = re.sub(r'[^A-Za-z0-9]', '-', raw_cwd)
+                jpath = base_dir / 'projects' / proj / f'{native_id}.jsonl'
+                if jpath.is_file():
+                    for entry in reversed(tail_jsonl(jpath, max_bytes=131072)):
+                        if entry.get('type') == 'user' and not entry.get('isMeta'):
+                            content = (entry.get('message') or {}).get('content')
+                            txt = ''
+                            if isinstance(content, str):
+                                txt = content
+                            elif isinstance(content, list):
+                                txt = ' '.join(
+                                    c.get('text', '') for c in content
+                                    if isinstance(c, dict) and c.get('type') == 'text'
+                                )
+                            txt = txt.strip()
+                            if txt and not txt.startswith('<'):
+                                title = clip_one_line(txt)
+                                break
+            since = float(info.get('statusUpdatedAt') or info.get('updatedAt') or 0) / 1000.0
+            discovered.append({
+                'session_id': sid,
+                'agent': 'claude',
+                'name': (db_row['name'] if db_row and db_row['name'] else '') or default_alias('claude', raw_cwd),
+                'cwd': raw_cwd,
+                'pid': pid,
+                'native_id': native_id,
+                'status': status,
+                'title': title,
+                'terminal': term,
+                'updated_at': since or (float(db_row['updated_at']) if db_row else time.time()),
+                'alias_sids': set(),
+            })
+
+    codex_tui_pids = []
+    codex_daemon_pids = []
+    agy_tui_pids = []
+    for pid, pinfo in procs.items():
+        bcomm = pinfo['base_comm']
+        tokens = pinfo['args'].split()
+        first = os.path.basename(tokens[0]) if tokens else bcomm
+        if bcomm == 'codex' or first == 'codex':
+            if 'app-server' in tokens[1:]:
+                codex_daemon_pids.append(pid)
+                continue
+            if is_noninteractive_args('codex', pinfo['args']):
+                continue
+            if pid not in terms_by_pid and pinfo['tty'] in ('', '?', '??'):
+                continue
+            codex_tui_pids.append(pid)
+        elif bcomm == 'agy' or first == 'agy':
+            if is_noninteractive_args('agy', pinfo['args']):
+                continue
+            if pid not in terms_by_pid and pinfo['tty'] in ('', '?', '??'):
+                continue
+            agy_tui_pids.append(pid)
+
+    cwds_map = batch_proc_cwds(codex_tui_pids + agy_tui_pids)
+
+    if codex_tui_pids:
+        cdir = codex_data_dir()
+        open_map = batch_open_rollouts(codex_tui_pids + codex_daemon_pids)
+        all_open_rollouts = set()
+        for paths in open_map.values():
+            all_open_rollouts.update(paths)
+
+        threads = []
+        state_db = cdir / 'state_5.sqlite'
+        if state_db.is_file():
+            try:
+                cdb = sqlite3.connect(f'file:{state_db}?mode=ro', uri=True, timeout=1.5)
+                cdb.row_factory = sqlite3.Row
+                try:
+                    trows = cdb.execute(
+                        '''
+                        SELECT id, cwd, source, created_at, updated_at, title, rollout_path
+                        FROM threads
+                        WHERE source IN ('cli', 'vscode')
+                        ORDER BY updated_at DESC
+                        LIMIT 50
+                        '''
+                    ).fetchall()
+                    threads = [dict(r) for r in trows]
+                finally:
+                    cdb.close()
+            except sqlite3.Error:
+                threads = []
+
+        used_thread_ids = set()
+        alias_daemon_sids = {f'codex-{dpid}' for dpid in codex_daemon_pids}
+        daemon_custom_name = ''
+        if len(codex_tui_pids) == 1 and daemon_codex_rows:
+            for drow in daemon_codex_rows:
+                ddef = default_alias('codex', drow['cwd'])
+                if drow['name'] and drow['name'] != ddef:
+                    daemon_custom_name = drow['name']
+                    break
+
+        for pid in sorted(codex_tui_pids):
+            term = terms_by_pid.get(pid)
+            raw_cwd = cwds_map.get(pid) or (term or {}).get('cwd') or ''
+            if is_codexbar_probe_path(raw_cwd):
+                continue
+            direct_open = open_map.get(pid) or []
+            chosen = None
+            if direct_open:
+                rpath = direct_open[0]
+                for th in threads:
+                    if th.get('rollout_path') == rpath and th['id'] not in used_thread_ids:
+                        chosen = th
+                        break
+                if chosen is None:
+                    stem_parts = Path(rpath).stem.split('-')
+                    tid = '-'.join(stem_parts[-5:]) if len(stem_parts) >= 5 else ''
+                    chosen = {'id': tid, 'cwd': raw_cwd, 'title': '', 'rollout_path': rpath, 'updated_at': 0}
+
+            if chosen is None:
+                open_matches = [
+                    th for th in threads
+                    if th['id'] not in used_thread_ids
+                    and th.get('rollout_path') in all_open_rollouts
+                    and (not raw_cwd or paths_equal(th.get('cwd'), raw_cwd))
+                ]
+                if open_matches:
+                    chosen = open_matches[0]
+
+            if chosen is None:
+                cwd_matches = [
+                    th for th in threads
+                    if th['id'] not in used_thread_ids
+                    and raw_cwd
+                    and paths_equal(th.get('cwd'), raw_cwd)
+                ]
+                if cwd_matches:
+                    chosen = cwd_matches[0]
+
+            native_id = ''
+            rollout_path = ''
+            title = ''
+            t_updated = 0.0
+            if chosen:
+                native_id = str(chosen.get('id') or '').strip()
+                if native_id:
+                    used_thread_ids.add(native_id)
+                rollout_path = str(chosen.get('rollout_path') or '')
+                title = clip_one_line(chosen.get('title') or '')
+                t_updated = float(chosen.get('updated_at') or 0)
+                if not raw_cwd and chosen.get('cwd'):
+                    raw_cwd = str(chosen['cwd'])
+
+            status, rollout_cwd, r_updated = inspect_codex_rollout(rollout_path, term=term)
+            if rollout_cwd and not raw_cwd:
+                raw_cwd = rollout_cwd
+            db_row = db_by_pid.get(pid) or (db_by_native.get(native_id) if native_id else None)
+            sid = db_row['session_id'] if db_row else f'codex-{pid}'
+            existing_name = db_row['name'] if db_row and db_row['name'] else ''
+            eff_name = existing_name or daemon_custom_name or default_alias('codex', raw_cwd)
+            discovered.append({
+                'session_id': sid,
+                'agent': 'codex',
+                'name': eff_name,
+                'cwd': raw_cwd,
+                'pid': pid,
+                'native_id': native_id,
+                'status': status,
+                'title': title,
+                'terminal': term,
+                'updated_at': max(t_updated, r_updated, float(db_row['updated_at']) if db_row else 0.0) or time.time(),
+                'alias_sids': set(alias_daemon_sids) if len(codex_tui_pids) == 1 else set(),
+            })
+
+    for pid in sorted(agy_tui_pids):
+        term = terms_by_pid.get(pid)
+        db_row = db_by_pid.get(pid)
+        raw_cwd = (db_row['cwd'] if db_row and db_row['cwd'] else '') or cwds_map.get(pid) or (term or {}).get('cwd') or ''
+        if is_codexbar_probe_path(raw_cwd):
+            continue
+        native_id = (db_row['native_id'] if db_row else '') or ''
+        status, title, t_updated = inspect_agy_transcript(native_id, term=term)
+        sid = db_row['session_id'] if db_row else f'agy-{pid}'
+        eff_name = (db_row['name'] if db_row and db_row['name'] else '') or default_alias('agy', raw_cwd)
+        discovered.append({
+            'session_id': sid,
+            'agent': 'agy',
+            'name': eff_name,
+            'cwd': raw_cwd,
+            'pid': pid,
+            'native_id': native_id,
+            'status': status,
+            'title': title,
+            'terminal': term,
+            'updated_at': max(t_updated, float(db_row['updated_at']) if db_row else 0.0) or time.time(),
+            'alias_sids': set(),
+        })
+
+    hidden_daemon_sids = set()
+    if any(d['agent'] == 'codex' for d in discovered):
+        for drow in daemon_codex_rows:
+            if not any(d['session_id'] == drow['session_id'] for d in discovered):
+                hidden_daemon_sids.add(drow['session_id'])
+
+    return {
+        'discovered': discovered,
+        'hidden_sids': hidden_daemon_sids,
+        'procs': procs,
+        'children': children,
+        'terms_by_pid': terms_by_pid,
+        'terms_by_window': terms_by_window,
+    }
+
+
+def sync_live_sessions(conn):
+    rows = conn.execute('SELECT * FROM sessions ORDER BY updated_at DESC').fetchall()
+    if not live_discovery_enabled():
+        return {
+            'by_sid': {},
+            'hidden_sids': set(),
+            'procs': {},
+            'children': {},
+            'terms_by_pid': {},
+            'terms_by_window': {},
+        }
+    snap = discover_live_sessions(rows)
+    now = time.time()
+    by_sid = {}
+    for item in snap['discovered']:
+        sid = item['session_id']
+        by_sid[sid] = item
+        conn.execute(
+            '''
+            INSERT INTO sessions (session_id, agent, name, cwd, pid, native_id, updated_at, created_at, last_wake_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+            ON CONFLICT(session_id) DO UPDATE SET
+                agent = excluded.agent,
+                name = CASE WHEN sessions.name != '' THEN sessions.name ELSE excluded.name END,
+                cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE sessions.cwd END,
+                pid = excluded.pid,
+                native_id = CASE WHEN excluded.native_id != '' THEN excluded.native_id ELSE sessions.native_id END,
+                updated_at = MAX(sessions.updated_at, excluded.updated_at)
+            ''',
+            (
+                sid,
+                item['agent'],
+                item['name'],
+                item['cwd'],
+                int(item['pid'] or 0),
+                item['native_id'] or '',
+                float(item['updated_at'] or now),
+                now,
+            ),
+        )
+    snap['by_sid'] = by_sid
+    return snap
+
+
+def resolve_runtime_identity(conn, ident, cwd_hint=None, native_hint=None, session_hint=None):
+    eff = dict(ident)
+    eff['alias_sids'] = set(ident.get('alias_sids') or ())
+    if session_hint:
+        eff['session_id'] = str(session_hint).strip()
+    if cwd_hint:
+        eff['cwd'] = os.path.abspath(str(cwd_hint))
+    if native_hint:
+        eff['native_id'] = str(native_hint).strip()
+
+    if eff.get('agent') != 'codex' or not live_discovery_enabled():
+        return eff
+
+    needs_bridge = bool(eff.get('is_codex_daemon'))
+    if not needs_bridge and eff.get('pid'):
+        _, _, args = proc_info_single(eff['pid'])
+        if 'app-server' in (args or '').split()[1:]:
+            needs_bridge = True
+    if not needs_bridge:
+        return eff
+
+    daemon_sid = eff['session_id']
+    snap = sync_live_sessions(conn)
+    codex_live = [s for s in snap['by_sid'].values() if s['agent'] == 'codex']
+    if not codex_live:
+        return eff
+
+    chosen = None
+    if session_hint:
+        for s in codex_live:
+            if s['session_id'] == session_hint:
+                chosen = s
+                break
+    if chosen is None and eff.get('native_id'):
+        for s in codex_live:
+            if s['native_id'] and s['native_id'] == eff['native_id']:
+                chosen = s
+                break
+    if chosen is None and cwd_hint:
+        matches = [s for s in codex_live if paths_equal(s['cwd'], eff['cwd'])]
+        if len(matches) == 1:
+            chosen = matches[0]
+        elif matches:
+            busy = [s for s in matches if s.get('status') == 'busy']
+            chosen = busy[0] if busy else matches[0]
+    if chosen is None and len(codex_live) == 1:
+        chosen = codex_live[0]
+    if chosen is None:
+        busy = [s for s in codex_live if s.get('status') == 'busy']
+        if len(busy) == 1:
+            chosen = busy[0]
+        else:
+            pool = busy or codex_live
+            cwd_matches = [s for s in pool if paths_equal(s['cwd'], eff['cwd'])]
+            pool = cwd_matches or pool
+            pool.sort(key=lambda s: float(s.get('updated_at') or 0), reverse=True)
+            chosen = pool[0]
+
+    if chosen is not None:
+        eff['session_id'] = chosen['session_id']
+        eff['pid'] = chosen['pid']
+        eff['cwd'] = chosen['cwd'] or eff['cwd']
+        eff['native_id'] = chosen['native_id'] or eff['native_id']
+        if not ident.get('name'):
+            eff['name'] = chosen['name']
+        eff['alias_sids'].add(daemon_sid)
+        eff['alias_sids'].update(chosen.get('alias_sids') or ())
+    return eff
+
+
+def is_interactive_agent_pid(pid, agent, procs=None):
+    target_pid = int(pid or 0)
+    if target_pid <= 0:
+        return False
+    if procs and target_pid in procs:
+        p = procs[target_pid]
+        bcomm = p['base_comm'].lower()
+        args = p['args']
+    else:
+        _, bcomm, args = proc_info_single(target_pid)
+        bcomm = bcomm.lower()
+    if not bcomm and not args:
+        return False
+    tokens = (args or '').split()
+    first = os.path.basename(tokens[0]).lower() if tokens else bcomm
+    if agent in KNOWN_AGENTS:
+        if bcomm == agent or bcomm.startswith(agent + '-') or first == agent:
+            return not is_noninteractive_args(agent, args)
+    for key in KNOWN_AGENTS:
+        if bcomm == key or bcomm.startswith(key + '-') or first == key:
+            return not is_noninteractive_args(key, args)
     return False
+
+
+def try_terminal_wake(session_info, snap=None):
+    if (os.environ.get('AGENT_MAIL_DISABLE_TERMINAL_WAKE') or '').strip() in ('1', 'true', 'yes'):
+        return False, 'disabled'
+
+    target_pid = int(session_info.get('pid') or 0)
+    target_native = (session_info.get('native_id') or '').strip()
+    target_agent = (session_info.get('agent') or '').strip().lower()
+    if not target_pid and not target_native:
+        return False, 'no_identity'
+
+    procs = (snap or {}).get('procs')
+    children = (snap or {}).get('children')
+    if procs is None or children is None:
+        procs, children = process_snapshot()
+
+    if target_pid and not is_interactive_agent_pid(target_pid, target_agent, procs=procs):
+        return False, 'non_agent_process'
+
+    terms_by_pid = (snap or {}).get('terms_by_pid')
+    if terms_by_pid is None:
+        terms_by_pid, _ = terminal_topology(children)
+
+    term = session_info.get('_terminal') or terms_by_pid.get(target_pid)
+    if term is None and target_native:
+        for info in terms_by_pid.values():
+            if info.get('cc_session') and info.get('cc_session') == target_native:
+                term = info
+                break
+    if term is None:
+        return False, 'no_terminal'
+
+    live_status = (session_info.get('status') or '').strip().lower()
+    if live_status == 'waiting':
+        return False, 'deferred_waiting'
+    if live_status == 'busy':
+        return False, 'deferred_busy'
+
+    if target_agent in ('claude', 'agy'):
+        badge_state = normalize_badge_state(term.get('cc_state'))
+        if badge_state == 'waiting':
+            return False, 'deferred_waiting'
+        if badge_state == 'busy':
+            return False, 'deferred_busy'
+    else:
+        titles = f'{term.get("title") or ""} {term.get("tab_title") or ""}'
+        if any(ch in SPINNER_CHARS for ch in titles):
+            return False, 'deferred_busy'
+
+    backend = term.get('backend')
+    target = term.get('target') or ''
+    if backend == 'kitty':
+        kitten = kitten_bin()
+        sock = term.get('socket') or ''
+        if not kitten or not sock or not target:
+            return False, 'no_terminal'
+        try:
+            subprocess.run(
+                [
+                    kitten, '@', '--to', sock, 'send-text',
+                    '--match', f'id:{target}', '--bracketed-paste=auto', '--stdin',
+                ],
+                input=TERMINAL_WAKE_PROMPT,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=True,
+            )
+            time.sleep(0.12)
+            subprocess.run(
+                [kitten, '@', '--to', sock, 'send-key', '--match', f'id:{target}', 'enter'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=True,
+            )
+            return True, 'kitty_send_key'
+        except Exception:
+            return False, 'failed'
+
+    if backend == 'tmux':
+        tmux = tmux_bin()
+        if not tmux or not target:
+            return False, 'no_terminal'
+        try:
+            subprocess.run(
+                [tmux, 'send-keys', '-t', target, '-l', TERMINAL_WAKE_PROMPT],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=True,
+            )
+            time.sleep(0.12)
+            subprocess.run(
+                [tmux, 'send-keys', '-t', target, 'Enter'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=True,
+            )
+            return True, 'tmux_send_keys'
+        except Exception:
+            return False, 'failed'
+
+    return False, 'no_terminal'
+
+
+def try_codex_queue_wake(thread_id, msg_id, sender, text):
+    cbin = codex_bin()
+    if not cbin or not thread_id:
+        return False
+    queued_text = (
+        f'[세션 우편함 #{msg_id} | 보낸이: {sender["name"]} ({sender["session_id"]}, {sender["agent"]})]\n'
+        f'{text}\n\n'
+        f'필요 시 agent-mail의 mail_send 도구(to="{sender["session_id"]}", reply_to={msg_id})로 답장하세요.'
+    )
+    try:
+        proc = subprocess.run(
+            [cbin, 'queue', '--thread', thread_id, '--message', queued_text, '--resume'],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except Exception:
+        return False
+    if proc.returncode != 0:
+        return False
+    err_low = f'{proc.stderr or ""} {proc.stdout or ""}'.lower()
+    if 'failed' in err_low or 'warning:' in err_low or 'no session found' in err_low:
+        return False
+    return True
 
 
 def connect_db():
@@ -327,7 +1520,9 @@ def connect_db():
             cwd TEXT NOT NULL DEFAULT '',
             pid INTEGER NOT NULL DEFAULT 0,
             native_id TEXT NOT NULL DEFAULT '',
-            updated_at REAL NOT NULL
+            updated_at REAL NOT NULL,
+            created_at REAL NOT NULL DEFAULT 0,
+            last_wake_at REAL NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_sessions_native ON sessions(native_id);
@@ -358,195 +1553,77 @@ def connect_db():
         );
         '''
     )
-    cols = {r[1] for r in conn.execute('PRAGMA table_info(messages)').fetchall()}
-    if 'wake' not in cols:
+    scols = {r[1] for r in conn.execute('PRAGMA table_info(sessions)').fetchall()}
+    if 'created_at' not in scols:
+        conn.execute('ALTER TABLE sessions ADD COLUMN created_at REAL NOT NULL DEFAULT 0')
+        conn.execute('UPDATE sessions SET created_at = updated_at WHERE created_at <= 0')
+    if 'last_wake_at' not in scols:
+        conn.execute('ALTER TABLE sessions ADD COLUMN last_wake_at REAL NOT NULL DEFAULT 0')
+
+    mcols = {r[1] for r in conn.execute('PRAGMA table_info(messages)').fetchall()}
+    if 'wake' not in mcols:
         conn.execute('ALTER TABLE messages ADD COLUMN wake INTEGER NOT NULL DEFAULT 1')
     return conn
-
-
-def is_pid_alive(pid):
-    if not pid or pid <= 0:
-        return False
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def normalize_comm(raw_comm):
-    raw_comm = (raw_comm or '').strip()
-    base = os.path.basename(raw_comm)
-    if '/claude/' in raw_comm.lower() and base[0:1].isdigit():
-        base = 'claude'
-    return base
-
-
-def ps_table():
-    table = {}
-    try:
-        out = subprocess.check_output(
-            ['ps', '-axo', 'pid=,ppid=,comm='],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=1.5,
-        )
-        for line in out.splitlines():
-            parts = line.split(None, 2)
-            if len(parts) < 3:
-                continue
-            try:
-                pid, ppid = int(parts[0]), int(parts[1])
-            except ValueError:
-                continue
-            table[pid] = (ppid, normalize_comm(parts[2]))
-    except Exception:
-        pass
-    return table
-
-
-def proc_info(pid, table=None):
-    if table is not None:
-        return table.get(pid, (0, ''))
-    proc_stat = Path(f'/proc/{pid}/comm')
-    proc_status = Path(f'/proc/{pid}/status')
-    if proc_stat.exists() and proc_status.exists():
-        try:
-            comm = proc_stat.read_text(encoding='utf-8', errors='replace').strip()
-            ppid = 0
-            for line in proc_status.read_text(encoding='utf-8', errors='replace').splitlines():
-                if line.startswith('PPid:'):
-                    ppid = int(line.split(':', 1)[1].strip())
-                    break
-            return ppid, os.path.basename(comm)
-        except Exception:
-            pass
-    try:
-        out = subprocess.check_output(
-            ['ps', '-o', 'ppid=,comm=', '-p', str(pid)],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=1.5,
-        ).strip()
-        if not out:
-            return 0, ''
-        parts = out.split(None, 1)
-        if len(parts) < 2:
-            return 0, ''
-        return int(parts[0]), normalize_comm(parts[1])
-    except Exception:
-        return 0, ''
-
-
-def find_owner_process(preferred_agent=None):
-    cur = os.getppid()
-    fallback_pid = cur
-    table = None if os.path.exists('/proc/self/status') else ps_table()
-    visited = set()
-    for _ in range(8):
-        if not cur or cur <= 1 or cur in visited:
-            break
-        visited.add(cur)
-        ppid, comm = proc_info(cur, table)
-        low = comm.lower()
-        for key, agent in PROC_MAP.items():
-            if low == key or low.startswith(key + '-'):
-                if preferred_agent and preferred_agent in KNOWN_AGENTS and agent != preferred_agent:
-                    continue
-                return cur, agent
-        cur = ppid
-    if preferred_agent in KNOWN_AGENTS:
-        return fallback_pid, preferred_agent
-    if os.environ.get('ANTIGRAVITY_AGENT') or os.environ.get('ANTIGRAVITY_CONVERSATION_ID'):
-        return fallback_pid, 'agy'
-    return fallback_pid, preferred_agent or 'cli'
-
-
-def default_alias(agent, cwd):
-    folder = os.path.basename(os.path.normpath(cwd)) if cwd else ''
-    if folder and folder not in ('/', '.'):
-        safe = re.sub(r'[^A-Za-z0-9._-]+', '-', folder).strip('-')
-        if safe:
-            return f'{agent}-{safe}'
-    return agent
-
-
-def resolve_identity(agent=None, session_id=None, name=None, cwd=None, native_id=None):
-    env_session = os.environ.get('AGENT_MAIL_SESSION') or ''
-    env_agent = os.environ.get('AGENT_MAIL_AGENT') or ''
-    env_name = os.environ.get('AGENT_MAIL_NAME') or ''
-
-    eff_cwd = os.path.abspath(cwd or os.getcwd())
-    owner_pid, detected_agent = find_owner_process(agent or env_agent or None)
-    eff_agent = (agent or env_agent or detected_agent or 'cli').strip().lower()
-
-    eff_native = (
-        native_id
-        or os.environ.get('ANTIGRAVITY_CONVERSATION_ID')
-        or os.environ.get('CLAUDE_SESSION_ID')
-        or os.environ.get('CODEX_THREAD_ID')
-        or ''
-    ).strip()
-
-    eff_session = (session_id or env_session or f'{eff_agent}-{owner_pid}').strip()
-    eff_name = (name or env_name or '').strip()
-    return {
-        'session_id': eff_session,
-        'agent': eff_agent,
-        'name': eff_name,
-        'cwd': eff_cwd,
-        'pid': int(owner_pid or 0),
-        'native_id': eff_native,
-    }
 
 
 def prune_old(conn, now=None):
     ts = now or time.time()
     conn.execute('DELETE FROM sessions WHERE updated_at < ?', (ts - PRUNE_SESSION_SECONDS,))
+    conn.execute(
+        "DELETE FROM sessions WHERE (cwd LIKE '%/codexbar-%-usage-%' OR name LIKE '%codexbar-%-usage-%' OR lower(cwd) LIKE '%claudeprobe%' OR lower(name) LIKE '%claudeprobe%')"
+    )
     conn.execute('DELETE FROM messages WHERE created_at < ?', (ts - PRUNE_MESSAGE_SECONDS,))
     conn.execute('DELETE FROM receipts WHERE message_id NOT IN (SELECT id FROM messages)')
 
 
 def upsert_session(conn, ident):
     now = time.time()
+    if ident.get('ephemeral'):
+        out = dict(ident)
+        out['name'] = ident.get('name') or default_alias(ident['agent'], ident['cwd'])
+        out['updated_at'] = now
+        out.setdefault('created_at', now)
+        return out
+
     existing = conn.execute(
-        'SELECT session_id, name, cwd, native_id FROM sessions WHERE session_id = ?',
+        'SELECT session_id, name, cwd, native_id, created_at FROM sessions WHERE session_id = ?',
         (ident['session_id'],),
     ).fetchone()
-    if existing is None and ident['native_id'] and not os.environ.get('AGENT_MAIL_SESSION'):
+    if existing is None and ident['native_id'] and not ident.get('explicit_session'):
         by_native = conn.execute(
-            'SELECT session_id, name, cwd, native_id FROM sessions WHERE native_id = ? AND agent = ? ORDER BY updated_at DESC LIMIT 1',
+            'SELECT session_id, name, cwd, native_id, created_at FROM sessions WHERE native_id = ? AND agent = ? ORDER BY updated_at DESC LIMIT 1',
             (ident['native_id'], ident['agent']),
         ).fetchone()
         if by_native is not None:
             ident = dict(ident, session_id=by_native['session_id'])
             existing = by_native
+
     name = ident['name'] or (existing['name'] if existing and existing['name'] else default_alias(ident['agent'], ident['cwd']))
     cwd = ident['cwd'] or (existing['cwd'] if existing else '')
     native_id = ident['native_id'] or (existing['native_id'] if existing else '')
+    created_at = float(existing['created_at']) if existing and float(existing['created_at'] or 0) > 0 else now
+
     conn.execute(
         '''
-        INSERT INTO sessions (session_id, agent, name, cwd, pid, native_id, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO sessions (session_id, agent, name, cwd, pid, native_id, updated_at, created_at, last_wake_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
         ON CONFLICT(session_id) DO UPDATE SET
             agent = excluded.agent,
             name = excluded.name,
             cwd = excluded.cwd,
             pid = excluded.pid,
             native_id = CASE WHEN excluded.native_id != '' THEN excluded.native_id ELSE sessions.native_id END,
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            created_at = CASE WHEN sessions.created_at > 0 THEN sessions.created_at ELSE excluded.created_at END
         ''',
-        (ident['session_id'], ident['agent'], name, cwd, ident['pid'], native_id, now),
+        (ident['session_id'], ident['agent'], name, cwd, int(ident.get('pid') or 0), native_id, now, created_at),
     )
     out = dict(ident)
     out['name'] = name
     out['cwd'] = cwd
     out['native_id'] = native_id
     out['updated_at'] = now
+    out['created_at'] = created_at
     return out
 
 
@@ -558,33 +1635,96 @@ def session_alive(row, now=None):
     return (ts - float(row['updated_at'])) < 600
 
 
-def list_sessions(conn, include_dead=False):
+def list_sessions(conn, include_dead=False, caller_ident=None, snap=None):
+    if snap is None:
+        snap = sync_live_sessions(conn)
     now = time.time()
     rows = conn.execute('SELECT * FROM sessions ORDER BY updated_at DESC').fetchall()
+    live_by_sid = snap.get('by_sid') or {}
+    hidden_sids = snap.get('hidden_sids') or set()
+    terms_by_pid = snap.get('terms_by_pid') or {}
+    terms_by_window = snap.get('terms_by_window') or {}
+
+    caller_term = caller_terminal_info(caller_ident, terms_by_pid, terms_by_window) if caller_ident else None
+    caller_tab_key = (caller_term or {}).get('tab_key') or ''
+    caller_cwd = (caller_ident or {}).get('cwd') or ''
+    caller_sid = (caller_ident or {}).get('session_id') or ''
+
     items = []
     for row in rows:
-        alive = session_alive(row, now)
+        sid = row['session_id']
+        if sid in hidden_sids and not include_dead:
+            continue
+        if is_codexbar_probe_path(row['cwd']) or is_codexbar_probe_path(row['name']):
+            continue
+        live = live_by_sid.get(sid)
+        alive = True if live is not None else session_alive(row, now)
         if not include_dead and not alive:
             continue
-        items.append({
-            'session_id': row['session_id'],
+        pid = int((live['pid'] if live else row['pid']) or 0)
+        cwd = (live['cwd'] if live and live.get('cwd') else row['cwd']) or ''
+        native_id = (live['native_id'] if live and live.get('native_id') else row['native_id']) or ''
+        term = (live.get('terminal') if live else None) or terms_by_pid.get(pid)
+        tab_key = (term or {}).get('tab_key') or ''
+        is_self = bool(caller_sid and sid == caller_sid)
+        same_tab = bool(not is_self and caller_tab_key and tab_key and caller_tab_key == tab_key)
+        same_cwd = bool(caller_cwd and cwd and paths_equal(caller_cwd, cwd))
+        status = (live.get('status') if live else '') or ('idle' if alive else 'dead')
+        title = (live.get('title') if live else '') or ''
+        last_wake_at = float(row['last_wake_at'] or 0) if 'last_wake_at' in row.keys() else 0.0
+
+        entry = {
+            'session_id': sid,
             'agent': row['agent'],
             'name': row['name'],
-            'cwd': row['cwd'],
-            'pid': row['pid'],
-            'native_id': row['native_id'],
+            'cwd': cwd,
+            'pid': pid,
+            'native_id': native_id,
             'alive': alive,
+            'is_self': is_self,
+            'status': status,
+            'title': title,
+            'same_tab': same_tab,
+            'same_cwd': same_cwd,
+            'terminal': public_terminal_dict(term),
             'last_seen': fmt_ts(row['updated_at']),
-            'updated_at': row['updated_at'],
-        })
+            'updated_at': float(row['updated_at']),
+            'last_wake_at': last_wake_at,
+            'alias_sids': list((live or {}).get('alias_sids') or ()),
+            '_terminal': term,
+        }
+        items.append(entry)
     return items
 
 
-def resolve_target(conn, target, sender_session_id):
+def strip_internal_session_fields(item):
+    if not item:
+        return item
+    return {k: v for k, v in item.items() if not k.startswith('_') and k not in ('alias_sids', 'last_wake_at')}
+
+
+def candidate_sort_key(sess):
+    return (
+        1 if sess.get('same_tab') else 0,
+        1 if sess.get('same_cwd') else 0,
+        1 if sess.get('status') == 'idle' else 0,
+        1 if sess.get('terminal') else 0,
+        float(sess.get('updated_at') or 0.0),
+    )
+
+
+def pick_best_candidate(candidates):
+    if not candidates:
+        return None
+    return sorted(candidates, key=candidate_sort_key, reverse=True)[0]
+
+
+def resolve_target(conn, target, sender_ident, snap=None):
     raw = (target or '').strip()
     if not raw:
         raise ValueError('recipient target is required')
-    if raw.lower() in ('*', 'all', 'broadcast'):
+    raw_low = raw.lower()
+    if raw_low in ('*', 'all', 'broadcast'):
         return {
             'broadcast': 1,
             'to_session': None,
@@ -594,10 +1734,27 @@ def resolve_target(conn, target, sender_session_id):
             'matched': None,
         }
 
-    alive = [s for s in list_sessions(conn, include_dead=False) if s['session_id'] != sender_session_id]
+    sender_sid = sender_ident['session_id']
+    sender_aliases = set(sender_ident.get('alias_sids') or ())
+    alive = [
+        s for s in list_sessions(conn, include_dead=False, caller_ident=sender_ident, snap=snap)
+        if s['session_id'] != sender_sid and s['session_id'] not in sender_aliases
+    ]
+
+    if raw_low in ('neighbor', '옆', 'pane', 'split'):
+        hit = pick_best_candidate([s for s in alive if s.get('same_tab')])
+        if hit:
+            return {
+                'broadcast': 0,
+                'to_session': hit['session_id'],
+                'to_agent': hit['agent'],
+                'to_name': hit['name'],
+                'to_cwd_hint': None,
+                'matched': hit,
+            }
 
     for s in alive:
-        if raw == s['session_id'] or (s['native_id'] and raw == s['native_id']):
+        if raw == s['session_id'] or (s['native_id'] and raw == s['native_id']) or raw in (s.get('alias_sids') or ()):
             return {
                 'broadcast': 0,
                 'to_session': s['session_id'],
@@ -607,57 +1764,67 @@ def resolve_target(conn, target, sender_session_id):
                 'matched': s,
             }
 
-    for s in alive:
-        if s['name'] and raw.lower() == s['name'].lower():
-            return {
-                'broadcast': 0,
-                'to_session': s['session_id'],
-                'to_agent': s['agent'],
-                'to_name': s['name'],
-                'to_cwd_hint': None,
-                'matched': s,
-            }
+    name_matches = [s for s in alive if s['name'] and raw_low == s['name'].lower()]
+    if name_matches:
+        hit = pick_best_candidate(name_matches)
+        return {
+            'broadcast': 0,
+            'to_session': hit['session_id'],
+            'to_agent': hit['agent'],
+            'to_name': hit['name'],
+            'to_cwd_hint': None,
+            'matched': hit,
+        }
 
     if ':' in raw:
         ag, hint = raw.split(':', 1)
         ag_low = ag.strip().lower()
         hint_val = hint.strip()
+        hint_low = hint_val.lower()
         if ag_low in KNOWN_AGENTS:
-            for s in alive:
-                if s['agent'] == ag_low and (
-                    hint_val.lower() in s['cwd'].lower()
-                    or hint_val == s['native_id']
-                    or hint_val.lower() == s['name'].lower()
-                ):
-                    return {
-                        'broadcast': 0,
-                        'to_session': s['session_id'],
-                        'to_agent': ag_low,
-                        'to_name': s['name'],
-                        'to_cwd_hint': hint_val,
-                        'matched': s,
-                    }
+            if hint_low in ('neighbor', '옆', 'pane', 'split'):
+                matches = [s for s in alive if s['agent'] == ag_low and s.get('same_tab')]
+            else:
+                matches = [
+                    s for s in alive
+                    if s['agent'] == ag_low and (
+                        hint_low in (s['cwd'] or '').lower()
+                        or hint_val == s['native_id']
+                        or hint_low == (s['name'] or '').lower()
+                        or hint_low in (s.get('title') or '').lower()
+                    )
+                ]
+            if matches:
+                hit = pick_best_candidate(matches)
+                return {
+                    'broadcast': 0,
+                    'to_session': hit['session_id'],
+                    'to_agent': ag_low,
+                    'to_name': hit['name'],
+                    'to_cwd_hint': None if hint_low in ('neighbor', '옆', 'pane', 'split') else hint_val,
+                    'matched': hit,
+                }
             return {
                 'broadcast': 0,
                 'to_session': None,
                 'to_agent': ag_low,
                 'to_name': None,
-                'to_cwd_hint': hint_val,
+                'to_cwd_hint': None if hint_low in ('neighbor', '옆', 'pane', 'split') else hint_val,
                 'matched': None,
             }
 
-    raw_low = raw.lower()
     if raw_low in KNOWN_AGENTS:
-        for s in alive:
-            if s['agent'] == raw_low:
-                return {
-                    'broadcast': 0,
-                    'to_session': s['session_id'],
-                    'to_agent': raw_low,
-                    'to_name': s['name'],
-                    'to_cwd_hint': None,
-                    'matched': s,
-                }
+        matches = [s for s in alive if s['agent'] == raw_low]
+        if matches:
+            hit = pick_best_candidate(matches)
+            return {
+                'broadcast': 0,
+                'to_session': hit['session_id'],
+                'to_agent': raw_low,
+                'to_name': hit['name'],
+                'to_cwd_hint': None,
+                'matched': hit,
+            }
         return {
             'broadcast': 0,
             'to_session': None,
@@ -667,7 +1834,7 @@ def resolve_target(conn, target, sender_session_id):
             'matched': None,
         }
 
-    all_known = list_sessions(conn, include_dead=True)
+    all_known = list_sessions(conn, include_dead=True, caller_ident=sender_ident, snap=snap)
     for s in all_known:
         if raw == s['session_id'] or (s['native_id'] and raw == s['native_id']):
             return {
@@ -694,13 +1861,16 @@ def send_message(conn, sender, to, body, reply_to=None, wake=None, wake_codex=Fa
     if not text:
         raise ValueError('message body cannot be empty')
     prune_old(conn)
+    snap = sync_live_sessions(conn)
+    sender = resolve_runtime_identity(conn, sender)
     sender = upsert_session(conn, sender)
-    resolved = resolve_target(conn, to, sender['session_id'])
+    resolved = resolve_target(conn, to, sender, snap=snap)
     is_broadcast = bool(resolved['broadcast'])
     if wake is None:
         do_wake = (not is_broadcast) or bool(wake_codex)
     else:
         do_wake = bool(wake) or bool(wake_codex)
+
     now = time.time()
     cur = conn.execute(
         '''
@@ -728,67 +1898,77 @@ def send_message(conn, sender, to, body, reply_to=None, wake=None, wake_codex=Fa
     msg_id = cur.lastrowid
     matched = resolved['matched']
     targets = (
-        [s for s in list_sessions(conn, include_dead=False) if s['session_id'] != sender['session_id']]
+        [
+            s for s in list_sessions(conn, include_dead=False, caller_ident=sender, snap=snap)
+            if s['session_id'] != sender['session_id']
+        ]
         if is_broadcast
         else ([matched] if matched else [])
     )
 
     codex_queued = False
     woken = []
+    wake_results = []
+
+    woken_claude, woken_wait = signal_matching_watchers(
+        targets,
+        broadcast=is_broadcast,
+        sender_sid=sender['session_id'],
+        wake_enabled=do_wake,
+    )
+
     if do_wake:
-        woken_claude = signal_matching_watchers(targets, broadcast=is_broadcast, sender_sid=sender['session_id'])
         for sid in sorted(woken_claude):
             woken.append({'session_id': sid, 'method': 'claude_async_rewake'})
+            wake_results.append({'session_id': sid, 'state': 'woken', 'method': 'claude_async_rewake'})
+        for sid in sorted(woken_wait - woken_claude):
+            woken.append({'session_id': sid, 'method': 'mail_wait_signal'})
+            wake_results.append({'session_id': sid, 'state': 'woken', 'method': 'mail_wait_signal'})
 
-        table = None
         for target_sess in targets:
             tsid = target_sess['session_id']
-            if tsid in woken_claude:
+            if tsid in woken_claude or tsid in woken_wait:
                 continue
-            if target_sess['agent'] == 'codex' and target_sess.get('native_id'):
-                try:
-                    queued_text = f'[세션 우편함 #{msg_id} | 보낸이: {sender["name"]} ({sender["agent"]})]\n{text}'
-                    subprocess.run(
-                        ['codex', 'queue', '--thread', target_sess['native_id'], '--message', queued_text, '--resume'],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=5,
-                        check=False,
-                    )
-                    codex_queued = True
-                    woken.append({'session_id': tsid, 'method': 'codex_queue'})
-                    continue
-                except Exception:
-                    pass
-            if not is_broadcast:
-                if table is None:
-                    table = ps_table()
-                if try_terminal_wake(target_sess, table=table):
-                    woken.append({'session_id': tsid, 'method': 'terminal_wake'})
 
-        if not targets and (wake_codex or do_wake) and to.lower().startswith('codex:') and len(to.split(':', 1)[1].strip()) >= 8:
-            thread_id = to.split(':', 1)[1].strip()
-            try:
-                queued_text = f'[세션 우편함 #{msg_id} | 보낸이: {sender["name"]} ({sender["agent"]})]\n{text}'
-                subprocess.run(
-                    ['codex', 'queue', '--thread', thread_id, '--message', queued_text, '--resume'],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
-                )
-                codex_queued = True
-                woken.append({'session_id': f'codex:{thread_id}', 'method': 'codex_queue'})
-            except Exception:
-                codex_queued = False
-    else:
-        for path in watchers_dir().glob('wait-*.json'):
-            rec = read_watcher_record(path)
-            if rec and is_pid_alive(rec.get('pid')):
-                try:
-                    os.kill(int(rec['pid']), signal.SIGUSR1)
-                except OSError:
-                    pass
+            if not is_broadcast:
+                last_wake = float(target_sess.get('last_wake_at') or 0.0)
+                if last_wake > 0 and (now - last_wake) < WAKE_DEBOUNCE_SECONDS:
+                    wake_results.append({'session_id': tsid, 'state': 'debounced', 'method': 'recent_wake'})
+                    continue
+
+                ok, method_or_reason = try_terminal_wake(target_sess, snap=snap)
+                if ok:
+                    conn.execute('UPDATE sessions SET last_wake_at = ? WHERE session_id = ?', (now, tsid))
+                    woken.append({'session_id': tsid, 'method': method_or_reason})
+                    wake_results.append({'session_id': tsid, 'state': 'woken', 'method': method_or_reason})
+                    continue
+
+                if method_or_reason in ('deferred_busy', 'deferred_waiting'):
+                    wake_results.append({
+                        'session_id': tsid,
+                        'state': method_or_reason,
+                        'method': 'hook_on_next_boundary',
+                    })
+                    continue
+
+            if target_sess['agent'] == 'codex' and target_sess.get('native_id'):
+                if try_codex_queue_wake(target_sess['native_id'], msg_id, sender, text):
+                    codex_queued = True
+                    conn.execute('UPDATE sessions SET last_wake_at = ? WHERE session_id = ?', (now, tsid))
+                    woken.append({'session_id': tsid, 'method': 'codex_queue'})
+                    wake_results.append({'session_id': tsid, 'state': 'woken', 'method': 'codex_queue'})
+                    continue
+
+            if not is_broadcast:
+                wake_results.append({'session_id': tsid, 'state': 'queued', 'method': 'none'})
+
+        if not targets and to.lower().startswith('codex:'):
+            candidate_tid = to.split(':', 1)[1].strip()
+            if re.fullmatch(r'[0-9a-fA-F-]{16,}', candidate_tid):
+                if try_codex_queue_wake(candidate_tid, msg_id, sender, text):
+                    codex_queued = True
+                    woken.append({'session_id': f'codex:{candidate_tid}', 'method': 'codex_queue'})
+                    wake_results.append({'session_id': f'codex:{candidate_tid}', 'state': 'woken', 'method': 'codex_queue'})
 
     return {
         'id': msg_id,
@@ -798,36 +1978,68 @@ def send_message(conn, sender, to, body, reply_to=None, wake=None, wake_codex=Fa
         'from_agent': sender['agent'],
         'to': to,
         'resolved_session': resolved['to_session'],
+        'resolved_name': resolved['to_name'],
+        'resolved_agent': resolved['to_agent'],
+        'recipient_status': matched.get('status') if matched else None,
         'queued_until_seen': resolved['broadcast'] == 0 and resolved['to_session'] is None,
         'broadcast': is_broadcast,
         'codex_queued': codex_queued,
         'woken': woken,
+        'wake_results': wake_results,
     }
 
 
-def message_matches_recipient(row, ident):
+def message_matches_recipient(row, ident, unread_only=True):
     sid = ident['session_id']
-    if row['from_session'] == sid:
+    aliases = set(ident.get('alias_sids') or ())
+    all_sids = {sid} | aliases
+    if row['from_session'] in all_sids:
         return False
     if row['broadcast']:
+        if unread_only:
+            sess_created = float(ident.get('created_at') or 0.0)
+            if sess_created > 0 and float(row['created_at']) < (sess_created - BROADCAST_BACKLOG_SECONDS):
+                return False
         return True
     if row['to_session']:
-        if row['to_session'] == sid:
+        if row['to_session'] in all_sids:
             return True
-        if ident['native_id'] and row['to_session'] == ident['native_id']:
+        if ident.get('native_id') and row['to_session'] == ident['native_id']:
             return True
         return False
-    if row['to_name'] and ident['name'] and row['to_name'].lower() == ident['name'].lower():
+    if row['to_name'] and ident.get('name') and row['to_name'].lower() == ident['name'].lower():
         return True
-    if row['to_agent'] and row['to_agent'] == ident['agent']:
+    if row['to_agent'] and row['to_agent'] == ident.get('agent'):
         hint = row['to_cwd_hint'] or ''
-        if not hint or hint.lower() in (ident['cwd'] or '').lower():
+        if not hint or hint.lower() in (ident.get('cwd') or '').lower():
             return True
     return False
 
 
-def fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=50):
-    ident = upsert_session(conn, ident)
+def load_session_created_at(conn, ident):
+    row = conn.execute(
+        'SELECT created_at, name, cwd, native_id FROM sessions WHERE session_id = ?',
+        (ident['session_id'],),
+    ).fetchone()
+    if row is None:
+        return ident
+    out = dict(ident)
+    if float(row['created_at'] or 0) > 0:
+        out['created_at'] = float(row['created_at'])
+    if not out.get('name') and row['name']:
+        out['name'] = row['name']
+    if not out.get('native_id') and row['native_id']:
+        out['native_id'] = row['native_id']
+    return out
+
+
+def fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=50, touch_session=True):
+    if ident.get('ephemeral'):
+        return ident, []
+    if touch_session:
+        ident = upsert_session(conn, ident)
+    else:
+        ident = load_session_created_at(conn, ident)
     sid = ident['session_id']
     conn.execute('BEGIN IMMEDIATE')
     try:
@@ -858,7 +2070,7 @@ def fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=50):
         matched = []
         now = time.time()
         for row in rows:
-            if not message_matches_recipient(row, ident):
+            if not message_matches_recipient(row, ident, unread_only=unread_only):
                 continue
             if not row['broadcast'] and row['to_session'] is None and mark_read:
                 claimed = conn.execute(
@@ -881,6 +2093,7 @@ def fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=50):
                 'from_cwd': row['from_cwd'],
                 'reply_to': row['reply_to'],
                 'broadcast': bool(row['broadcast']),
+                'wake': bool(row['wake']),
                 'body': row['body'],
             })
             if len(matched) >= limit:
@@ -892,8 +2105,10 @@ def fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=50):
     return ident, matched
 
 
-def has_wakeable_unread(conn, ident):
-    ident = upsert_session(conn, ident)
+def has_wakeable_unread_ro(conn, ident):
+    if ident.get('ephemeral'):
+        return False
+    ident = load_session_created_at(conn, ident)
     sid = ident['session_id']
     rows = conn.execute(
         '''
@@ -905,11 +2120,11 @@ def has_wakeable_unread(conn, ident):
         ''',
         (sid,),
     ).fetchall()
-    return any(message_matches_recipient(row, ident) for row in rows)
+    return any(message_matches_recipient(row, ident, unread_only=True) for row in rows)
 
 
 def count_unread(conn, ident):
-    _, items = fetch_inbox(conn, ident, unread_only=True, mark_read=False, limit=100)
+    _, items = fetch_inbox(conn, ident, unread_only=True, mark_read=False, limit=100, touch_session=False)
     return len(items)
 
 
@@ -925,15 +2140,23 @@ def format_hook_messages(ident, items):
         tag = '전체' if m['broadcast'] else '직접'
         rep = f' (답장대상 #{m["reply_to"]})' if m['reply_to'] else ''
         lines.append(
-            f'- #{m["id"]} [{tag}] {m["from_name"]} ({m["from_agent"]}, {m["created_at"]}){rep}:\n  {m["body"]}'
+            f'- #{m["id"]} [{tag}] {m["from_name"]} (session_id: {m["from_session"]}, {m["from_agent"]}, {m["created_at"]}){rep}:\n  {m["body"]}'
         )
-    lines.append('답장하려면 agent-mail(또는 mail_send 도구)로 보낸이에게 메시지를 보내세요.')
+    lines.append('답장하려면 mail_send 도구(또는 agent-mail send)에서 to에 보낸이의 session_id를 지정해 보내세요.')
     return '\n'.join(lines)
 
 
-def wait_for_messages(ident, timeout_seconds, watcher_kind='mail_wait', check_owner=False):
+def wait_for_messages(
+    ident,
+    timeout_seconds,
+    watcher_kind='mail_wait',
+    check_owner=False,
+    from_session='',
+    reply_to=None,
+):
     conn = connect_db()
     try:
+        ident = resolve_runtime_identity(conn, ident)
         ident = upsert_session(conn, ident)
     finally:
         conn.close()
@@ -951,6 +2174,7 @@ def wait_for_messages(ident, timeout_seconds, watcher_kind='mail_wait', check_ow
             'kind': watcher_kind,
             'pid': my_pid,
             'session_id': ident['session_id'],
+            'alias_sids': sorted(ident.get('alias_sids') or ()),
             'native_id': ident['native_id'],
             'agent': ident['agent'],
             'name': ident['name'],
@@ -983,14 +2207,30 @@ def wait_for_messages(ident, timeout_seconds, watcher_kind='mail_wait', check_ow
 
     deadline = time.time() + float(timeout_seconds)
     owner_pid = int(ident.get('pid') or 0)
+    poll_cap = 30.0 if watcher_kind == 'claude_stop' else 5.0
     try:
         while not state['stop']:
             conn = connect_db()
             try:
-                if watcher_kind == 'claude_stop' and not has_wakeable_unread(conn, ident):
-                    items = []
+                if watcher_kind == 'claude_stop':
+                    if has_wakeable_unread_ro(conn, ident):
+                        ident, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=20, touch_session=False)
+                    else:
+                        items = []
                 else:
-                    ident, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=20)
+                    _, peeked = fetch_inbox(conn, ident, unread_only=True, mark_read=False, limit=20, touch_session=False)
+                    if from_session or reply_to is not None:
+                        has_match = any(
+                            (not from_session or m['from_session'] == from_session)
+                            and (reply_to is None or m['reply_to'] == int(reply_to) or m['from_session'] == from_session)
+                            for m in peeked
+                        )
+                    else:
+                        has_match = bool(peeked)
+                    if has_match:
+                        ident, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True, limit=20, touch_session=False)
+                    else:
+                        items = []
             finally:
                 conn.close()
             if items:
@@ -1003,7 +2243,7 @@ def wait_for_messages(ident, timeout_seconds, watcher_kind='mail_wait', check_ow
             rec = read_watcher_record(wpath)
             if not rec or int(rec.get('pid') or 0) != my_pid:
                 return ident, [], True
-            wait_step = min(5.0, max(0.05, deadline - now))
+            wait_step = min(poll_cap, max(0.05, deadline - now))
             ready, _, _ = select.select([rfd], [], [], wait_step)
             if ready:
                 try:
@@ -1037,6 +2277,32 @@ def run_hook(kind):
         conv_id = payload.get('conversationId') or ''
         cwd = payload.get('cwd') or os.getcwd()
         ident = resolve_identity(agent='agy', cwd=cwd, native_id=conv_id)
+        if ident.get('ephemeral'):
+            print('{"decision":"stop"}' if event == 'Stop' else '{}')
+            return
+        if event == 'Stop':
+            term_reason = (payload.get('terminationReason') or '').strip()
+            if term_reason not in ('', 'NO_TOOL_CALL'):
+                print('{"decision":"stop"}')
+                return
+            conn = connect_db()
+            try:
+                ident = upsert_session(conn, ident)
+                if not has_wakeable_unread_ro(conn, ident):
+                    print('{"decision":"stop"}')
+                    return
+                ident, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True, touch_session=False)
+            finally:
+                conn.close()
+            if not items:
+                print('{"decision":"stop"}')
+                return
+            print(json.dumps({
+                'decision': 'continue',
+                'reason': format_hook_messages(ident, items),
+            }, ensure_ascii=False))
+            return
+
         conn = connect_db()
         try:
             ident, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True)
@@ -1062,6 +2328,8 @@ def run_hook(kind):
         sess_id = payload.get('session_id') or ''
         cwd = payload.get('cwd') or os.getcwd()
         ident = resolve_identity(agent='claude', cwd=cwd, native_id=sess_id)
+        if ident.get('ephemeral'):
+            return
         if event == 'SessionEnd':
             cancel_claude_watchers(ident['session_id'], sess_id)
             return
@@ -1099,6 +2367,27 @@ def run_hook(kind):
         sess_id = payload.get('session_id') or payload.get('thread_id') or ''
         cwd = payload.get('cwd') or os.getcwd()
         ident = resolve_identity(agent='codex', cwd=cwd, native_id=sess_id)
+        if ident.get('ephemeral') or event == 'SessionEnd':
+            return
+        if event == 'Stop':
+            if payload.get('stop_hook_active'):
+                return
+            conn = connect_db()
+            try:
+                ident = upsert_session(conn, ident)
+                if not has_wakeable_unread_ro(conn, ident):
+                    return
+                ident, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True, touch_session=False)
+            finally:
+                conn.close()
+            if not items:
+                return
+            print(json.dumps({
+                'decision': 'block',
+                'reason': format_hook_messages(ident, items),
+            }, ensure_ascii=False))
+            return
+
         conn = connect_db()
         try:
             ident, items = fetch_inbox(conn, ident, unread_only=True, mark_read=True)
@@ -1133,7 +2422,7 @@ MCP_TOOLS = [
                 },
                 'native_id': {
                     'type': 'string',
-                    'description': 'Optional native conversation/thread UUID (e.g. Codex thread ID for codex queue).',
+                    'description': 'Optional native conversation/thread UUID.',
                 },
             },
             'additionalProperties': False,
@@ -1141,7 +2430,7 @@ MCP_TOOLS = [
     },
     {
         'name': 'mail_peers',
-        'description': 'List active Claude Code, Codex CLI, and Antigravity sessions registered in the local shared mailbox.',
+        'description': 'List live Claude Code, Codex CLI, and Antigravity sessions on this machine, including auto-discovered terminal tabs/panes, neighbor (same_tab) detection, busy/idle status, and topic titles.',
         'inputSchema': {
             'type': 'object',
             'properties': {
@@ -1155,17 +2444,17 @@ MCP_TOOLS = [
     },
     {
         'name': 'mail_send',
-        'description': 'Send a message to another Claude, Codex, or Antigravity session (by alias name, session_id, agent name claude/codex/agy, agent:folder, or all).',
+        'description': 'Send a message to another Claude, Codex, or Antigravity session (by alias name, session_id, neighbor, agent name claude/codex/agy, agent:neighbor, agent:folder, or all) and optionally wake it.',
         'inputSchema': {
             'type': 'object',
             'properties': {
                 'to': {
                     'type': 'string',
-                    'description': 'Recipient: session alias (e.g. survey), session_id, agent type (claude, codex, agy), agent:folder (claude:restaurant-explorer), or all.',
+                    'description': 'Recipient: session_id, alias, neighbor (same tab/split pane), agent (claude, codex, agy), agent:neighbor (e.g. codex:neighbor), agent:folder, or all.',
                 },
                 'body': {
                     'type': 'string',
-                    'description': 'Plain-text message content to deliver.',
+                    'description': 'Self-contained plain-text message content to deliver.',
                 },
                 'reply_to': {
                     'type': 'integer',
@@ -1177,7 +2466,30 @@ MCP_TOOLS = [
                 },
                 'wake_codex': {
                     'type': 'boolean',
-                    'description': 'Legacy alias for waking a Codex session via codex queue (covered automatically when wake is true).',
+                    'description': 'Legacy alias for waking a Codex session (covered automatically when wake is true).',
+                },
+            },
+            'required': ['to', 'body'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'mail_ask',
+        'description': 'Send a direct question/request to another live session (e.g. codex, codex:neighbor, claude, agy, or session_id), wake it immediately, and wait synchronously for its reply in a single call.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'to': {
+                    'type': 'string',
+                    'description': 'Target session: codex, codex:neighbor, neighbor, claude, agy, alias, or session_id.',
+                },
+                'body': {
+                    'type': 'string',
+                    'description': 'Self-contained question or verification request for the peer session.',
+                },
+                'timeout_seconds': {
+                    'type': 'number',
+                    'description': 'Seconds to wait for the peer reply (default 120, max 300).',
                 },
             },
             'required': ['to', 'body'],
@@ -1202,19 +2514,27 @@ MCP_TOOLS = [
                     'type': 'integer',
                     'description': 'Maximum messages to return (default 20).',
                 },
+                'cwd': {
+                    'type': 'string',
+                    'description': 'Optional working directory hint when multiple Codex sessions share an app-server.',
+                },
             },
             'additionalProperties': False,
         },
     },
     {
         'name': 'mail_wait',
-        'description': 'Wait for a new unread message to arrive for this session (useful right after mail_send when expecting a live reply).',
+        'description': 'Wait for a new unread message to arrive for this session (wakes instantaneously via SIGUSR1 when a peer sends a reply).',
         'inputSchema': {
             'type': 'object',
             'properties': {
                 'timeout_seconds': {
                     'type': 'number',
-                    'description': 'Seconds to wait before returning (default 30, max 120).',
+                    'description': 'Seconds to wait before returning (default 60, max 300).',
+                },
+                'from_session': {
+                    'type': 'string',
+                    'description': 'Optional sender session_id to wait for specifically.',
                 },
             },
             'additionalProperties': False,
@@ -1256,11 +2576,12 @@ def write_mcp_message(stream, obj, mode):
 
 def run_mcp(agent, session_id=None, name=None):
     ident = resolve_identity(agent=agent, session_id=session_id, name=name)
-    conn = connect_db()
-    try:
-        ident = upsert_session(conn, ident)
-    finally:
-        conn.close()
+    if not ident.get('is_codex_daemon') and not ident.get('ephemeral'):
+        conn = connect_db()
+        try:
+            ident = upsert_session(conn, ident)
+        finally:
+            conn.close()
 
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
@@ -1294,7 +2615,7 @@ def run_mcp(agent, session_id=None, name=None):
                     'result': {
                         'protocolVersion': ver,
                         'capabilities': {'tools': {}},
-                        'serverInfo': {'name': 'agent-mail', 'version': '1.0.0'},
+                        'serverInfo': {'name': 'agent-mail', 'version': '1.1.0'},
                     },
                 },
                 mode,
@@ -1362,26 +2683,85 @@ def run_mcp(agent, session_id=None, name=None):
         )
 
 
-def handle_mcp_tool(ident, tname, targs):
-    if tname == 'mail_whoami':
-        if targs.get('name'):
-            ident['name'] = str(targs['name']).strip()
-        if targs.get('cwd'):
-            ident['cwd'] = os.path.abspath(str(targs['cwd']))
-        if targs.get('native_id'):
-            ident['native_id'] = str(targs['native_id']).strip()
+def ask_peer(ident, to, body, timeout_seconds=120.0):
+    timeout = max(1.0, min(300.0, float(timeout_seconds or 120.0)))
+    conn = connect_db()
+    try:
+        eff_ident = resolve_runtime_identity(conn, ident)
+        eff_ident = upsert_session(conn, eff_ident)
+        preview = resolve_target(conn, to, eff_ident)
+        if preview['broadcast']:
+            raise ValueError('mail_ask requires a direct recipient, not a broadcast target')
+        prompt_body = (
+            f'{body.strip()}\n\n'
+            f'[동기 질의: {eff_ident["name"]} ({eff_ident["session_id"]}) 세션이 지금 답변을 대기 중입니다. '
+            f'확인 후 mail_send(to="{eff_ident["session_id"]}")로 결과를 회신해 주세요.]'
+        )
+        sent = send_message(conn, eff_ident, to=to, body=prompt_body, wake=True)
+    finally:
+        conn.close()
+
+    target_sid = sent.get('resolved_session') or ''
+    updated, items, timed_out = wait_for_messages(
+        eff_ident,
+        timeout_seconds=timeout,
+        watcher_kind='mail_ask',
+        from_session=target_sid,
+        reply_to=sent['id'],
+    )
+
+    peer_status = None
+    hint = ''
+    if timed_out and target_sid:
         conn = connect_db()
         try:
-            updated = upsert_session(conn, ident)
-            ident.update(updated)
-            unread = count_unread(conn, ident)
+            peers = list_sessions(conn, include_dead=False, caller_ident=updated)
+            for p in peers:
+                if p['session_id'] == target_sid:
+                    peer_status = p.get('status')
+                    break
+        finally:
+            conn.close()
+        if peer_status == 'busy':
+            hint = f'대상 세션({target_sid})이 현재 작업 중(busy)입니다. 곧 회신이 올 수 있으니 mail_wait(from_session="{target_sid}", timeout_seconds=120)로 이어서 대기하세요.'
+        elif peer_status == 'waiting':
+            hint = f'대상 세션({target_sid})이 사용자 승인 대기(waiting) 상태입니다.'
+
+    res = {
+        'sent': sent,
+        'replied': not timed_out and bool(items),
+        'timed_out': timed_out,
+        'replies': items,
+        'peer_status': peer_status,
+    }
+    if hint:
+        res['hint'] = hint
+    return res
+
+
+def handle_mcp_tool(ident, tname, targs):
+    if tname == 'mail_whoami':
+        conn = connect_db()
+        try:
+            eff = resolve_runtime_identity(
+                conn,
+                ident,
+                cwd_hint=targs.get('cwd'),
+                native_hint=targs.get('native_id'),
+            )
+            if targs.get('name'):
+                eff['name'] = str(targs['name']).strip()
+            updated = upsert_session(conn, eff)
+            if not ident.get('is_codex_daemon'):
+                ident.update(updated)
+            unread = count_unread(conn, updated)
             return {
-                'session_id': ident['session_id'],
-                'agent': ident['agent'],
-                'name': ident['name'],
-                'cwd': ident['cwd'],
-                'pid': ident['pid'],
-                'native_id': ident['native_id'],
+                'session_id': updated['session_id'],
+                'agent': updated['agent'],
+                'name': updated['name'],
+                'cwd': updated['cwd'],
+                'pid': updated['pid'],
+                'native_id': updated['native_id'],
                 'unread_count': unread,
             }
         finally:
@@ -1391,17 +2771,26 @@ def handle_mcp_tool(ident, tname, targs):
         include_dead = bool(targs.get('include_dead', False))
         conn = connect_db()
         try:
-            upsert_session(conn, ident)
-            return {'self': ident['session_id'], 'sessions': list_sessions(conn, include_dead=include_dead)}
+            snap = sync_live_sessions(conn)
+            eff = resolve_runtime_identity(conn, ident)
+            eff = upsert_session(conn, eff)
+            if not ident.get('is_codex_daemon'):
+                ident.update(eff)
+            raw_list = list_sessions(conn, include_dead=include_dead, caller_ident=eff, snap=snap)
+            return {
+                'self': eff['session_id'],
+                'sessions': [strip_internal_session_fields(s) for s in raw_list],
+            }
         finally:
             conn.close()
 
     if tname == 'mail_send':
         conn = connect_db()
         try:
+            eff = resolve_runtime_identity(conn, ident)
             return send_message(
                 conn,
-                ident,
+                eff,
                 to=str(targs.get('to') or ''),
                 body=str(targs.get('body') or ''),
                 reply_to=targs.get('reply_to'),
@@ -1411,30 +2800,57 @@ def handle_mcp_tool(ident, tname, targs):
         finally:
             conn.close()
 
+    if tname == 'mail_ask':
+        return ask_peer(
+            ident,
+            to=str(targs.get('to') or ''),
+            body=str(targs.get('body') or ''),
+            timeout_seconds=targs.get('timeout_seconds', 120),
+        )
+
     if tname == 'mail_inbox':
         unread_only = bool(targs.get('unread_only', True))
         mark_read = bool(targs.get('mark_read', True))
         limit = max(1, min(100, int(targs.get('limit', 20) or 20)))
         conn = connect_db()
         try:
+            eff = resolve_runtime_identity(conn, ident, cwd_hint=targs.get('cwd'))
             updated, items = fetch_inbox(
-                conn, ident, unread_only=unread_only, mark_read=mark_read, limit=limit
+                conn, eff, unread_only=unread_only, mark_read=mark_read, limit=limit
             )
-            ident.update(updated)
-            return {'session_id': ident['session_id'], 'name': ident['name'], 'messages': items}
+            if not ident.get('is_codex_daemon'):
+                ident.update(updated)
+            return {'session_id': updated['session_id'], 'name': updated['name'], 'messages': items}
         finally:
             conn.close()
 
     if tname == 'mail_wait':
-        timeout = max(1.0, min(120.0, float(targs.get('timeout_seconds', 30) or 30)))
-        updated, items, timed_out = wait_for_messages(ident, timeout_seconds=timeout, watcher_kind='mail_wait')
-        ident.update(updated)
-        return {
-            'session_id': ident['session_id'],
-            'name': ident['name'],
+        timeout = max(1.0, min(300.0, float(targs.get('timeout_seconds', 60) or 60)))
+        from_sess = str(targs.get('from_session') or '').strip()
+        updated, items, timed_out = wait_for_messages(
+            ident,
+            timeout_seconds=timeout,
+            watcher_kind='mail_wait',
+            from_session=from_sess,
+        )
+        if not ident.get('is_codex_daemon'):
+            ident.update(updated)
+        out = {
+            'session_id': updated['session_id'],
+            'name': updated['name'],
             'timed_out': timed_out,
             'messages': items,
         }
+        if timed_out and from_sess:
+            conn = connect_db()
+            try:
+                for p in list_sessions(conn, include_dead=False, caller_ident=updated):
+                    if p['session_id'] == from_sess:
+                        out['peer_status'] = p.get('status')
+                        break
+            finally:
+                conn.close()
+        return out
 
     raise ValueError(f'Unknown tool: {tname}')
 
@@ -1459,20 +2875,30 @@ def build_parser():
     sp_peers.add_argument('--json', action='store_true', help='Output JSON.')
 
     sp_send = sub.add_parser('send', help='Send a message to another session.')
-    sp_send.add_argument('--to', required=True, help='Recipient name, session_id, agent, agent:folder, or all.')
+    sp_send.add_argument('--to', required=True, help='Recipient name, session_id, neighbor, agent, agent:neighbor, agent:folder, or all.')
     sp_send.add_argument('--agent', choices=['claude', 'codex', 'agy', 'cli'], help='Sender agent override.')
     sp_send.add_argument('--session', help='Sender session_id override.')
     sp_send.add_argument('--name', help='Sender alias override.')
     sp_send.add_argument('--reply-to', type=int, help='Message ID being replied to.')
     sp_send.add_argument('--wake', dest='wake', action='store_true', default=None, help='Wake idle recipient session immediately (default for direct messages).')
     sp_send.add_argument('--no-wake', dest='wake', action='store_false', help='Queue without waking an idle recipient session.')
-    sp_send.add_argument('--wake-codex', action='store_true', help='Also push into codex queue when thread ID is known.')
+    sp_send.add_argument('--wake-codex', action='store_true', help='Legacy flag (covered automatically when wake is enabled).')
     sp_send.add_argument('body', nargs='*', help='Message body (reads stdin if omitted).')
+
+    sp_ask = sub.add_parser('ask', help='Send a direct question, wake the peer, and wait for its reply.')
+    sp_ask.add_argument('--to', required=True, help='Recipient name, session_id, neighbor, agent, or agent:neighbor.')
+    sp_ask.add_argument('--agent', choices=['claude', 'codex', 'agy', 'cli'])
+    sp_ask.add_argument('--session', help='Sender session_id override.')
+    sp_ask.add_argument('--name', help='Sender alias override.')
+    sp_ask.add_argument('--timeout', type=float, default=120.0)
+    sp_ask.add_argument('--json', action='store_true', help='Output JSON.')
+    sp_ask.add_argument('body', nargs='*', help='Question body (reads stdin if omitted).')
 
     sp_inbox = sub.add_parser('inbox', help='Read messages for this session.')
     sp_inbox.add_argument('--agent', choices=['claude', 'codex', 'agy', 'cli'])
     sp_inbox.add_argument('--session', help='Recipient session_id override.')
     sp_inbox.add_argument('--name', help='Recipient alias override.')
+    sp_inbox.add_argument('--cwd', help='Working directory hint.')
     sp_inbox.add_argument('--all', action='store_true', help='Include already-read messages.')
     sp_inbox.add_argument('--peek', action='store_true', help='Do not mark messages as read.')
     sp_inbox.add_argument('--limit', type=int, default=20)
@@ -1482,7 +2908,8 @@ def build_parser():
     sp_wait.add_argument('--agent', choices=['claude', 'codex', 'agy', 'cli'])
     sp_wait.add_argument('--session', help='Recipient session_id override.')
     sp_wait.add_argument('--name', help='Recipient alias override.')
-    sp_wait.add_argument('--timeout', type=float, default=30.0)
+    sp_wait.add_argument('--from-session', help='Optional sender session_id filter.')
+    sp_wait.add_argument('--timeout', type=float, default=60.0)
     sp_wait.add_argument('--json', action='store_true', help='Output JSON.')
 
     sp_del = sub.add_parser('delete-message', help='Delete a message by ID (for test cleanup).')
@@ -1502,7 +2929,17 @@ def build_parser():
     return p
 
 
+def serialize_public(obj):
+    out = {}
+    for k, v in obj.items():
+        if k.startswith('_') or k in ('alias_sids', 'is_codex_daemon', 'ephemeral', 'explicit_session'):
+            continue
+        out[k] = v
+    return out
+
+
 def main():
+    ensure_search_path()
     parser = build_parser()
     args = parser.parse_args()
     cmd = args.cmd or 'peers'
@@ -1525,17 +2962,24 @@ def main():
         )
         conn = connect_db()
         try:
-            saved = upsert_session(conn, ident)
+            eff = resolve_runtime_identity(conn, ident, cwd_hint=args.cwd, native_hint=args.native_id, session_hint=args.session)
+            saved = upsert_session(conn, eff)
             saved['unread_count'] = count_unread(conn, saved)
         finally:
             conn.close()
-        print(json.dumps(saved, ensure_ascii=False, indent=2))
+        print(json.dumps(serialize_public(saved), ensure_ascii=False, indent=2))
         return
 
     if cmd == 'peers':
+        caller = resolve_identity()
         conn = connect_db()
         try:
-            items = list_sessions(conn, include_dead=bool(getattr(args, 'all', False)))
+            snap = sync_live_sessions(conn)
+            caller = resolve_runtime_identity(conn, caller)
+            items = [
+                strip_internal_session_fields(s)
+                for s in list_sessions(conn, include_dead=bool(getattr(args, 'all', False)), caller_ident=caller, snap=snap)
+            ]
         finally:
             conn.close()
         if getattr(args, 'json', False):
@@ -1545,8 +2989,16 @@ def main():
             print('No active sessions.')
             return
         for s in items:
-            st = 'alive' if s['alive'] else 'dead'
-            print(f'{s["session_id"]:<16} {s["agent"]:<7} {s["name"]:<26} {st:<6} {s["last_seen"]}  {s["cwd"]}')
+            st = s.get('status') if s['alive'] else 'dead'
+            term = s.get('terminal')
+            loc = ''
+            if term:
+                loc = f"{term['backend']}:t{term['tab_index']}:{term['target']}"
+                if s.get('is_self'):
+                    loc += '(나)'
+                elif s.get('same_tab'):
+                    loc += '(옆)'
+            print(f'{s["session_id"]:<16} {s["agent"]:<7} {s["name"]:<24} {st:<8} {loc:<20} {s["last_seen"]}  {s["cwd"]}')
         return
 
     if cmd == 'send':
@@ -1568,13 +3020,31 @@ def main():
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return
 
-    if cmd == 'inbox':
+    if cmd == 'ask':
+        body = ' '.join(args.body).strip() if args.body else sys.stdin.read().strip()
         ident = resolve_identity(agent=args.agent, session_id=args.session, name=args.name)
+        res = ask_peer(ident, to=args.to, body=body, timeout_seconds=args.timeout)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        if not res['replies']:
+            st = res.get('peer_status') or 'unknown'
+            print(f'Timed out waiting for reply (peer_status={st}).')
+            if res.get('hint'):
+                print(res['hint'])
+            return
+        for m in res['replies']:
+            print(f'#{m["id"]} [{m["created_at"]}] {m["from_name"]} ({m["from_session"]}): {m["body"]}')
+        return
+
+    if cmd == 'inbox':
+        ident = resolve_identity(agent=args.agent, session_id=args.session, name=args.name, cwd=args.cwd)
         conn = connect_db()
         try:
+            eff = resolve_runtime_identity(conn, ident, cwd_hint=args.cwd, session_hint=args.session)
             saved, items = fetch_inbox(
                 conn,
-                ident,
+                eff,
                 unread_only=not args.all,
                 mark_read=not args.peek,
                 limit=args.limit,
@@ -1588,12 +3058,16 @@ def main():
             print(f'No {"" if args.all else "unread "}messages for {saved["name"]} ({saved["session_id"]}).')
             return
         for m in items:
-            print(f'#{m["id"]} [{m["created_at"]}] {m["from_name"]} ({m["from_agent"]}): {m["body"]}')
+            print(f'#{m["id"]} [{m["created_at"]}] {m["from_name"]} ({m["from_session"]}, {m["from_agent"]}): {m["body"]}')
         return
 
     if cmd == 'wait':
         ident = resolve_identity(agent=args.agent, session_id=args.session, name=args.name)
-        res = handle_mcp_tool(ident, 'mail_wait', {'timeout_seconds': args.timeout})
+        res = handle_mcp_tool(
+            ident,
+            'mail_wait',
+            {'timeout_seconds': args.timeout, 'from_session': args.from_session or ''},
+        )
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return
@@ -1601,7 +3075,7 @@ def main():
             print('Timed out with no new messages.')
             return
         for m in res['messages']:
-            print(f'#{m["id"]} [{m["created_at"]}] {m["from_name"]} ({m["from_agent"]}): {m["body"]}')
+            print(f'#{m["id"]} [{m["created_at"]}] {m["from_name"]} ({m["from_session"]}, {m["from_agent"]}): {m["body"]}')
         return
 
     if cmd == 'delete-message':

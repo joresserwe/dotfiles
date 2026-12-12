@@ -39,7 +39,7 @@ case "$mode" in
 
     dotfiles="${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}"
     cwd="$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null)"
-    mail_sid="$(python3 "$dotfiles/bin/agent-mail" whoami --agent agy --cwd "${cwd:-$PWD}" --native-id "$conv_id" 2>/dev/null | jq -r '.session.session_id // empty' 2>/dev/null || true)"
+    mail_sid="$(python3 "$dotfiles/bin/agent-mail" whoami --agent agy --cwd "${cwd:-$PWD}" --native-id "$conv_id" 2>/dev/null | jq -r '.session.session_id // .session_id // empty' 2>/dev/null || true)"
     [ -n "$mail_sid" ] || mail_sid="$conv_id"
     app_data="${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}"
     transcript="$app_data/brain/$conv_id/.system_generated/logs/transcript.jsonl"

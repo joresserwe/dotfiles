@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import plistlib
 import shutil
@@ -19,15 +20,63 @@ def env_path(name: str, fallback: Path) -> Path:
     return Path(os.environ.get(name) or fallback).expanduser()
 
 
-def write_plist(path: Path, contents: dict) -> None:
+def serialize_plist(contents: dict) -> bytes:
+    return plistlib.dumps(contents, fmt=plistlib.FMT_XML, sort_keys=False)
+
+
+def write_plist(path: Path, contents: dict | bytes) -> None:
+    payload = contents if isinstance(contents, bytes) else serialize_plist(contents)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        with temporary.open("wb") as stream:
-            plistlib.dump(contents, stream, fmt=plistlib.FMT_XML, sort_keys=False)
+        temporary.write_bytes(payload)
         os.chmod(temporary, 0o600)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def agent_loaded() -> bool:
+    service = f"gui/{os.getuid()}/{LABEL}"
+    probe = subprocess.run(
+        ["launchctl", "print", service],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return probe.returncode == 0
+
+
+def resolve_program_args(
+    uv: Path, bot: Path, environment: dict[str, str]
+) -> list[str]:
+    subprocess.run(
+        [str(uv), "sync", "--script", "--quiet", str(bot)],
+        check=False,
+        env=environment,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    found = subprocess.run(
+        [str(uv), "python", "find", "--script", str(bot)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    candidate = found.stdout.strip()
+    if found.returncode == 0 and candidate:
+        python_bin = Path(candidate).expanduser().absolute()
+        if os.access(python_bin, os.X_OK):
+            check = subprocess.run(
+                [str(python_bin), "-c", "import telegram, psutil, mss, PIL"],
+                check=False,
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if check.returncode == 0:
+                return [str(python_bin), str(bot)]
+    return [str(uv), "run", "--script", str(bot)]
 
 
 def reload_agent(plist: Path) -> None:
@@ -53,7 +102,11 @@ def reload_agent(plist: Path) -> None:
     subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args(argv)
+
     if sys.platform != "darwin":
         print("install-macos-agent: macOS is required", file=sys.stderr)
         return 1
@@ -113,11 +166,13 @@ def main() -> int:
         "DOTFILES_PATH": str(dotfiles),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
+    program_args = resolve_program_args(uv, bot, environment)
     plist = {
         "Label": LABEL,
-        "ProgramArguments": [str(uv), "run", "--script", str(bot)],
+        "ProgramArguments": program_args,
         "WorkingDirectory": str(state_dir),
         "EnvironmentVariables": environment,
+        "ProcessType": "Background",
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": 30,
@@ -126,9 +181,17 @@ def main() -> int:
     }
     plist_path = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
     plist_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    write_plist(plist_path, plist)
+    serialized = serialize_plist(plist)
+    existing = plist_path.read_bytes() if plist_path.is_file() else None
+    config_newer = (
+        plist_path.is_file() and config.stat().st_mtime > plist_path.stat().st_mtime
+    )
+    if not args.force and existing == serialized and not config_newer and agent_loaded():
+        print(f"{LABEL} already up to date ({program_args[0]})")
+        return 0
+    write_plist(plist_path, serialized)
     reload_agent(plist_path)
-    print(f"Loaded {LABEL} (uv: {uv})")
+    print(f"Loaded {LABEL} ({program_args[0]})")
     return 0
 
 

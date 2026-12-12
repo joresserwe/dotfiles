@@ -425,6 +425,91 @@ class MacCommands(unittest.IsolatedAsyncioTestCase):
             sys_msg = injected["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("타이틀 색상 수정해줘", sys_msg)
 
+    def test_sessions_codex_app_server_and_kitty_wake(self):
+        import importlib.util
+        import io
+        import sqlite3
+        spec = importlib.util.spec_location if hasattr(importlib.util, "spec_location") else None
+        spec = importlib.util.spec_from_file_location("tg_sessions_wake", Path(__file__).parent / "sessions.py")
+        sess_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sess_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "codex"
+            sdir = cdir / "sessions/2026/12/12"
+            sdir.mkdir(parents=True)
+            tid = "01a26a0e-bc14-77a1-a288-bcab05b21e44"
+            rollout = sdir / f"rollout-2026-12-12T20-41-20-{tid}.jsonl"
+            work_cwd = str(Path(tmp) / "repo")
+            Path(work_cwd).mkdir()
+            rollout.write_text(
+                "\n".join([
+                    json.dumps({"timestamp": "2026-12-12T11:41:20Z", "type": "session_meta", "payload": {"cwd": work_cwd}}),
+                    json.dumps({"timestamp": "2026-12-12T11:42:00Z", "type": "event_msg", "payload": {"type": "task_complete"}}),
+                ]) + "\n"
+            )
+            db = sqlite3.connect(str(cdir / "state_5.sqlite"))
+            db.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, source TEXT, created_at INTEGER, updated_at INTEGER, title TEXT, rollout_path TEXT)"
+            )
+            db.execute(
+                "INSERT INTO threads VALUES (?, ?, 'vscode', 1797075680, 1797077505, 'mac 최적화 조사', ?)",
+                (tid, work_cwd, str(rollout)),
+            )
+            db.commit()
+            db.close()
+
+            fake_procs = {
+                30891: {"pid": 30891, "ppid": 1, "tty": "ttys007", "comm": "codex", "args": "codex --yolo"},
+                31385: {"pid": 31385, "ppid": 1, "tty": "??", "comm": "codex", "args": "codex app-server --listen unix:// --managed-daemon"},
+            }
+            fake_terms = {
+                30891: {"backend": "kitty", "socket": "unix:/tmp/kitty-1", "target": "7", "title": "repo", "tab_title": "repo", "cc_state": "", "cwd": work_cwd}
+            }
+            with patch.object(sess_mod, "codex_dir", return_value=cdir), \
+                 patch.object(sess_mod, "open_codex_rollouts", return_value={31385: [rollout]}), \
+                 patch.object(sess_mod, "proc_cwd", return_value=work_cwd), \
+                 patch.object(sess_mod, "proc_start_epoch", return_value=1797075600.0):
+                found = sess_mod.codex_sessions(
+                    {30891: fake_procs[30891]},
+                    fake_terms,
+                    {},
+                    {},
+                    all_procs=fake_procs,
+                )
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["native_id"], tid)
+            self.assertEqual(found[0]["status"], "idle")
+            self.assertIn("mac 최적화 조사", found[0]["name"])
+
+            run_calls = []
+            def record_run(cmd, **kwargs):
+                run_calls.append(cmd)
+                class R:
+                    returncode = 0
+                return R()
+
+            with patch.object(sess_mod, "kitten_bin", return_value="/mock/kitten"), \
+                 patch.object(sess_mod.subprocess, "run", side_effect=record_run), \
+                 patch.object(sess_mod.time, "sleep", return_value=None):
+                ok = sess_mod.inject_terminal_wake(fake_terms[30891])
+            self.assertTrue(ok)
+            self.assertEqual(len(run_calls), 2)
+            self.assertIn("send-text", run_calls[0])
+            self.assertIn("--bracketed-paste=auto", run_calls[0])
+            self.assertIn("send-key", run_calls[1])
+            self.assertEqual(run_calls[1][-1], "enter")
+
+            buf = io.StringIO()
+            with patch.object(sess_mod, "all_sessions", return_value=found), \
+                 patch.object(sess_mod, "send_to_mailbox", return_value={"id": 99, "woken": [{"session_id": "codex-30891", "method": "kitty_send_key"}]}), \
+                 patch.object(sess_mod, "inject_terminal_wake") as mock_inject, \
+                 patch("sys.stdout", buf):
+                rc = sess_mod.cmd_send("codex-30891", "상태 알려줘")
+            self.assertEqual(rc, 0)
+            mock_inject.assert_not_called()
+            self.assertEqual(json.loads(buf.getvalue())["state"], "woken")
+
     def test_agy_guard_policy(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("agy_guard", Path(__file__).parent / "agy-guard.py")

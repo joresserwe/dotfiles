@@ -1435,7 +1435,7 @@ def main() -> int:
     app = Application.builder().token(CFG["token"]).concurrent_updates(not MAC).post_init(post_init).build()
     register_handlers(app)
     log.info("starting")
-    app.run_polling(allowed_updates=["message", "callback_query"])
+    app.run_polling(timeout=30, allowed_updates=["message", "callback_query"])
     return 0
 
 
