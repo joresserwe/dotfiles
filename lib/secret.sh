@@ -64,7 +64,7 @@ secret_deliver() {
 }
 
 secret_copy() {
-  local value="$1" seconds="${2:-0}" line=
+  local value="$1" seconds="${2:-0}" line= ahk="/mnt/c/Program Files/AutoHotkey/v2/AutoHotkey64.exe"
   case "$OSTYPE" in
     darwin*)
       printf '%s' "$value" | pbcopy || return 1
@@ -73,6 +73,120 @@ secret_copy() {
       fi
       ;;
     *)
+      if [ -x "$ahk" ]; then
+        local b64
+        b64="$(printf '%s' "$value" | base64 -w0)"
+        exec 3< <(SECRET_B64="$b64" WSLENV="${WSLENV:+$WSLENV:}SECRET_B64" setsid "$ahk" /ErrorStdOut '*' "$seconds" 2>/dev/null <<'AHK'
+#Requires AutoHotkey v2.0
+#NoTrayIcon
+DecodeB64(b64) {
+    if (b64 = "")
+        return ""
+    cb := 0
+    if !DllCall("crypt32\CryptStringToBinaryW", "Str", b64, "UInt", 0, "UInt", 1, "Ptr", 0, "UInt*", &cb, "Ptr", 0, "Ptr", 0)
+        ExitApp(1)
+    buf := Buffer(cb + 1, 0)
+    if !DllCall("crypt32\CryptStringToBinaryW", "Str", b64, "UInt", 0, "UInt", 1, "Ptr", buf, "UInt*", &cb, "Ptr", 0, "Ptr", 0)
+        ExitApp(1)
+    return StrGet(buf, "UTF-8")
+}
+OpenClip() {
+    loop 40 {
+        if DllCall("OpenClipboard", "Ptr", 0)
+            return true
+        Sleep(50)
+    }
+    return false
+}
+SetClip(s) {
+    if !OpenClip()
+        return false
+    try {
+        DllCall("EmptyClipboard")
+        for name in ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+            fmt := DllCall("RegisterClipboardFormatW", "Str", name, "UInt")
+            hMem := DllCall("GlobalAlloc", "UInt", 0x42, "UPtr", 4, "Ptr")
+            if !fmt || !hMem {
+                if hMem
+                    DllCall("GlobalFree", "Ptr", hMem, "Ptr")
+                DllCall("EmptyClipboard")
+                return false
+            }
+            if !DllCall("SetClipboardData", "UInt", fmt, "Ptr", hMem, "Ptr") {
+                DllCall("GlobalFree", "Ptr", hMem, "Ptr")
+                DllCall("EmptyClipboard")
+                return false
+            }
+        }
+        cb := StrPut(s, "UTF-16")
+        hText := DllCall("GlobalAlloc", "UInt", 0x42, "UPtr", cb, "Ptr")
+        if !hText {
+            DllCall("EmptyClipboard")
+            return false
+        }
+        pText := DllCall("GlobalLock", "Ptr", hText, "Ptr")
+        if !pText {
+            DllCall("GlobalFree", "Ptr", hText, "Ptr")
+            DllCall("EmptyClipboard")
+            return false
+        }
+        StrPut(s, pText, "UTF-16")
+        DllCall("GlobalUnlock", "Ptr", hText)
+        if !DllCall("SetClipboardData", "UInt", 13, "Ptr", hText, "Ptr") {
+            DllCall("GlobalFree", "Ptr", hText, "Ptr")
+            DllCall("EmptyClipboard")
+            return false
+        }
+        return true
+    } finally {
+        DllCall("CloseClipboard")
+    }
+}
+ClearIf(s, seq) {
+    if !OpenClip()
+        return
+    try {
+        if (DllCall("GetClipboardSequenceNumber", "UInt") = seq) {
+            DllCall("EmptyClipboard")
+            return
+        }
+        h := DllCall("GetClipboardData", "UInt", 13, "Ptr")
+        if h && (p := DllCall("GlobalLock", "Ptr", h, "Ptr")) {
+            try {
+                same := (StrGet(p, "UTF-16") == s)
+            } finally {
+                DllCall("GlobalUnlock", "Ptr", h)
+            }
+            if same
+                DllCall("EmptyClipboard")
+        }
+    } finally {
+        DllCall("CloseClipboard")
+    }
+}
+b64 := EnvGet("SECRET_B64")
+EnvSet("SECRET_B64", "")
+s := DecodeB64(b64)
+if !SetClip(s)
+    ExitApp(1)
+seq := DllCall("GetClipboardSequenceNumber", "UInt")
+out := FileOpen("*", "w", "UTF-8-RAW")
+out.Write("copied`n")
+out.Read(0)
+out.Close()
+waitSec := A_Args.Length >= 1 ? Integer(A_Args[1]) : 0
+if (waitSec > 0) {
+    Sleep(waitSec * 1000)
+    ClearIf(s, seq)
+}
+ExitApp(0)
+AHK
+        )
+        read -r line <&3 || true
+        exec 3<&-
+        [[ "$line" == copied* ]]
+        return
+      fi
       command -v powershell.exe >/dev/null || return 1
       exec 3< <(printf '%s' "$value" | base64 -w0 | setsid powershell.exe -NoProfile -STA -Command '
         $s = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))

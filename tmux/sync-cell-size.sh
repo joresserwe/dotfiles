@@ -10,8 +10,8 @@ exec 9>"${XDG_RUNTIME_DIR:-/tmp}/tmux-sync-cell-size.lock"
 flock 9
 
 client_cell() {
-  local cell
-  for _ in $(seq 30); do
+  local cell _i
+  for ((_i = 0; _i < 30; _i++)); do
     cell="$(tmux display -p -c "$1" '#{client_cell_width}x#{client_cell_height}' 2>/dev/null)" || return 1
     if [[ "$cell" =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]]; then
       echo "$cell"

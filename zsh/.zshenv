@@ -20,6 +20,7 @@ export DOTFILES_PATH="${DOTFILES_PATH:-$XDG_CONFIG_HOME/.dotfiles}"
 
 export ZDOTDIR="$XDG_CONFIG_HOME/zsh"
 export ZSH="$ZDOTDIR/oh-my-zsh"
+skip_global_compinit=1
 
 # NOTE: HISTFILE is set in .zshrc — macOS /etc/zshrc runs after .zshenv
 # and overrides it, so the export must happen later in .zshrc.
@@ -78,7 +79,17 @@ case "$OSTYPE" in
         esac
       fi
     fi
-    [ -x "$HOMEBREW_PREFIX/bin/brew" ] && eval "$($HOMEBREW_PREFIX/bin/brew shellenv)"
+    if [ -x "$HOMEBREW_PREFIX/bin/brew" ]; then
+      export HOMEBREW_CELLAR="$HOMEBREW_PREFIX/Cellar"
+      export HOMEBREW_REPOSITORY="$HOMEBREW_PREFIX/Homebrew"
+      if [ -n "${ZSH_VERSION:-}" ]; then
+        fpath[1,0]="$HOMEBREW_PREFIX/share/zsh/site-functions"
+        typeset +x FPATH
+      fi
+      export PATH="$HOMEBREW_PREFIX/bin:$HOMEBREW_PREFIX/sbin${PATH+:$PATH}"
+      [ -z "${MANPATH-}" ] || { export MANPATH="${MANPATH%"${MANPATH##*[!:]}"}"; export MANPATH=":${MANPATH#"${MANPATH%%[!:]*}"}"; }
+      export INFOPATH="$HOMEBREW_PREFIX/share/info:${INFOPATH:-}"
+    fi
     ;;
 esac
 
@@ -105,7 +116,7 @@ export PATH="$PNPM_HOME/bin:$PNPM_HOME:$PATH"
 
 export GOPATH="$XDG_DATA_HOME/go"
 export GOMODCACHE="$GOPATH/pkg/mod"
-export PATH="$PATH:$GOPATH/bin"
+export PATH="$GOPATH/bin:$PATH"
 
 # gradle — ignores XDG, writes to ~/.gradle unless GRADLE_USER_HOME is set
 export GRADLE_USER_HOME="$XDG_DATA_HOME/gradle"

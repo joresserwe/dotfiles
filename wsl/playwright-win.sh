@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+win_profile="${WIN_USERPROFILE:-}"
+if [[ -z "$win_profile" && -d "$HOME/Drives/UserProfile" ]]; then
+  win_profile="$(readlink -f "$HOME/Drives/UserProfile" 2>/dev/null || true)"
+fi
+
 find_win_node() {
   local cand
   for cand in \
-    "$(command -v node.exe 2>/dev/null || true)" \
     "/mnt/c/Program Files/nodejs/node.exe" \
     "/mnt/c/nvm4w/nodejs/node.exe" \
+    ${win_profile:+"$win_profile/scoop/apps/nodejs-lts/current/node.exe"} \
+    ${win_profile:+"$win_profile/scoop/apps/nodejs/current/node.exe"} \
+    "$(command -v node.exe 2>/dev/null || true)"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  for cand in \
     /mnt/c/Users/*/scoop/apps/nodejs-lts/current/node.exe \
     /mnt/c/Users/*/scoop/apps/nodejs/current/node.exe; do
-    if [[ -n "$cand" && -x "$cand" ]]; then
+    if [[ -x "$cand" ]]; then
       printf '%s\n' "$cand"
       return 0
     fi
@@ -23,6 +36,15 @@ find_cli_pkg() {
   for cand in \
     "${node_dir}/bin/node_modules/@playwright/cli" \
     "${node_dir}/node_modules/@playwright/cli" \
+    ${win_profile:+"$win_profile/AppData/Roaming/npm/node_modules/@playwright/cli"} \
+    ${win_profile:+"$win_profile/scoop/persist/nodejs-lts/bin/node_modules/@playwright/cli"} \
+    ${win_profile:+"$win_profile/scoop/persist/nodejs/bin/node_modules/@playwright/cli"}; do
+    if [[ -n "$cand" && -f "${cand}/package.json" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  for cand in \
     /mnt/c/Users/*/AppData/Roaming/npm/node_modules/@playwright/cli \
     /mnt/c/Users/*/scoop/persist/nodejs-lts/bin/node_modules/@playwright/cli \
     /mnt/c/Users/*/scoop/persist/nodejs/bin/node_modules/@playwright/cli; do
@@ -46,6 +68,11 @@ install_win_cli() {
 to_win_path() {
   local p="$1" dir base win_dir
   [[ "$p" == /* ]] || { printf '%s\n' "$p"; return 0; }
+  if [[ "$p" =~ ^/mnt/([a-zA-Z])(/.*)?$ ]]; then
+    local drive="${BASH_REMATCH[1]^}" rest="${BASH_REMATCH[2]:-/}"
+    printf '%s:%s\n' "$drive" "${rest//\//\\}"
+    return 0
+  fi
   if wslpath -w "$p" 2>/dev/null; then
     return 0
   fi
@@ -58,25 +85,45 @@ to_win_path() {
   printf '%s\n' "$p"
 }
 
-node_exe="$(find_win_node)" || {
-  echo "playwright-win: Windows node.exe not found — install OpenJS.NodeJS.LTS (winget) or nodejs-lts (scoop)" >&2
-  exit 1
-}
+cache_file="${XDG_RUNTIME_DIR:-/tmp}/playwright-win.cache"
+node_exe=""
+wsl_entry=""
+win_entry=""
+if [[ -r "$cache_file" ]]; then
+  {
+    IFS= read -r node_exe || true
+    IFS= read -r wsl_entry || true
+    IFS= read -r win_entry || true
+  } <"$cache_file"
+fi
 
-node_dir="$(dirname "$node_exe")"
-pkg_dir="$(find_cli_pkg "$node_dir")" || {
-  echo "playwright-win: installing @playwright/cli on Windows..." >&2
-  install_win_cli "$node_dir" || true
-  pkg_dir="$(find_cli_pkg "$node_dir")" || {
-    echo "playwright-win: @playwright/cli not found on Windows — run 'npm install -g @playwright/cli' on Windows" >&2
+if [[ -z "$node_exe" || -z "$wsl_entry" || -z "$win_entry" || ! -x "$node_exe" || ! -f "$wsl_entry" ]]; then
+  node_exe="$(find_win_node)" || {
+    echo "playwright-win: Windows node.exe not found — install OpenJS.NodeJS.LTS (winget) or nodejs-lts (scoop)" >&2
     exit 1
   }
-}
 
-rel_bin="$(jq -r '(.bin["playwright-cli"] // .bin // empty)' "${pkg_dir}/package.json")"
-if [[ -z "$rel_bin" || ! -f "${pkg_dir}/${rel_bin#./}" ]]; then
-  echo "playwright-win: could not resolve bin entry in ${pkg_dir}/package.json" >&2
-  exit 1
+  node_dir="$(dirname "$node_exe")"
+  pkg_dir="$(find_cli_pkg "$node_dir")" || {
+    echo "playwright-win: installing @playwright/cli on Windows..." >&2
+    install_win_cli "$node_dir" || true
+    pkg_dir="$(find_cli_pkg "$node_dir")" || {
+      echo "playwright-win: @playwright/cli not found on Windows — run 'npm install -g @playwright/cli' on Windows" >&2
+      exit 1
+    }
+  }
+
+  rel_bin="$(jq -r '(.bin["playwright-cli"] // .bin // empty)' "${pkg_dir}/package.json")"
+  wsl_entry="${pkg_dir}/${rel_bin#./}"
+  if [[ -z "$rel_bin" || ! -f "$wsl_entry" ]]; then
+    echo "playwright-win: could not resolve bin entry in ${pkg_dir}/package.json" >&2
+    exit 1
+  fi
+  win_entry="$(wslpath -w "$wsl_entry")"
+  tmp_cache="${cache_file}.$$"
+  if printf '%s\n%s\n%s\n' "$node_exe" "$wsl_entry" "$win_entry" >"$tmp_cache" 2>/dev/null; then
+    mv -f "$tmp_cache" "$cache_file" 2>/dev/null || rm -f "$tmp_cache" 2>/dev/null || true
+  fi
 fi
 
 subcmd=""
@@ -127,5 +174,4 @@ export PLAYWRIGHT_MCP_ALLOW_UNRESTRICTED_FILE_ACCESS=1
 export NO_UPDATE_NOTIFIER=1
 export WSLENV="${WSLENV:+$WSLENV:}PLAYWRIGHT_MCP_OUTPUT_DIR/p:PLAYWRIGHT_MCP_ALLOW_UNRESTRICTED_FILE_ACCESS:NO_UPDATE_NOTIFIER"
 
-win_entry="$(wslpath -w "${pkg_dir}/${rel_bin#./}")"
 exec "$node_exe" "$win_entry" "${translated[@]}" </dev/null

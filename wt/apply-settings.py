@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Merge a dotfiles-managed fragment into a live Windows Terminal
 settings.json. Fragment sections are all optional: "profile" and "schemes"
-replace prior copies by guid/name, "defaults" and "globals" update in place.
-Anything the fragment doesn't name is left untouched."""
+replace prior copies by guid/name, "profile_patch", "defaults", and "globals"
+update in place. Anything the fragment doesn't name is left untouched."""
 import json
 import sys
 
@@ -21,6 +21,20 @@ if "profile" in frag:
     profiles[:] = [p for p in profiles if p.get("guid") != profile["guid"]]
     profiles.append(profile)
     applied.append(f"profile '{profile['name']}'")
+
+if "profile_patch" in frag:
+    profiles = settings.setdefault("profiles", {}).setdefault("list", [])
+    patches = frag["profile_patch"] if isinstance(frag["profile_patch"], list) else [frag["profile_patch"]]
+    patched = []
+    for patch in patches:
+        for p in profiles:
+            if (patch.get("guid") and p.get("guid") == patch["guid"]) or (
+                not patch.get("guid") and patch.get("name") and p.get("name") == patch["name"]
+            ):
+                p.update(patch)
+                patched.append(p.get("name") or p.get("guid"))
+    if patched:
+        applied.append("profile patch: " + ", ".join(patched))
 
 if "defaults" in frag:
     settings.setdefault("profiles", {}).setdefault("defaults", {}).update(frag["defaults"])

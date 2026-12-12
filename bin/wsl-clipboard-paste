@@ -46,40 +46,87 @@ exec 3<>"$tmp"
 rm -f "$tmp"
 payload=/proc/self/fd/3
 
-read_native_png() {
+find_win_tool() {
+  local name="$1" fallback="$2" IFS=: dir
+  for dir in $PATH; do
+    [[ -n "$dir" && "$dir" != /mnt/[a-zA-Z]/* ]] || continue
+    if [[ -x "$dir/$name" ]]; then
+      printf '%s\n' "$dir/$name"
+      return 0
+    fi
+  done
+  if [[ -x "$fallback" ]]; then
+    printf '%s\n' "$fallback"
+    return 0
+  fi
+  command -v "$name" 2>/dev/null || true
+}
+
+read_clipboard_ahk() {
   local ahk
-  ahk="$(command -v AutoHotkey64.exe 2>/dev/null || true)"
-  ahk="${ahk:-/mnt/c/Program Files/AutoHotkey/v2/AutoHotkey64.exe}"
-  [[ -x "$ahk" ]] || return 1
+  ahk="$(find_win_tool AutoHotkey64.exe '/mnt/c/Program Files/AutoHotkey/v2/AutoHotkey64.exe')"
+  [[ -n "$ahk" && -x "$ahk" ]] || return 1
   "$ahk" /ErrorStdOut '*' <<'AHK'
 #Requires AutoHotkey v2.0
 #NoTrayIcon
-ReadPNG() {
-    formatId := DllCall("RegisterClipboardFormatW", "Str", "PNG", "UInt")
-    if !formatId || !DllCall("OpenClipboard", "Ptr", 0)
-        return false
+OpenClip() {
+    loop 15 {
+        if DllCall("OpenClipboard", "Ptr", 0)
+            return true
+        if (A_Index < 15)
+            Sleep(100)
+    }
+    return false
+}
+ReadClip() {
+    pngFmt := DllCall("RegisterClipboardFormatW", "Str", "PNG", "UInt")
+    if !OpenClip()
+        return 1
+    payload := ""
+    kind := ""
     try {
-        h := DllCall("GetClipboardData", "UInt", formatId, "Ptr")
-        if !h
-            return false
-        size := DllCall("GlobalSize", "Ptr", h, "UPtr")
-        if !size || !(data := DllCall("GlobalLock", "Ptr", h, "Ptr"))
-            return false
-        try {
-            png := Buffer(size)
-            DllCall("RtlMoveMemory", "Ptr", png, "Ptr", data, "UPtr", size)
-        } finally {
-            DllCall("GlobalUnlock", "Ptr", h)
+        if pngFmt && DllCall("IsClipboardFormatAvailable", "UInt", pngFmt) {
+            h := DllCall("GetClipboardData", "UInt", pngFmt, "Ptr")
+            if !h || !(size := DllCall("GlobalSize", "Ptr", h, "UPtr")) || !(data := DllCall("GlobalLock", "Ptr", h, "Ptr"))
+                return 1
+            try {
+                payload := Buffer(size)
+                DllCall("RtlMoveMemory", "Ptr", payload, "Ptr", data, "UPtr", size)
+                kind := "png"
+            } finally {
+                DllCall("GlobalUnlock", "Ptr", h)
+            }
+        } else if DllCall("IsClipboardFormatAvailable", "UInt", 2)
+            || DllCall("IsClipboardFormatAvailable", "UInt", 8)
+            || DllCall("IsClipboardFormatAvailable", "UInt", 17) {
+            return 1
+        } else if DllCall("IsClipboardFormatAvailable", "UInt", 13) {
+            h := DllCall("GetClipboardData", "UInt", 13, "Ptr")
+            if h && (data := DllCall("GlobalLock", "Ptr", h, "Ptr")) {
+                try {
+                    txt := StrGet(data, "UTF-16")
+                } finally {
+                    DllCall("GlobalUnlock", "Ptr", h)
+                }
+                if (StrLen(txt) > 0) {
+                    out := "TXT:" RegExReplace(txt, "\r\n?", "`n")
+                    payload := Buffer(StrPut(out, "UTF-8"))
+                    StrPut(out, payload, "UTF-8")
+                    kind := "txt"
+                }
+            }
         }
     } finally {
         DllCall("CloseClipboard")
     }
-    return png
+    if (kind = "png")
+        return FileOpen("*", "w", "UTF-8-RAW").RawWrite(payload) = payload.Size ? 0 : 1
+    if (kind = "txt")
+        return FileOpen("*", "w", "UTF-8-RAW").RawWrite(payload, payload.Size - 1) = payload.Size - 1 ? 0 : 1
+    return 2
 }
 try {
-    png := ReadPNG()
-    if png && FileOpen("*", "w", "UTF-8-RAW").RawWrite(png) = png.Size
-        ExitApp(0)
+    ExitApp(ReadClip())
 }
 ExitApp(1)
 AHK
@@ -90,10 +137,35 @@ is_png() {
     tail -c 12 "$payload" | cmp -s - <(printf '\0\0\0\0IEND\xae\x42\x60\x82')
 }
 
-if ! read_native_png >"$payload" || ! is_png; then
-  powershell="$(command -v powershell.exe 2>/dev/null || true)"
-  powershell="${powershell:-/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe}"
-  [[ -x "$powershell" ]] || fail 1 "Windows PowerShell interop is unavailable"
+paste_text_payload() {
+  [[ -n "$pane" ]] || fail 2 "Windows clipboard does not contain an image"
+  [[ -n "${TMUX:-}" ]] || fail 1 "a tmux pane was supplied outside tmux"
+  local buf_name="wsl-paste-$$"
+  tail -c +5 "$payload" | tmux load-buffer -b "$buf_name" - \
+    || fail 1 "could not load clipboard text into tmux buffer"
+  tmux paste-buffer -p -r -d -b "$buf_name" -t "$pane" || {
+    tmux delete-buffer -b "$buf_name" 2>/dev/null || true
+    fail 1 "could not paste clipboard text into pane $pane"
+  }
+  exit 0
+}
+
+ahk_rc=0
+read_clipboard_ahk >"$payload" || ahk_rc=$?
+need_powershell=1
+if [[ "$ahk_rc" -eq 0 ]]; then
+  if cmp -s -n 4 "$payload" <(printf 'TXT:'); then
+    paste_text_payload
+  elif is_png; then
+    need_powershell=0
+  fi
+elif [[ "$ahk_rc" -eq 2 ]]; then
+  fail 2 "Windows clipboard does not contain an image"
+fi
+
+if (( need_powershell )); then
+  powershell="$(find_win_tool powershell.exe '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe')"
+  [[ -n "$powershell" && -x "$powershell" ]] || fail 1 "Windows PowerShell interop is unavailable"
 
   rc=0
   # shellcheck disable=SC2016
@@ -169,16 +241,7 @@ if ! read_native_png >"$payload" || ! is_png; then
   esac
 
   if cmp -s -n 4 "$payload" <(printf 'TXT:'); then
-    [[ -n "$pane" ]] || fail 2 "Windows clipboard does not contain an image"
-    [[ -n "${TMUX:-}" ]] || fail 1 "a tmux pane was supplied outside tmux"
-    buf_name="wsl-paste-$$"
-    tail -c +5 "$payload" | tmux load-buffer -b "$buf_name" - \
-      || fail 1 "could not load clipboard text into tmux buffer"
-    tmux paste-buffer -p -r -d -b "$buf_name" -t "$pane" || {
-      tmux delete-buffer -b "$buf_name" 2>/dev/null || true
-      fail 1 "could not paste clipboard text into pane $pane"
-    }
-    exit 0
+    paste_text_payload
   fi
   is_png || fail 1 "Windows clipboard returned invalid PNG data"
 fi

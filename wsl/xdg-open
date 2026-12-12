@@ -8,10 +8,26 @@ target="${1:?usage: xdg-open <file|url>}"
 if [[ "$target" == *://* ]]; then
   win="$target"
 else
-  win="$(wslpath -w "$(realpath "$target")")"
+  resolved="$(realpath "$target")"
+  if [[ "$resolved" =~ ^/mnt/([a-zA-Z])(/.*)?$ ]]; then
+    drive="${BASH_REMATCH[1]^}"
+    rest="${BASH_REMATCH[2]:-/}"
+    win="${drive}:${rest//\//\\}"
+  else
+    win="$(wslpath -w "$resolved")"
+  fi
 fi
 export XDG_OPEN_TARGET="$win"
 export WSLENV="${WSLENV:+$WSLENV:}XDG_OPEN_TARGET"
+ahk="/mnt/c/Program Files/AutoHotkey/v2/AutoHotkey64.exe"
+if [[ -x "$ahk" ]]; then
+  exec "$ahk" /ErrorStdOut '*' 2>/dev/null <<'AHK'
+#Requires AutoHotkey v2.0
+#NoTrayIcon
+t := EnvGet("XDG_OPEN_TARGET")
+Run(InStr(t, "://") ? t : '"' t '"')
+AHK
+fi
 # powershell.exe by absolute path: launcher-spawned sessions (e.g. Flow -> wt ->
 # wsl -e) inherit a stripped Windows PATH, so bare powershell.exe resolves to nothing.
 exec /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive \

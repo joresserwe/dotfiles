@@ -53,7 +53,7 @@ local function resolve_win_profile()
 	return nil
 end
 
-if ya.target_os() == "linux" and dir_exists("/mnt/c/Windows") then
+if ya.target_os() == "linux" and (os.getenv("WSL_DISTRO_NAME") or dir_exists("/mnt/c/Windows")) then
 	local profile = resolve_win_profile()
 	if profile then
 		profile = profile:gsub("/+$", "")
@@ -61,8 +61,19 @@ if ya.target_os() == "linux" and dir_exists("/mnt/c/Windows") then
 		table.insert(bookmarks, { tag = "Downloads", path = profile .. "/Downloads/", key = "d" })
 		table.insert(bookmarks, { tag = "AppData", path = profile .. "/AppData/", key = "a" })
 	end
+	local mounted = {}
+	local mounts = io.open("/proc/mounts", "r")
+	if mounts then
+		for line in mounts:lines() do
+			local letter, fstype = line:match("^%S+%s+/mnt/(%l)%s+(%S+)")
+			if letter and fstype ~= "autofs" then
+				mounted[letter] = true
+			end
+		end
+		mounts:close()
+	end
 	for letter in ("cdefghijklmnopqrstuvwxyz"):gmatch("%a") do
-		if dir_exists("/mnt/" .. letter) then
+		if mounted[letter] then
 			table.insert(bookmarks, { tag = letter:upper() .. ":", path = "/mnt/" .. letter .. "/", key = letter:upper() })
 		end
 	end

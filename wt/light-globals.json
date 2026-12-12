@@ -1,4 +1,8 @@
 {
+    "profile_patch": {
+        "guid": "{7c4e5a10-93a4-4d3b-b1a9-571e33c2a6d1}",
+        "opacity": 100
+    },
     "globals": {
         "experimental.rendering.software": true,
         "disableAnimations": true

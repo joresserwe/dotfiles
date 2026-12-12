@@ -1,3 +1,19 @@
+typeset -a _wsl_mnt_path=()
+if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
+  () {
+    local -a _linux_path=()
+    local _p
+    for _p in $path; do
+      if [[ "$_p" == /mnt/[a-zA-Z]/* ]]; then
+        [[ -d "$_p" ]] && _wsl_mnt_path+=("$_p")
+      else
+        _linux_path+=("$_p")
+      fi
+    done
+    path=("${_linux_path[@]}")
+  }
+fi
+
 # p10k instant prompt (must be at the very top)
 if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k/p10k-instant-prompt-${(%):-%n}.zsh" ]]; then
   . "${XDG_CACHE_HOME:-$HOME/.cache}/p10k/p10k-instant-prompt-${(%):-%n}.zsh"
@@ -6,9 +22,8 @@ fi
 # Restore XDG-compliant HISTFILE (macOS /etc/zshrc overrides .zshenv)
 export HISTFILE="$XDG_STATE_HOME/zsh/history"
 
-if [[ "$OSTYPE" == darwin* ]]; then
-  ZSH_CACHE_DIR="${ZSH_CACHE_DIR:-$XDG_CACHE_HOME/oh-my-zsh}"
-fi
+ZSH_CACHE_DIR="${ZSH_CACHE_DIR:-$XDG_CACHE_HOME/oh-my-zsh}"
+[[ -d "$ZSH_CACHE_DIR/completions" ]] || mkdir -p "$ZSH_CACHE_DIR/completions"
 
 ZSH_THEME="powerlevel10k/powerlevel10k"
 
@@ -132,6 +147,9 @@ fi
 
 [ -f "$XDG_CONFIG_HOME/zsh/.aliases" ] && . "$XDG_CONFIG_HOME/zsh/.aliases"
 
+(( $#_wsl_mnt_path )) && path+=("${_wsl_mnt_path[@]}")
+unset _wsl_mnt_path
+
 if [[ "$OSTYPE" == darwin* && -n "${KITTY_WINDOW_ID:-}" && -z "${TMUX:-}" ]]; then
   typeset -gi __kitty_git_was_empty=0
   __kitty_git_status_precmd() {
@@ -165,6 +183,7 @@ fi
 
 if [[ -n "${WSL_DISTRO_NAME:-}" && -n "${TMUX:-}" ]]; then
   __wsl_interop_preexec() {
+    [[ -S "${WSL_INTEROP:-}" ]] && return 0
     local v
     v="$(command tmux show-environment -g WSL_INTEROP 2>/dev/null)" || return
     [[ "$v" == WSL_INTEROP=* ]] && export WSL_INTEROP="${v#WSL_INTEROP=}"

@@ -89,5 +89,9 @@
             "brightCyan": "#436660",
             "brightWhite": "#4B4E5A"
         }
-    ]
+    ],
+    "globals": {
+        "experimental.rendering.software": false,
+        "disableAnimations": false
+    }
 }

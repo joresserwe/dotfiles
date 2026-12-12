@@ -4,16 +4,18 @@
 case "$OSTYPE" in
   darwin*) _dotfiles_copy() { pbcopy; } ;;
   linux*)
-    if command -v wl-copy >/dev/null 2>&1; then
+    if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v win32yank.exe >/dev/null 2>&1; then
+      # WSL: win32yank is preferred over clip.exe — no CRLF mangling, supports paste
+      _dotfiles_copy() { win32yank.exe -i --crlf; }
+    elif [[ -n "${WSL_DISTRO_NAME:-}" && -x /mnt/c/Windows/System32/clip.exe ]]; then
+      # WSL fallback: pipe to Windows clipboard
+      _dotfiles_copy() { /mnt/c/Windows/System32/clip.exe; }
+    elif [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v clip.exe >/dev/null 2>&1; then
+      _dotfiles_copy() { clip.exe; }
+    elif command -v wl-copy >/dev/null 2>&1; then
       _dotfiles_copy() { wl-copy; }
     elif command -v xclip >/dev/null 2>&1; then
       _dotfiles_copy() { xclip -selection clipboard; }
-    elif command -v win32yank.exe >/dev/null 2>&1; then
-      # WSL: win32yank is preferred over clip.exe — no CRLF mangling, supports paste
-      _dotfiles_copy() { win32yank.exe -i --crlf; }
-    elif command -v clip.exe >/dev/null 2>&1; then
-      # WSL fallback: pipe to Windows clipboard
-      _dotfiles_copy() { clip.exe; }
     else
       _dotfiles_copy() { cat >/dev/null; }
     fi
@@ -64,12 +66,14 @@ if whence -p kiro-cli >/dev/null 2>&1; then
   kiro-cli() {
     (( $# )) || set -- chat --effort high
     if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
-      systemctl --user start kiro-clipboard-xvfb.service >/dev/null 2>&1 || {
+      local xauth="${XDG_RUNTIME_DIR:-/run/user/$UID}/kiro-clipboard.Xauthority"
+      [[ -S /tmp/.X11-unix/X99 && -r "$xauth" ]] \
+        || systemctl --user start kiro-clipboard-xvfb.service >/dev/null 2>&1 || {
         print -u2 'kiro-cli: failed to start the image clipboard service'
         return 1
       }
       DISPLAY=:99 \
-        XAUTHORITY="${XDG_RUNTIME_DIR:-/run/user/$UID}/kiro-clipboard.Xauthority" \
+        XAUTHORITY="$xauth" \
         command kiro-cli "$@"
     else
       command kiro-cli "$@"
@@ -87,12 +91,13 @@ fi
 
 if whence -p agy >/dev/null 2>&1; then
   agy() {
-    local rc=0
+    local rc=0 xauth="${XDG_RUNTIME_DIR:-/run/user/$UID}/kiro-clipboard.Xauthority"
     set -- --dangerously-skip-permissions "$@"
     if [[ -n "${WSL_DISTRO_NAME:-}" ]] \
-      && systemctl --user start kiro-clipboard-xvfb.service >/dev/null 2>&1; then
+      && { [[ -S /tmp/.X11-unix/X99 && -r "$xauth" ]] \
+        || systemctl --user start kiro-clipboard-xvfb.service >/dev/null 2>&1; }; then
       DISPLAY=:99 \
-        XAUTHORITY="${XDG_RUNTIME_DIR:-/run/user/$UID}/kiro-clipboard.Xauthority" \
+        XAUTHORITY="$xauth" \
         command agy "$@" || rc=$?
     else
       command agy "$@" || rc=$?
@@ -145,7 +150,23 @@ fi
 # bottom — btm sees only WSL-side processes; btmw runs the Windows build
 # via interop to monitor Windows processes (Task Manager replacement)
 case "$OSTYPE" in
-  linux-gnu*) command -v btm.exe >/dev/null 2>&1 && alias btmw="btm.exe" ;;
+  linux-gnu*)
+    if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
+      for _btm in \
+        "$HOME/.local/bin/btm.exe" \
+        "/mnt/c/Program Files/bottom/bin/btm.exe" \
+        ${WIN_USERPROFILE:+"$WIN_USERPROFILE/AppData/Local/Apps/bottom/bin/btm.exe"}; do
+        if [[ -x "$_btm" ]]; then
+          alias btmw="${(q)_btm}"
+          break
+        fi
+      done
+      unset _btm
+      (( $+aliases[btmw] )) || { command -v btm.exe >/dev/null 2>&1 && alias btmw="btm.exe"; }
+    else
+      command -v btm.exe >/dev/null 2>&1 && alias btmw="btm.exe"
+    fi
+    ;;
 esac
 
 # trash-cli
@@ -448,6 +469,10 @@ ping_or_tcping() {
 # tacky-theme X  : switch to theme X
 if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v wslpath >/dev/null 2>&1; then
   _tacky_live_config() {
+    if [[ -n "${WIN_USERPROFILE:-}" ]]; then
+      printf '%s/.dotfiles/tacky-borders/config.yaml' "${WIN_USERPROFILE%/}"
+      return 0
+    fi
     local up; up="$(cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')"
     [[ -n "$up" ]] || return 1
     printf '%s/.dotfiles/tacky-borders/config.yaml' "$(wslpath "$up")"
@@ -461,7 +486,11 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v wslpath >/dev/null 2>&1; then
     sed -i 's/^\([[:blank:]]*enabled:[[:blank:]]*\)True[[:blank:]]*$/\1False/' "$1"
   }
   _tacky_restart() {
-    powershell.exe -NoProfile -Command "Start-ScheduledTask -TaskName 'tacky-borders' -ErrorAction SilentlyContinue" >/dev/null 2>&1
+    if [[ -x /mnt/c/Windows/System32/schtasks.exe ]]; then
+      /mnt/c/Windows/System32/schtasks.exe /Run /TN tacky-borders >/dev/null 2>&1
+    else
+      powershell.exe -NoProfile -Command "Start-ScheduledTask -TaskName 'tacky-borders' -ErrorAction SilentlyContinue" >/dev/null 2>&1
+    fi
   }
   tacky-reload() {
     local cur; cur="$(_tacky_current_theme)"
@@ -504,18 +533,24 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v wslpath >/dev/null 2>&1; then
   tacky-rotate() {
     local cmd script_path
     cmd="${1:-now}"
-    script_path="$(wslpath -w "$XDG_CONFIG_HOME/.dotfiles/tacky-borders/rotate.ps1")"
     case "$cmd" in
       now)
+        script_path="$(wslpath -w "$XDG_CONFIG_HOME/.dotfiles/tacky-borders/rotate.ps1")"
         powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$script_path" 2>&1 | tr -d '\r'
         ;;
       on)
-        powershell.exe -NoProfile -Command "Enable-ScheduledTask -TaskName 'tacky-rotate' | Out-Null" \
-          && echo 'tacky-rotate: auto-rotation ENABLED'
+        if [[ -x /mnt/c/Windows/System32/schtasks.exe ]]; then
+          /mnt/c/Windows/System32/schtasks.exe /Change /TN tacky-rotate /ENABLE >/dev/null
+        else
+          powershell.exe -NoProfile -Command "Enable-ScheduledTask -TaskName 'tacky-rotate' | Out-Null"
+        fi && echo 'tacky-rotate: auto-rotation ENABLED'
         ;;
       off)
-        powershell.exe -NoProfile -Command "Disable-ScheduledTask -TaskName 'tacky-rotate' | Out-Null" \
-          && echo 'tacky-rotate: auto-rotation DISABLED'
+        if [[ -x /mnt/c/Windows/System32/schtasks.exe ]]; then
+          /mnt/c/Windows/System32/schtasks.exe /Change /TN tacky-rotate /DISABLE >/dev/null
+        else
+          powershell.exe -NoProfile -Command "Disable-ScheduledTask -TaskName 'tacky-rotate' | Out-Null"
+        fi && echo 'tacky-rotate: auto-rotation DISABLED'
         ;;
       status)
         powershell.exe -NoProfile -Command "
