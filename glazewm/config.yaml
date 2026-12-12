@@ -131,6 +131,7 @@ window_rules:
       - window_process: { equals: 'OneDrive' }
       - window_process: { regex: '^(comet|chrome)$' }
         window_title: { equals: 'Bitwarden' }
+      - window_process: { equals: 'Bitwarden' }
       - window_class: { equals: 'PotShadowWnd' }
       - window_process: { equals: 'viewdraw' }
         window_class: { regex: '(?i)^(#32770$|Afx:[0-9a-f]+:(3|b)(:|$))' }

@@ -24,7 +24,7 @@ apps_describe() {
       if [ -n "${WSL_DISTRO_NAME:-}" ]; then echo "Telegram Desktop, telegram-bot + boot-notify tasks, Windows uv"
       else echo "Telegram app, macOS command bot, monthly settings reminder"; fi ;;
     bitwarden)
-      if [ "$(detect_os)" = darwin ]; then echo "Bitwarden app + CLI, bwc / bwg"
+      if [ "$(detect_os)" = darwin ] || [ -n "${WSL_DISTRO_NAME:-}" ]; then echo "Bitwarden app + CLI, bwc / bwg"
       else echo "Bitwarden CLI, bwc / bwg"; fi ;;
     gcloud) echo "Google Cloud CLI (gcloud, gsutil, bq)" ;;
     wrangler) echo "Cloudflare Wrangler CLI (logs in right after install)" ;;
@@ -103,7 +103,11 @@ _apps_detect() {
       if [ -d /Applications/Telegram.app ]; then return 0; fi
       win="$(_apps_win_home)" || return 1
       [ -f "$win/AppData/Roaming/Telegram Desktop/Telegram.exe" ] || [ -f "$win/AppData/Local/telegram-bot/config.json" ] ;;
-    bitwarden) command -v bw >/dev/null 2>&1 ;;
+    bitwarden)
+      if command -v bw >/dev/null 2>&1; then return 0; fi
+      [ -n "${WSL_DISTRO_NAME:-}" ] || return 1
+      win="$(_apps_win_home)" || return 1
+      [ -f "$win/AppData/Local/Programs/Bitwarden/Bitwarden.exe" ] || [ -f "/mnt/c/Program Files/Bitwarden/Bitwarden.exe" ] ;;
     gcloud) command -v gcloud >/dev/null 2>&1 ;;
     wrangler) command -v wrangler >/dev/null 2>&1 ;;
     oci) command -v oci >/dev/null 2>&1 ;;
@@ -465,6 +469,7 @@ _apps_remove_telegram() {
 }
 
 _apps_remove_bitwarden() {
+  local ids data=""
   if [ "$1" = 1 ] && [ -x "$HOME/.local/bin/bw-touchid" ]; then
     "$HOME/.local/bin/bw-touchid" delete || true
   fi
@@ -475,6 +480,18 @@ _apps_remove_bitwarden() {
   fi
   if [ "$1" = 1 ]; then
     rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/Bitwarden CLI" "$HOME/Library/Application Support/Bitwarden CLI"
+  fi
+  if [ -n "${WSL_DISTRO_NAME:-}" ]; then
+    ids="$(_apps_orphans "$DOTFILES_PATH/winget/packages.txt" bitwarden | paste -sd, -)"
+    if [ "$1" = 1 ]; then
+      data='%APPDATA%\Bitwarden,%LOCALAPPDATA%\bitwarden-updater'
+    fi
+    if _apps_win -KillName Bitwarden -Packages "$ids" -Remove "$data"; then
+      log_done "bitwarden removed (CLI, $ids)"
+    else
+      log_manual "bitwarden: some Windows parts were not removed (see above); re-run from an elevated terminal"
+    fi
+    return 0
   fi
   log_done "bitwarden removed"
 }

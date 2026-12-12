@@ -1,6 +1,6 @@
 # Windows-side packages installed via winget.
-# One entry per line: `<package-id> [source] [@app,...]`. Comments (#) and blank lines ignored.
-# Source defaults to winget. `@app` entries install only while that optional app (lib/apps.sh) is on. Use `msstore` for Microsoft Store-only packages.
+# One entry per line: `<package-id> [source] [installer-type] [@app,...]`. Comments (#) and blank lines ignored.
+# Source defaults to winget. Optional installer-type passes --installer-type to winget (e.g. nullsoft for Win32 .exe instead of msix). `@app` entries install only while that optional app (lib/apps.sh) is on. Use `msstore` for Microsoft Store-only packages.
 # Find IDs with `winget search <name>`.
 
 # Tiling window manager (installer bundles Zebar)
@@ -28,3 +28,5 @@ OpenJS.NodeJS.LTS
 
 Telegram.TelegramDesktop @telegram
 astral-sh.uv @telegram,guard
+# Official Win32 NSIS installer instead of MSIX so Windows Hello and browser integration work.
+Bitwarden.Bitwarden winget nullsoft @bitwarden

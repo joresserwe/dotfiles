@@ -624,8 +624,8 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
   log_step "winget: install packages from winget/packages.txt"
   while IFS= read -r line; do
     [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-    # Parse "<id> [source]". Source defaults to winget.
-    read -r pkg src <<<"$line"
+    # Parse "<id> [source] [installer-type]". Source defaults to winget.
+    read -r pkg src installer_type <<<"$line"
     src="${src:-winget}"
     # Match installed packages by scanning full list: `winget list --id <id>`
     # doesn't reliably match msstore-style IDs (e.g. 9PFXXSHC64H3).
@@ -638,11 +638,15 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
     if grep -q "$pkg" <<<"$winget_installed"; then
       log_skip "winget: $pkg"
     else
-      log_step "winget: installing $pkg (source: $src)"
+      log_step "winget: installing $pkg (source: $src${installer_type:+, type: $installer_type})"
+      winget_install_args=(--id "$pkg" --source "$src" --accept-package-agreements --accept-source-agreements)
+      [[ -n "${installer_type:-}" ]] && winget_install_args+=(--installer-type "$installer_type")
       # Non-fatal: winget exits nonzero for "already installed, no upgrade".
-      if winget.exe install --id "$pkg" --source "$src" \
-        --accept-package-agreements --accept-source-agreements </dev/null; then
+      if winget.exe install "${winget_install_args[@]}" </dev/null; then
         log_done "winget: $pkg"
+        if [[ "$pkg" == "Bitwarden.Bitwarden" ]]; then
+          add_manual "Bitwarden: in Settings enable Unlock with Windows Hello, Allow browser integration (+ Require verification), short vault timeout, and clipboard clear; then enable Unlock with biometrics in the browser extension"
+        fi
       else
         log_skip "winget: $pkg (exit $? — already installed or no applicable version)"
       fi
