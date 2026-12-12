@@ -7,9 +7,12 @@ if ((Test-Path $wingetLinks) -and ($env:Path -split ';') -notcontains $wingetLin
   $env:Path += ";$wingetLinks"
 }
 
-$gitExe = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-$gnuBin = if ($gitExe) { Join-Path (Split-Path (Split-Path $gitExe.Source)) 'usr\bin' } else { Join-Path $env:ProgramFiles 'Git\usr\bin' }
-if (Test-Path (Join-Path $gnuBin 'ls.exe')) {
+$gnuBin = Join-Path $env:ProgramFiles 'Git\usr\bin'
+if (-not (Test-Path -LiteralPath (Join-Path $gnuBin 'ls.exe'))) {
+  $gitExe = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($gitExe) { $gnuBin = Join-Path (Split-Path (Split-Path $gitExe.Source)) 'usr\bin' }
+}
+if (Test-Path -LiteralPath (Join-Path $gnuBin 'ls.exe')) {
   if (($env:Path -split ';') -notcontains $gnuBin) { $env:Path += ";$gnuBin" }
 
   foreach ($a in 'ls', 'cat', 'cp', 'mv', 'rm', 'rmdir', 'diff', 'sort', 'curl', 'wget') {
@@ -25,6 +28,14 @@ if (Test-Path (Join-Path $gnuBin 'ls.exe')) {
   function global:la { ls -A @args }
 }
 
-if (Get-Command zoxide -CommandType Application -ErrorAction SilentlyContinue) {
-  Invoke-Expression (& zoxide init powershell | Out-String)
+$zoxideCmd = Get-Command zoxide -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($zoxideCmd) {
+  $zoxideCache = Join-Path $env:LOCALAPPDATA 'zoxide\init.ps1'
+  if (-not (Test-Path -LiteralPath $zoxideCache) -or
+      (Get-Item -LiteralPath $zoxideCache).LastWriteTimeUtc -lt (Get-Item -LiteralPath $zoxideCmd.Source).LastWriteTimeUtc) {
+    New-Item -ItemType Directory -Force -Path (Split-Path $zoxideCache) | Out-Null
+    [IO.File]::WriteAllText($zoxideCache, (& $zoxideCmd.Source init powershell | Out-String),
+      (New-Object System.Text.UTF8Encoding($false)))
+  }
+  . $zoxideCache
 }

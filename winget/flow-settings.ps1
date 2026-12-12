@@ -1,4 +1,4 @@
-. (Join-Path $PSScriptRoot 'flow-allowlist.ps1')
+﻿. (Join-Path $PSScriptRoot 'flow-allowlist.ps1')
 
 $flow = Join-Path $env:LOCALAPPDATA 'FlowLauncher\Flow.Launcher.exe'
 if (-not (Test-Path $flow)) { exit 0 }
@@ -88,16 +88,33 @@ foreach ($p in $plugins) {
     }
 }
 
+$mirror = if ($env:DOTFILES_WIN) { $env:DOTFILES_WIN } else { Join-Path $env:USERPROFILE '.dotfiles' }
+$profileFile = Join-Path $mirror '.dotfiles-profile'
+if (-not (Test-Path -LiteralPath $profileFile)) {
+    $profileFile = Join-Path $repo '.dotfiles-profile'
+}
+$profileName = if (Test-Path -LiteralPath $profileFile) {
+    "$(Get-Content -LiteralPath $profileFile -Raw)".Trim()
+} else { '' }
+
 $themeSrc = Join-Path $repo 'flowlauncher\Themes'
 if (Test-Path -LiteralPath $themeSrc) {
     $themeDst = Join-Path $env:APPDATA 'FlowLauncher\Themes'
     New-Item -ItemType Directory -Force $themeDst | Out-Null
     Copy-Item (Join-Path $themeSrc '*.xaml') $themeDst -Force
+    if ($profileName -eq 'light') {
+        foreach ($xf in Get-ChildItem -LiteralPath $themeDst -Filter '*.xaml') {
+            $xaml = [IO.File]::ReadAllText($xf.FullName)
+            $patched = $xaml -replace '(?i)(x:Key="ThemeBlurEnabled">\s*)true(\s*<)', '${1}False${2}' `
+                             -replace '(?i)(ThemeBlurEnabled=")true(")', '${1}False${2}'
+            if ($patched -ne $xaml) {
+                [IO.File]::WriteAllText($xf.FullName, $patched, (New-Object System.Text.UTF8Encoding($false)))
+            }
+        }
+    }
 }
 
 $s = Get-Content $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-
-$mirror = if ($env:DOTFILES_WIN) { $env:DOTFILES_WIN } else { Join-Path $env:USERPROFILE '.dotfiles' }
 
 $appliedDir = Join-Path $mirror 'flow.applied'
 New-Item -ItemType Directory -Force $appliedDir | Out-Null
@@ -108,6 +125,12 @@ if (Test-Path -LiteralPath $snapPath) {
     $snap = (Expand-PortablePath $snapRaw) | ConvertFrom-Json
     Set-FlowSettingsFromSnapshot $s $snap | Out-Null
     $safeSnap = Get-FlowSettingsSnapshotObject $snap
+    if ($profileName -eq 'light') {
+        $s | Add-Member -NotePropertyName 'BackdropType' -NotePropertyValue 0 -Force
+        if ($safeSnap.PSObject.Properties['BackdropType']) {
+            $safeSnap.BackdropType = 0
+        }
+    }
     $safeSnapRaw = $safeSnap | ConvertTo-Json -Depth 15
     [IO.File]::WriteAllText((Join-Path $appliedDir 'Settings.snapshot.json'), $safeSnapRaw,
         (New-Object System.Text.UTF8Encoding($false)))
@@ -141,14 +164,26 @@ if (Test-Path -LiteralPath $pluginSnapDir) {
 
 # %f / %d are Flow-side placeholders, substituted with the Windows path when
 # Flow invokes the file manager.
+$ahkExe    = 'C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe'
+$yaziAhk   = Join-Path $mirror 'winget\open-yazi.ahk'
 $runHidden = Join-Path $mirror 'winget\run-hidden.vbs'
 $yaziShim  = Join-Path $mirror 'winget\open-yazi.ps1'
-$yazi = [PSCustomObject]@{
-    Name              = 'yazi'
-    Path              = Join-Path $env:WINDIR 'System32\wscript.exe'
-    FileArgument      = ('"{0}" "{1}" "%f"' -f $runHidden, $yaziShim)
-    DirectoryArgument = ('"{0}" "{1}" "%d"' -f $runHidden, $yaziShim)
-    Editable          = $true
+$yazi = if ((Test-Path -LiteralPath $ahkExe) -and (Test-Path -LiteralPath $yaziAhk)) {
+    [PSCustomObject]@{
+        Name              = 'yazi'
+        Path              = $ahkExe
+        FileArgument      = ('"{0}" "%f"' -f $yaziAhk)
+        DirectoryArgument = ('"{0}" "%d"' -f $yaziAhk)
+        Editable          = $true
+    }
+} else {
+    [PSCustomObject]@{
+        Name              = 'yazi'
+        Path              = Join-Path $env:WINDIR 'System32\wscript.exe'
+        FileArgument      = ('"{0}" "{1}" "%f"' -f $runHidden, $yaziShim)
+        DirectoryArgument = ('"{0}" "{1}" "%d"' -f $runHidden, $yaziShim)
+        Editable          = $true
+    }
 }
 $list = @($s.CustomExplorerList | Where-Object { $_.Name -ne $yazi.Name -and $_.Name -ne 'yazi (wsltty)' }) + $yazi
 $s | Add-Member -NotePropertyName 'CustomExplorerList' -NotePropertyValue $list -Force
@@ -156,8 +191,12 @@ $s | Add-Member -NotePropertyName 'CustomExplorerIndex' -NotePropertyValue ($lis
 
 $s | ConvertTo-Json -Depth 15 | Out-File $settingsPath -Encoding UTF8
 
-Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' `
-    -Name 'Flow-Launcher' -Value "`"$flow`""
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+if ($s.UseLogonTaskForStartup) {
+    Remove-ItemProperty -Path $runKey -Name 'Flow-Launcher' -ErrorAction SilentlyContinue
+} elseif ($s.StartFlowLauncherOnSystemStartup) {
+    Set-ItemProperty -Path $runKey -Name 'Flow-Launcher' -Value "`"$flow`""
+}
 
 if ($proc) { Start-Process $flow }
 Write-Host 'flow-settings: applied'

@@ -1,4 +1,4 @@
-# Syncs tacky-borders' border_offset with the focused window's glazewm state:
+﻿# Syncs tacky-borders' border_offset with the focused window's glazewm state:
 #   fullscreen -> -5 (border fully inside the window; a 5px-wide border can
 #                     never bleed onto the neighboring monitor)
 #   otherwise  -> -1 (classic look: border fills part of the tile gap)
@@ -59,8 +59,23 @@ function Sync-BorderState {
 }
 
 if ($Once) {
-  Start-Sleep -Milliseconds 250  # let toggle-fullscreen apply before querying
+  try {
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'dotfiles-glazewm-cmd', [System.IO.Pipes.PipeDirection]::Out)
+    $pipe.Connect(50)
+    $bytes = [Text.Encoding]::UTF8.GetBytes("sync-border`n")
+    $pipe.Write($bytes, 0, $bytes.Length)
+    $pipe.Dispose()
+    exit 0
+  } catch {}
+  Start-Sleep -Milliseconds 150
   Sync-BorderState
+  exit 0
+}
+
+$mirrorDaemon = if ($env:DOTFILES_WIN) { Join-Path $env:DOTFILES_WIN 'glazewm\wm-daemon.ps1' }
+                else { Join-Path (Split-Path $PSScriptRoot -Parent) 'glazewm\wm-daemon.ps1' }
+if (Test-Path -LiteralPath $mirrorDaemon) {
+  & $mirrorDaemon
   exit 0
 }
 

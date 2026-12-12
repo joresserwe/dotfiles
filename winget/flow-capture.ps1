@@ -5,6 +5,31 @@ param(
 
 $ErrorActionPreference = 'Continue'
 
+$mainLive   = Join-Path $env:APPDATA 'FlowLauncher\Settings\Settings.json'
+$pluginRoot = Join-Path $env:APPDATA 'FlowLauncher\Settings\Plugins'
+$liveItems  = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+if (Test-Path -LiteralPath $mainLive) {
+    $liveItems.Add((Get-Item -LiteralPath $mainLive))
+}
+if (Test-Path -LiteralPath $pluginRoot) {
+    foreach ($dir in Get-ChildItem -LiteralPath $pluginRoot -Directory) {
+        $ps = Join-Path $dir.FullName 'Settings.json'
+        if (Test-Path -LiteralPath $ps) { $liveItems.Add((Get-Item -LiteralPath $ps)) }
+    }
+}
+if ($liveItems.Count -eq 0) { exit 0 }
+
+$maxTicks = 0L
+foreach ($item in $liveItems) {
+    $t = $item.LastWriteTimeUtc.Ticks
+    if ($t -gt $maxTicks) { $maxTicks = $t }
+}
+$stamp     = ('{0}:{1}' -f $liveItems.Count, $maxTicks)
+$stampFile = Join-Path $MirrorPath 'flow.applied\capture.stamp'
+if ((Test-Path -LiteralPath $stampFile) -and ([IO.File]::ReadAllText($stampFile).Trim() -eq $stamp)) {
+    exit 0
+}
+
 . (Join-Path $PSScriptRoot 'flow-allowlist.ps1')
 
 if (-not $RepoPath) { $RepoPath = [Environment]::GetEnvironmentVariable('DOTFILES_UNC', 'User') }
@@ -53,14 +78,12 @@ $excluded = @(
     'CustomExplorerList', 'CustomExplorerIndex',
     'Proxy'
 )
-Capture-Snapshot (Join-Path $env:APPDATA 'FlowLauncher\Settings\Settings.json') `
-    $excluded 'Settings.snapshot.json'
+Capture-Snapshot $mainLive $excluded 'Settings.snapshot.json'
 
 $pluginExcluded = @{
     'Flow.Launcher.Plugin.Program' = @('LastIndexTime')
     'Flow.Launcher.Plugin.Shell'   = @('CommandHistory')
 }
-$pluginRoot = Join-Path $env:APPDATA 'FlowLauncher\Settings\Plugins'
 if (Test-Path -LiteralPath $pluginRoot) {
     foreach ($dir in Get-ChildItem -LiteralPath $pluginRoot -Directory) {
         $ex = $pluginExcluded[$dir.Name]
@@ -68,3 +91,6 @@ if (Test-Path -LiteralPath $pluginRoot) {
         Capture-Snapshot (Join-Path $dir.FullName 'Settings.json') $ex ('plugins\{0}.json' -f $dir.Name)
     }
 }
+
+New-Item -ItemType Directory -Force (Split-Path $stampFile) | Out-Null
+[IO.File]::WriteAllText($stampFile, $stamp, (New-Object System.Text.UTF8Encoding($false)))

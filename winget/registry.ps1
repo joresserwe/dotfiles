@@ -13,6 +13,15 @@ Remove-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Polic
 # symptom was Win+U still opening Accessibility even with the value set.
 Set-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced' `
   -Name 'DisabledHotkeys' -Value 'DUH' -Type String -Force
+Set-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced' `
+  -Name 'TaskbarAnimations' -Value 0 -Type DWord -Force
+
+$serialize = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize'
+if (-not (Test-Path $serialize)) {
+  New-Item -Path $serialize -Force | Out-Null
+}
+Set-ItemProperty -Path $serialize `
+  -Name 'StartupDelayInMSec' -Value 0 -Type DWord -Force
 
 $policiesExplorer = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'
 if (-not (Test-Path $policiesExplorer)) {
@@ -21,14 +30,40 @@ if (-not (Test-Path $policiesExplorer)) {
 Set-ItemProperty -Path $policiesExplorer `
   -Name 'NoWinKeys' -Value 1 -Type DWord -Force
 
-# LowLevelHooksTimeout — raise from the Windows default (300ms) to 10s so
+# LowLevelHooksTimeout — raise from the Windows default (300ms) to 3s so
 # Windows doesn't silently remove AHK's WH_KEYBOARD_LL hook if the callback
 # doesn't respond during a busy cold boot. Without this, hook-based hotkeys
 # (Hyper via VK19, CycleOnMonitor) can be dead
 # from first login with no visible error. winkey.ahk's InstallKeybdHook
 # reinstall at 5s catches the acute race; this prevents future disables.
 Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' `
-  -Name 'LowLevelHooksTimeout' -Value 10000 -Type DWord -Force
+  -Name 'LowLevelHooksTimeout' -Value 3000 -Type DWord -Force
+Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' `
+  -Name 'MenuShowDelay' -Value '0' -Type String -Force
+
+$winMetrics = 'HKCU:\Control Panel\Desktop\WindowMetrics'
+if (-not (Test-Path $winMetrics)) {
+  New-Item -Path $winMetrics -Force | Out-Null
+}
+Set-ItemProperty -Path $winMetrics `
+  -Name 'MinAnimate' -Value '0' -Type String -Force
+
+$mirror = if ($env:DOTFILES_WIN) { $env:DOTFILES_WIN } else { Join-Path $env:USERPROFILE '.dotfiles' }
+$profileFile = Join-Path $mirror '.dotfiles-profile'
+if (-not (Test-Path -LiteralPath $profileFile)) {
+  $profileFile = Join-Path (Split-Path $PSScriptRoot -Parent) '.dotfiles-profile'
+}
+$profileName = if (Test-Path -LiteralPath $profileFile) {
+  "$(Get-Content -LiteralPath $profileFile -Raw)".Trim()
+} else { '' }
+if ($profileName -eq 'light') {
+  $personalize = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+  if (-not (Test-Path $personalize)) {
+    New-Item -Path $personalize -Force | Out-Null
+  }
+  Set-ItemProperty -Path $personalize `
+    -Name 'EnableTransparency' -Value 0 -Type DWord -Force
+}
 
 # Block Win+G (Xbox Game Bar). On Windows 11 24H2+ neither DisabledHotkeys
 # nor AppCaptureEnabled/GameDVR_Enabled stops the hotkey — only removing the
@@ -124,8 +159,13 @@ if ($env:COMPUTERNAME -like 'LCSKVM*') {
 # ProgID + per-extension OpenWithProgids only; Windows protects the default
 # handler (UserChoice hash), so picking "always use" is a one-time manual step.
 $memoProgId = 'HKCU:\SOFTWARE\Classes\NvimMemo'
-$memoCmd = 'wscript.exe "{0}\.dotfiles\winget\run-hidden.vbs" "{0}\.dotfiles\winget\open-memo.ps1" "%1"' -f $env:USERPROFILE
-$memoIcon = '{0}\.dotfiles\winget\icons\nvim.ico,0' -f $env:USERPROFILE
+$ahkExe = 'C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe'
+$memoCmd = if (Test-Path -LiteralPath $ahkExe) {
+  '"{0}" "{1}\winget\open-memo.ahk" "%1"' -f $ahkExe, $mirror
+} else {
+  'wscript.exe "{0}\winget\run-hidden.vbs" "{0}\winget\open-memo.ps1" "%1"' -f $mirror
+}
+$memoIcon = '{0}\winget\icons\nvim.ico,0' -f $mirror
 foreach ($sub in 'shell\open\command', 'DefaultIcon', 'Application') {
   if (-not (Test-Path "$memoProgId\$sub")) {
     New-Item -Path "$memoProgId\$sub" -Force | Out-Null

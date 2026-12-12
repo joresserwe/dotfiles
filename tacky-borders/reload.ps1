@@ -1,4 +1,4 @@
-# Restart tacky-borders on Hyper+C.
+﻿# Restart tacky-borders on Hyper+C.
 #
 # tacky-borders reads its config directly from the WSL dotfiles repo via
 # the TACKY_BORDERS_CONFIG_HOME env var (pointing at the UNC root;
@@ -7,7 +7,7 @@
 # (microsoft/WSL#4581), so the watcher is dead on UNC by design — a full
 # restart is the replacement reload path.
 #
-# Start-ScheduledTask on the 'tacky-borders' task does the work:
+# schtasks.exe /run on the 'tacky-borders' task does the work:
 #   - task action is tacky-borders.exe directly (no PS wrapper -> no console
 #     flash on reload)
 #   - MultipleInstances=StopExisting (set via CIM flip in register-task.ps1)
@@ -21,4 +21,4 @@
 # or display change and isn't recreated on its own — a full restart
 # recreates it).
 
-Start-ScheduledTask -TaskName 'tacky-borders' -ErrorAction SilentlyContinue
+& schtasks.exe /run /tn tacky-borders 2>&1 | Out-Null

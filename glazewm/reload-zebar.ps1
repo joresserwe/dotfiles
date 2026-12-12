@@ -1,4 +1,4 @@
-# Zebar has no file watcher (verified against v3.3.1 source; notify crate is
+﻿# Zebar has no file watcher (verified against v3.3.1 source; notify crate is
 # not a dependency), so a full process restart is the only way to pick up
 # widget edits. Restart also clears accumulated ghost systray icons from
 # apps that crash/reload without sending NIM_DELETE — winkey.ahk's
@@ -37,10 +37,11 @@ if ($existing) {
   $existing | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
 }
 $portDeadline = (Get-Date).AddSeconds(20)
-while ((Get-NetTCPConnection -LocalPort 6124 -State Listen -ErrorAction SilentlyContinue) -and (Get-Date) -lt $portDeadline) {
+while (([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object Port -eq 6124) -and (Get-Date) -lt $portDeadline) {
   Start-Sleep -Milliseconds 200
 }
 
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--process-per-site --disable-background-networking --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,MediaRouter'
 & schtasks.exe /run /tn zebar-launch 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) {
   Start-Process -WindowStyle Hidden -FilePath $ZebarExe -ArgumentList 'startup', '--config-dir', $ConfigDir

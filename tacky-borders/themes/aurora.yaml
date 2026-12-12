@@ -1,7 +1,5 @@
 ﻿# Theme: aurora
-# 4-color cyan/purple/pink/teal gradient with a slow Spiral rotation on the
-# focused window. The 4 stops + long Spiral period read as a rotating aurora
-# band. Inactive is pure Fade so only the focused window has motion.
+# 4-color cyan/purple/pink/teal gradient with Fade animation on the focused window.
 
 watch_config_changes: True
 rendering_backend: V2
@@ -12,6 +10,9 @@ window_rules:
     enabled: False
   - match: Process
     name: "mtalk"
+    enabled: False
+  - match: Process
+    name: "mwm"
     enabled: False
   - match: Process
     name: "zebar"
@@ -46,6 +47,15 @@ window_rules:
   - match: Title
     name: "LauncherSearchWindow"
     enabled: False
+  - match: Process
+    name: "AccordD64"
+    enabled: False
+  - match: Process
+    name: "RustDesk"
+    enabled: False
+  - match: Process
+    name: "1Remote"
+    enabled: False
 
 global:
   border_width: 5
@@ -53,8 +63,8 @@ global:
   border_radius: Auto
   border_z_order: AboveWindow
   follow_native_border: True
-  initialize_delay: 250
-  unminimize_delay: 200
+  initialize_delay: 50
+  unminimize_delay: 50
 
   active_color:
     colors: ["#22d3ee", "#a855f7", "#ec4899", "#14b8a6"]
@@ -64,15 +74,9 @@ global:
 
   animations:
     active:
-      - type: Spiral
-        duration: 6000
-        easing: Linear
       - type: Fade
         duration: 200
         easing: EaseInOutQuad
-    inactive:
-      - type: Fade
-        duration: 200
-        easing: EaseInOutQuad
+    inactive: []
     fps: 60
     enabled: True

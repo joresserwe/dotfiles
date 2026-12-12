@@ -1,4 +1,4 @@
-# Picks a tacky-borders theme deterministically from today's date and copies
+﻿# Picks a tacky-borders theme deterministically from today's date and copies
 # it to the live config.yaml. Invoked by:
 #   - Scheduled Task (AtLogOn + Daily 00:05) for automatic daily rotation
 #   - `tacky-rotate now` zsh command for manual "apply today" after config edits
@@ -62,10 +62,8 @@ if (Test-Path $live) {
   Move-Item -Force $tmp $live
 }
 
-# Restart tacky-borders so it picks up the new config. Watcher on the symlink
-# target's UNC root is dead (ReadDirectoryChangesW doesn't fire over WSL 9P),
-# so explicit restart is the only way. Harmless if tacky-borders isn't running
-# yet (AtLogOn trigger with 30s delay can fire before tacky's own task).
-Start-ScheduledTask -TaskName 'tacky-borders' -ErrorAction SilentlyContinue
+if (Get-Process tacky-borders -ErrorAction SilentlyContinue) {
+  & schtasks.exe /run /tn tacky-borders 2>&1 | Out-Null
+}
 
 Write-Output ("tacky-rotate: {0} -> {1}" -f (Get-Date -Format 'yyyy-MM-dd'), $pick.BaseName)

@@ -12,6 +12,9 @@ window_rules:
     name: "mtalk"
     enabled: False
   - match: Process
+    name: "mwm"
+    enabled: False
+  - match: Process
     name: "zebar"
     enabled: False
   - match: Process
@@ -44,6 +47,15 @@ window_rules:
   - match: Title
     name: "LauncherSearchWindow"
     enabled: False
+  - match: Process
+    name: "AccordD64"
+    enabled: False
+  - match: Process
+    name: "RustDesk"
+    enabled: False
+  - match: Process
+    name: "1Remote"
+    enabled: False
 
 global:
   border_width: 5
@@ -51,8 +63,8 @@ global:
   border_radius: Auto
   border_z_order: AboveWindow
   follow_native_border: True
-  initialize_delay: 250
-  unminimize_delay: 200
+  initialize_delay: 50
+  unminimize_delay: 50
 
   active_color:
     colors: ["#f9a8d4", "#bef264", "#93c5fd"]
@@ -65,9 +77,6 @@ global:
       - type: Fade
         duration: 200
         easing: EaseInOutQuad
-    inactive:
-      - type: Fade
-        duration: 200
-        easing: EaseInOutQuad
+    inactive: []
     fps: 60
     enabled: True

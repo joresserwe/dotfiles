@@ -1,6 +1,8 @@
-# Called from the Hyper+C reload chain; triggers wm-reload-config itself so
+﻿# Called from the Hyper+C reload chain; triggers wm-reload-config itself so
 # reload sees the fresh file (glazewm's shell-exec is fire-and-forget, so
 # chaining reload in config.yaml would race the file write).
+
+param([switch]$NoReload)
 
 $ErrorActionPreference = 'Stop'
 
@@ -51,7 +53,7 @@ $focusBlock = for ($w = 1; $w -le $totalWs; $w++) {
     }
 }
 $moveBlock  = for ($w = 1; $w -le $totalWs; $w++) {
-    "  - commands: ['move --workspace $w', 'focus --workspace $w', *recenter]"
+    "  - commands: ['move --workspace $w', 'focus --workspace $w']"
     if ($w -le $maxBound) {
         $key = if ($w -eq 10) { '0' } else { "$w" }
         "    bindings: ['f13+shift+$key', 'lwin+shift+$key']"
@@ -91,9 +93,18 @@ $lines = Replace-Between $lines 'BEGIN_GENERATED_WS_MOVE'    'END_GENERATED_WS_M
 # Atomic write: stage to .tmp then replace (same volume, rename is atomic).
 # Write UTF-8 *without* BOM — glazewm's YAML parser treats a leading BOM as
 # a control char and refuses to load.
-$tmp = "$output.tmp"
-[System.IO.File]::WriteAllLines($tmp, $lines, $utf8NoBom)
-Move-Item -LiteralPath $tmp -Destination $output -Force
+$rendered = ($lines -join "`n") + "`n"
+$existing = if (Test-Path -LiteralPath $output) {
+    ([System.IO.File]::ReadAllText($output, $utf8NoBom)) -replace "\r\n", "`n"
+} else { $null }
 
-# Trigger reload now that the file is in place.
-& $glazewm command wm-reload-config | Out-Null
+if ($existing -ne $rendered) {
+    New-Item -ItemType Directory -Force -Path (Split-Path $output) | Out-Null
+    $tmp = "$output.tmp"
+    [System.IO.File]::WriteAllText($tmp, $rendered, $utf8NoBom)
+    Move-Item -LiteralPath $tmp -Destination $output -Force
+}
+
+if (-not $NoReload) {
+    & $glazewm command wm-reload-config | Out-Null
+}
