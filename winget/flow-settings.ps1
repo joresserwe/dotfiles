@@ -107,6 +107,16 @@ if (Test-Path -LiteralPath $themeSrc) {
             $xaml = [IO.File]::ReadAllText($xf.FullName)
             $patched = $xaml -replace '(?i)(x:Key="ThemeBlurEnabled">\s*)true(\s*<)', '${1}False${2}' `
                              -replace '(?i)(ThemeBlurEnabled=")true(")', '${1}False${2}'
+            $patched = [regex]::Replace(
+                $patched,
+                '(?is)(<Style\b[^>]*x:Key="WindowBorderStyle"[^>]*>.*?<SolidColorBrush\b[^>]*?)\bOpacity="[^"]+"\s+Color="[^"]+"([^>]*/?>)',
+                '${1}Opacity="1" Color="#18181E"${2}'
+            )
+            $patched = [regex]::Replace(
+                $patched,
+                '(?is)(<Style\b[^>]*x:Key="WindowStyle"[^>]*>.*?<SolidColorBrush\b[^>]*?)\bOpacity="[^"]+"\s+Color="[^"]+"([^>]*/?>)',
+                '${1}Color="Transparent"${2}'
+            )
             if ($patched -ne $xaml) {
                 [IO.File]::WriteAllText($xf.FullName, $patched, (New-Object System.Text.UTF8Encoding($false)))
             }
