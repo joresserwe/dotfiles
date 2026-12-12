@@ -32,6 +32,8 @@ STATE = xdg("XDG_STATE_HOME", ".local/state") / "guard"
 CONFIG = xdg("XDG_CONFIG_HOME", ".config") / "guard"
 LISTS = STATE / "lists"
 DB_PATH = STATE / "guard.db"
+WATCH_LOG = STATE / "watch.log"
+WATCH_LOG_MAX = 5 * 1024 * 1024
 ALLOW_FILE = CONFIG / "allow.txt"
 CAPTURE_LOG = Path("/var/log/dotfiles-guard/conn.log")
 CAPTURE_LABEL = "com.dotfiles.guard-capture"
@@ -536,6 +538,12 @@ class Follower:
         self.handle, self.inode, self.partial = handle, status.st_ino, b""
         return True
 
+    @property
+    def dirty(self):
+        if not self.handle:
+            return False
+        return (self.inode, self.handle.tell() - len(self.partial)) != self.saved_state
+
     def save(self):
         if self.handle:
             position = self.handle.tell() - len(self.partial)
@@ -574,8 +582,7 @@ class Follower:
 
 
 WATCH_SCHEDULES = (
-    ("canary", 10),
-    ("offset", 15),
+    ("canary", 300),
     ("capture", 60),
     ("lists", 300),
     ("health", 300),
@@ -605,6 +612,10 @@ class Watcher:
         self._kq = None
         self._kq_target = None
         self._kq_rotated = False
+        self._canary_watches = {}
+        self._canary_fds = {}
+        self._canary_watches_dirty = True
+        self._canary_event = False
         self.notified = []
         self.suppressed = 0
         self.learning_until = db_created(db) + LEARNING_SECONDS
@@ -713,37 +724,50 @@ class Watcher:
     def record(self, event):
         kind = event["kind"]
         peer = event["dst"] if event["out"] else event["src"]
-        if event["out"] and not event["proc"]:
-            proc, pid, seen = self.resolvers.get(peer, ("", 0, 0))
-            if event["ts"] - seen < RESOLVER_SECONDS:
-                event["proc"], event["pid"] = proc, pid
-        if event["out"]:
-            flow = ("out", kind, event["src"], event["pid"], event.get("path") or event["proc"], event["dst"], event["dport"])
-            if event["ts"] - self.flows.get(flow, 0) < FLOW_SECONDS:
-                return
-            self.flows[flow] = event["ts"]
-        else:
-            flow = ("in", kind, event["src"], event["sport"], event["dst"], event["dport"])
-            repeat = event["ts"] - self.flows.get(flow, 0) < FLOW_SECONDS
-            self.flows[flow] = event["ts"]
-            if repeat:
-                return
         try:
             address = ipaddress.ip_address(peer.split("%")[0])
         except ValueError:
             return
         if address.is_loopback or address.is_link_local or address.is_multicast:
             return
+        if not event["out"]:
+            flow = ("in", kind, event["src"], event["sport"], event["dst"], event["dport"])
+            repeat = event["ts"] - self.flows.get(flow, 0) < FLOW_SECONDS
+            self.flows[flow] = event["ts"]
+            if repeat:
+                return
+            path = self.resolve_path(event)
+            name = self.names.get(peer, "")
+            self.db.execute(
+                "INSERT INTO conn VALUES (?,?,?,?,?,?,?,?)",
+                (event["ts"], event["proc"], event["pid"], path, f"{kind}-in", peer, event["dport"], name),
+            )
+            return
+        if not event["proc"]:
+            proc, pid, seen = self.resolvers.get(peer, ("", 0, 0))
+            if event["ts"] - seen < RESOLVER_SECONDS:
+                event["proc"], event["pid"] = proc, pid
         path = self.resolve_path(event)
         name = self.names.get(peer, "")
-        proto = kind if event["out"] else f"{kind}-in"
-        self.db.execute(
-            "INSERT INTO conn VALUES (?,?,?,?,?,?,?,?)",
-            (event["ts"], event["proc"], event["pid"], path, proto, peer, event["dport"], name),
+        db_flow = (
+            ("out", kind, path, peer, event["dport"])
+            if path
+            else ("out-nopath", kind, event["pid"], event["proc"], peer, event["dport"])
         )
-        if not event["out"] or not address.is_global:
+        if event["ts"] - self.flows.get(db_flow, 0) >= FLOW_SECONDS:
+            self.flows[db_flow] = event["ts"]
+            self.db.execute(
+                "INSERT INTO conn VALUES (?,?,?,?,?,?,?,?)",
+                (event["ts"], event["proc"], event["pid"], path, kind, peer, event["dport"], name),
+            )
+        if not address.is_global:
             return
-        self.inspect(event, path, peer, name)
+        inspect_flow = ("inspect", event["pid"], path, peer, event["dport"]) if path else (
+            "inspect", event["pid"], event["proc"], peer, event["dport"]
+        )
+        if event["ts"] - self.flows.get(inspect_flow, 0) >= FLOW_SECONDS:
+            self.flows[inspect_flow] = event["ts"]
+            self.inspect(event, path, peer, name)
 
     def inspect_lookup(self, event, name):
         hit = self.block.domain_hit(name)
@@ -815,7 +839,10 @@ class Watcher:
             if mtime != self.canary_mtime or self.canary_manifest is None:
                 self.canary_manifest = json.loads(CANARY_MANIFEST.read_text())
                 self.canary_mtime = mtime
+                self._canary_watches_dirty = True
         except (OSError, ValueError):
+            if self.canary_manifest is not None:
+                self._canary_watches_dirty = True
             self.canary_manifest = None
             return
         for path, expected in self.canary_manifest.items():
@@ -907,51 +934,176 @@ class Watcher:
         self.pid_paths = {k: v for k, v in self.pid_paths.items() if current < v[1]}
         if len(self.names) > 50000:
             self.names = dict(list(self.names.items())[-25000:])
+        if len(self.paths) > 4096:
+            self.paths = dict(list(self.paths.items())[-2048:])
+        if len(_signatures) > 4096:
+            for key in list(_signatures)[:-2048]:
+                _signatures.pop(key, None)
+        try:
+            if WATCH_LOG.exists() and WATCH_LOG.stat().st_size > WATCH_LOG_MAX:
+                shutil.copyfile(WATCH_LOG, WATCH_LOG.with_name("watch.log.1"))
+                os.truncate(WATCH_LOG, 0)
+        except OSError:
+            pass
 
-    def _idle_timeout(self):
-        current = now()
-        timeout = min(
-            max(0.0, self.timers.get(name, 0) + interval - current)
-            for name, interval in WATCH_SCHEDULES
-        )
-        if self.pending:
-            earliest = min(e["ts"] for e in self.pending.values()) + PENDING_SECONDS - current
-            timeout = min(timeout, max(0.1, earliest))
-        return min(max(timeout, 0.05), 10.0)
+    def _use_kqueue(self):
+        return hasattr(select, "kqueue") and isinstance(self.follower, Follower)
 
-    def _wait(self, timeout):
-        if not hasattr(select, "kqueue") or not isinstance(self.follower, Follower):
-            time.sleep(min(timeout, 1.0))
-            return
-        handle = self.follower.handle
-        if handle is None:
-            time.sleep(min(timeout, 1.0))
-            return
+    def _canary_paths(self):
+        files = [Path(p) for p in self.canary_manifest] if self.canary_manifest else canary_files()
+        return [CANARY_DIR, CANARY_MANIFEST, *files]
+
+    def _close_canary_watches(self):
+        for fd, _ in self._canary_watches.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._canary_watches.clear()
+        self._canary_fds.clear()
+        self._canary_watches_dirty = True
+
+    def _sync_canary_watches(self):
         if self._kq is None:
-            self._kq = select.kqueue()
-        fd = handle.fileno()
-        target = (fd, self.follower.inode)
+            return
+        open_flags = getattr(os, "O_EVTONLY", os.O_RDONLY)
+        vnode_fflags = (
+            select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND
+            | select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_ATTRIB
+        )
+        desired = {str(path) for path in self._canary_paths()}
+        for path in list(self._canary_watches):
+            if path not in desired:
+                fd, _ = self._canary_watches.pop(path)
+                self._canary_fds.pop(fd, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         changes = []
-        if target != self._kq_target:
+        opened = []
+        for path in desired:
+            try:
+                status = os.stat(path)
+            except OSError:
+                old = self._canary_watches.pop(path, None)
+                if old is not None:
+                    self._canary_fds.pop(old[0], None)
+                    try:
+                        os.close(old[0])
+                    except OSError:
+                        pass
+                continue
+            ident = (status.st_dev, status.st_ino)
+            current = self._canary_watches.get(path)
+            if current is not None and current[1] == ident:
+                continue
+            if current is not None:
+                self._canary_watches.pop(path, None)
+                self._canary_fds.pop(current[0], None)
+                try:
+                    os.close(current[0])
+                except OSError:
+                    pass
+            try:
+                fd = os.open(path, open_flags)
+            except OSError:
+                continue
+            opened.append((path, fd, ident))
             changes.append(select.kevent(
                 fd,
                 filter=select.KQ_FILTER_VNODE,
                 flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
-                fflags=(select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND
-                        | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE | select.KQ_NOTE_ATTRIB),
+                fflags=vnode_fflags,
             ))
-            self._kq_target = target
-            self._kq_rotated = False
-        wait_for = min(timeout, 1.0) if self._kq_rotated else timeout
-        try:
-            events = self._kq.control(changes, 1, wait_for)
-        except OSError:
-            self._kq_target = None
+        if changes:
+            try:
+                self._kq.control(changes, 0, 0)
+            except OSError:
+                for _, fd, _ in opened:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                return
+            for path, fd, ident in opened:
+                self._canary_watches[path] = (fd, ident)
+                self._canary_fds[fd] = path
+        self._canary_watches_dirty = False
+
+    def _idle_timeout(self):
+        current = now()
+        canary_interval = 300 if self._use_kqueue() else 10
+        schedules = [("canary", canary_interval), *WATCH_SCHEDULES[1:]]
+        if getattr(self.follower, "dirty", True):
+            schedules.append(("offset", 15))
+        timeout = min(
+            max(0.0, self.timers.get(name, 0) + interval - current)
+            for name, interval in schedules
+        )
+        if self.pending:
+            earliest = min(e["ts"] for e in self.pending.values()) + PENDING_SECONDS - current
+            timeout = min(timeout, max(0.1, earliest))
+        return min(max(timeout, 0.05), 60.0)
+
+    def _wait(self, timeout):
+        if not self._use_kqueue():
             time.sleep(min(timeout, 1.0))
             return
+        if self._kq is None:
+            self._kq = select.kqueue()
+            self._canary_watches_dirty = True
+        if self._canary_watches_dirty:
+            self._sync_canary_watches()
+        handle = self.follower.handle
+        changes = []
+        if handle is not None:
+            fd = handle.fileno()
+            target = (fd, self.follower.inode)
+            if target != self._kq_target:
+                changes.append(select.kevent(
+                    fd,
+                    filter=select.KQ_FILTER_VNODE,
+                    flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                    fflags=(select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND
+                            | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE | select.KQ_NOTE_ATTRIB),
+                ))
+                self._kq_target = target
+                self._kq_rotated = False
+            wait_for = min(timeout, 1.0) if self._kq_rotated else timeout
+        else:
+            self._kq_target = None
+            wait_for = min(timeout, 1.0)
+        try:
+            events = self._kq.control(changes, 16, wait_for)
+        except OSError:
+            self._kq_target = None
+            self._close_canary_watches()
+            try:
+                self._kq.close()
+            except OSError:
+                pass
+            self._kq = None
+            time.sleep(min(timeout, 1.0))
+            return
+        log_fd = handle.fileno() if handle is not None else -1
         for ev in events:
-            if ev.fflags & (select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE):
-                self._kq_rotated = True
+            if ev.ident == log_fd:
+                if ev.fflags & (select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE):
+                    self._kq_rotated = True
+            elif ev.ident in self._canary_fds:
+                self._canary_event = True
+                path = self._canary_fds[ev.ident]
+                if path in (str(CANARY_DIR), str(CANARY_MANIFEST)):
+                    self._canary_watches_dirty = True
+                if ev.fflags & (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME):
+                    self._canary_fds.pop(ev.ident, None)
+                    self._canary_watches.pop(path, None)
+                    try:
+                        os.close(ev.ident)
+                    except OSError:
+                        pass
+                    self._canary_watches_dirty = True
 
     def run(self):
         last_tick = now()
@@ -966,9 +1118,15 @@ class Watcher:
                 self.db.commit()
             slept = now() - last_tick > 120
             last_tick = now()
-            if self.due("offset", 15):
+            if getattr(self.follower, "dirty", True) and self.due("offset", 15):
                 self.follower.save()
-            if self.due("canary", 10):
+            canary_interval = 300 if self._use_kqueue() else 10
+            if self._canary_event or self.due("canary", canary_interval):
+                if self._canary_event:
+                    self.timers["canary"] = now()
+                else:
+                    self._canary_watches_dirty = True
+                self._canary_event = False
                 self.check_canary()
             if self.due("lists", 300):
                 self.refresh_lists()

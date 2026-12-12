@@ -83,7 +83,7 @@ run_picker() {
                 -o initial_window_width=110c -o initial_window_height=30c \
                 -o hide_window_decorations=titlebar-only \
                 -o window_padding_width=10 \
-                -o background_opacity=0.94 -o background_blur=40 \
+                -o background_opacity=0.94 -o background_blur=0 \
                 "$@" &
             local _tpid=$!
             [ -n "$HELPER" ] && ( "$HELPER" center "$_tpid" 2>>"$LOG" || true ) &

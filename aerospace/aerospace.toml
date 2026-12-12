@@ -1,6 +1,6 @@
 config-version = 2
 start-at-login = false
-after-startup-command = ['exec-and-forget borders style=round "active_color=gradient(top_left=0xff8B5CF6,bottom_right=0xff06B6D4)" "inactive_color=0x33494d64" width=6.5']
+after-startup-command = ['exec-and-forget borders style=round "active_color=gradient(top_left=0xff8B5CF6,bottom_right=0xff06B6D4)" "inactive_color=0x00000000" width=6.5']
 
 # Normalizations
 enable-normalization-flatten-containers = true

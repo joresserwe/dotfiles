@@ -13,13 +13,18 @@ func elementAttribute(_ element: AXUIElement, _ name: String) -> AXUIElement? {
 }
 
 func find(_ root: AXUIElement, until deadline: Date, matching: (AXUIElement) -> Bool) -> AXUIElement? {
-    var remaining = [root]
-    var seen = Set<AXUIElement>()
-    while let item = remaining.popLast(), Date() < deadline {
-        guard seen.insert(item).inserted else { continue }
-        if matching(item) { return item }
-        remaining.append(contentsOf: attribute(item, "AXChildren") as? [AXUIElement] ?? [])
-    }
+    repeat {
+        var remaining = [root]
+        var seen = Set<AXUIElement>()
+        while let item = remaining.popLast() {
+            if Date() >= deadline { return nil }
+            guard seen.insert(item).inserted else { continue }
+            if matching(item) { return item }
+            remaining.append(contentsOf: attribute(item, "AXChildren") as? [AXUIElement] ?? [])
+        }
+        if Date() >= deadline { break }
+        Thread.sleep(forTimeInterval: 0.05)
+    } while Date() < deadline
     return nil
 }
 
@@ -42,9 +47,9 @@ let row = find(panel, until: deadline) { item in
 guard let row, app.isActive, elementAttribute(application, "AXFocusedWindow") == window else { exit(0) }
 if isDirectory.boolValue {
     guard let button = find(panel, until: deadline, matching: {
-              attribute($0, "AXIdentifier") as? String == "OKButton"
-          }),
-          attribute(button, "AXEnabled") as? Bool == true else { exit(0) }
+              attribute($0, "AXIdentifier") as? String == "OKButton" &&
+              attribute($0, "AXEnabled") as? Bool == true
+          }) else { exit(0) }
     AXUIElementPerformAction(button, kAXPressAction as CFString)
 } else {
     AXUIElementPerformAction(row, "AXOpen" as CFString)

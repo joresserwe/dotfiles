@@ -143,16 +143,22 @@ export PNPM_HOME="${PNPM_HOME:-$XDG_DATA_HOME/pnpm}"
 # `install -g` when it's not in PATH.
 export PATH="$PNPM_HOME/bin:$PNPM_HOME:$PATH"
 
+pnpm_global="$(pnpm list -g --depth=0 2>/dev/null || true)"
+missing_pkgs=()
 for package in yarn npm-check-updates @playwright/cli; do
-	if pnpm list -g --depth=0 2>/dev/null | grep "$package" >/dev/null; then
+	if grep -Fq "${package}@" <<<"$pnpm_global" || grep -Fq "$package " <<<"$pnpm_global"; then
 		echo "$package is already installed."
 	else
-		echo "Installing $package..."
-		# </dev/null: pnpm >=10 blocks on an interactive build-approval picker
-		# when a TTY is attached (see install.linux.sh Phase 3).
-		CI=1 pnpm install -g "$package" </dev/null
+		missing_pkgs+=("$package")
 	fi
 done
+if (( ${#missing_pkgs[@]} )); then
+	echo "Installing ${missing_pkgs[*]}..."
+	# </dev/null: pnpm >=10 blocks on an interactive build-approval picker
+	# when a TTY is attached (see install.linux.sh Phase 3).
+	CI=1 pnpm add -g "${missing_pkgs[@]}" </dev/null
+	pnpm_global="$(pnpm list -g --depth=0 2>/dev/null || true)"
+fi
 if command -v playwright-cli >/dev/null 2>&1; then
 	PLAYWRIGHT_BROWSERS_PATH="$XDG_CACHE_HOME/ms-playwright" playwright-cli install-browser chromium </dev/null
 fi
@@ -235,6 +241,9 @@ defaults write -g KeyRepeat -int 2
 defaults write -g "com.apple.swipescrolldirection" -int 0
 defaults write -g "com.apple.trackpad.scaling" -int 2
 defaults write -g AppleICUForce24HourTime -bool true
+defaults write -g NSAutomaticWindowAnimationsEnabled -bool false
+defaults write -g NSWindowResizeTime -float 0.001
+defaults write -g QLPanelAnimationDuration -float 0
 defaults write com.apple.inputmethod.Korean DeleteBy -int 1
 defaults write com.apple.inputmethod.Korean InputFormat -int 3
 defaults write com.apple.symbolichotkeys AppleSymbolicHotKeys -dict-add 60 \
@@ -255,6 +264,10 @@ defaults write com.apple.universalaccess cursorOutline \
 	'<dict><key>alpha</key><real>1</real><key>red</key><real>0.921431005</real><key>green</key><real>0.9214526415</real><key>blue</key><real>0.9214410186</real></dict>'
 
 defaults write com.apple.dock autohide -int 1
+defaults write com.apple.dock autohide-delay -float 0
+defaults write com.apple.dock autohide-time-modifier -float 0.12
+defaults write com.apple.dock launchanim -bool false
+defaults write com.apple.dock expose-animation-duration -float 0.1
 defaults write com.apple.dock tilesize -int 53
 defaults write com.apple.dock mineffect -string "scale"
 defaults write com.apple.dock "minimize-to-application" -int 1
@@ -281,6 +294,7 @@ defaults write com.apple.desktopservices DSDontWriteNetworkStores true
 
 defaults write com.apple.finder AppleShowAllFiles -bool true
 defaults write com.apple.finder FXPreferredViewStyle -string clmv
+defaults write com.apple.finder DisableAllAnimations -bool true
 defaults write com.apple.WindowManager EnableTiledWindowMargins -bool false
 defaults write com.apple.WindowManager HideDesktop -bool true
 defaults write com.apple.WindowManager EnableStandardClickToShowDesktop -bool false
@@ -301,10 +315,10 @@ done
 if ! {
 	defaults write "$hiddenbar_prefs" isAutoStart -int 1 &&
 		defaults write "$hiddenbar_prefs" isShowPreferences -int 0 &&
-		defaults write "$hiddenbar_prefs" numberOfSecondForAutoHide -int 30 &&
+		defaults write "$hiddenbar_prefs" numberOfSecondForAutoHide -int 10 &&
 		defaults write "$hiddenbar_prefs" pinnedSections -dict-add "${hiddenbar_pins[@]}"
 } 2>/dev/null && (( ${new_apps[(Ie)Hidden Bar]} )); then
-	add_manual "Hidden Bar: in Preferences, turn on launch at login, set auto-hide to 30s, and hide the icons pinned in install.sh"
+	add_manual "Hidden Bar: in Preferences, turn on launch at login, set auto-hide to 10s, and hide the icons pinned in install.sh"
 fi
 
 defaults write com.pilotmoon.scroll-reverser InvertScrollingOn -int 1
@@ -320,6 +334,8 @@ fi
 sh "$DOTFILES_PATH/runner-bar/setup.sh" install \
 	|| log_manual "runner bar: install failed; run sh \"$DOTFILES_PATH/runner-bar/setup.sh\" install"
 
+defaults write com.apple.assistant.support "Assistant Enabled" -bool false
+defaults write com.apple.Siri VoiceTriggerUserEnabled -bool false
 defaults write com.apple.Siri StatusMenuVisible -bool false
 defaults write com.apple.TextInputMenu visible -bool false
 defaults -currentHost write -globalDomain NSStatusItemSpacing -int 6
@@ -373,6 +389,7 @@ echo "Linking config files..."
 create_link "$DOTFILES_PATH/zsh/.zshenv" ~/.zshenv
 create_link "$DOTFILES_PATH/zsh/.zshenv" "$XDG_CONFIG_HOME/zsh/.zshenv"
 create_link "$DOTFILES_PATH/zsh/.zshrc" "$XDG_CONFIG_HOME/zsh/.zshrc"
+create_link "$DOTFILES_PATH/zsh/.zprofile" "$XDG_CONFIG_HOME/zsh/.zprofile"
 create_link "$DOTFILES_PATH/zsh/.aliases" "$XDG_CONFIG_HOME/zsh/.aliases"
 if [ -L "$XDG_CONFIG_HOME/zsh/zfunc" ] && [ ! -e "$XDG_CONFIG_HOME/zsh/zfunc" ]; then
 	rm "$XDG_CONFIG_HOME/zsh/zfunc"
@@ -421,13 +438,8 @@ create_link "$DOTFILES_PATH/yazi/keymap.toml" "$XDG_CONFIG_HOME/yazi/keymap.toml
 create_link "$DOTFILES_PATH/yazi/init.lua" "$XDG_CONFIG_HOME/yazi/init.lua"
 create_link "$DOTFILES_PATH/yazi/plugins/svg-code.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/svg-code.yazi/main.lua"
 create_link "$DOTFILES_PATH/yazi/plugins/gdu-size.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/gdu-size.yazi/main.lua"
-create_link "$DOTFILES_PATH/yazi/plugins/win-paste.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/win-paste.yazi/main.lua"
-create_link "$DOTFILES_PATH/yazi/plugins/win-paste.yazi/paste.ps1" "$XDG_CONFIG_HOME/yazi/plugins/win-paste.yazi/paste.ps1"
-create_link "$DOTFILES_PATH/yazi/plugins/win-copy.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/win-copy.yazi/main.lua"
-create_link "$DOTFILES_PATH/yazi/plugins/win-copy.yazi/copy.ps1" "$XDG_CONFIG_HOME/yazi/plugins/win-copy.yazi/copy.ps1"
-create_link "$DOTFILES_PATH/yazi/plugins/win-trash.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/win-trash.yazi/main.lua"
-create_link "$DOTFILES_PATH/yazi/plugins/win-trash.yazi/recycle.ps1" "$XDG_CONFIG_HOME/yazi/plugins/win-trash.yazi/recycle.ps1"
 ya_present=0
+ya_missing=()
 for pkg in \
 	boydaihungst/mediainfo \
 	ndtoan96/ouch \
@@ -443,12 +455,23 @@ for pkg in \
 	yazi-rs/flavors:catppuccin-mocha; do
 	if grep -qF "use = \"$pkg\"" "$XDG_CONFIG_HOME/yazi/package.toml" 2>/dev/null; then
 		ya_present=$((ya_present + 1))
-	elif ya pkg add "$pkg"; then
-		log_done "yazi package: $pkg"
 	else
-		log_manual "yazi package NOT installed: $pkg"
+		ya_missing+=("$pkg")
 	fi
 done
+if (( ${#ya_missing[@]} )); then
+	if ya pkg add "${ya_missing[@]}"; then
+		log_done "yazi packages: ${ya_missing[*]}"
+	else
+		for pkg in "${ya_missing[@]}"; do
+			if ya pkg add "$pkg"; then
+				log_done "yazi package: $pkg"
+			else
+				log_manual "yazi package NOT installed: $pkg"
+			fi
+		done
+	fi
+fi
 log_skip "yazi packages: $ya_present already in package.toml"
 # atuin
 create_link "$DOTFILES_PATH/atuin/config.toml" "$XDG_CONFIG_HOME/atuin/config.toml"
@@ -501,10 +524,12 @@ if [ ! -x "$HOME/.local/bin/aerospace-cycle" ] \
 	/usr/bin/swiftc -O "$DOTFILES_PATH/aerospace/cycle.swift" -o "$HOME/.local/bin/aerospace-cycle.tmp" || exit 1
 	mv -f "$HOME/.local/bin/aerospace-cycle.tmp" "$HOME/.local/bin/aerospace-cycle"
 fi
+sessions_rebuilt=0
 if [ ! -x "$HOME/.local/bin/aerospace-sessions" ] \
 	|| [ "$DOTFILES_PATH/aerospace/sessions.swift" -nt "$HOME/.local/bin/aerospace-sessions" ]; then
 	/usr/bin/swiftc -O "$DOTFILES_PATH/aerospace/sessions.swift" -o "$HOME/.local/bin/aerospace-sessions.tmp" || exit 1
 	mv -f "$HOME/.local/bin/aerospace-sessions.tmp" "$HOME/.local/bin/aerospace-sessions"
+	sessions_rebuilt=1
 fi
 sessions_label=com.dotfiles.aerospace-sessions
 sessions_plist="$HOME/Library/LaunchAgents/$sessions_label.plist"
@@ -513,7 +538,9 @@ if ! cmp -s "$DOTFILES_PATH/aerospace/$sessions_label.plist" "$sessions_plist"; 
 	install -m 644 "$DOTFILES_PATH/aerospace/$sessions_label.plist" "$sessions_plist"
 fi
 if launchctl print "gui/$(id -u)/$sessions_label" >/dev/null 2>&1; then
-	launchctl kickstart -k "gui/$(id -u)/$sessions_label"
+	if [ "$sessions_rebuilt" = 1 ]; then
+		launchctl kickstart -k "gui/$(id -u)/$sessions_label"
+	fi
 else
 	launchctl bootstrap "gui/$(id -u)" "$sessions_plist" \
 		|| log_manual "aerospace: session picker agent failed to load — re-run this script"
@@ -655,10 +682,15 @@ fi
 if app_enabled codex; then
 	echo "Installing / updating Codex CLI (standalone)..."
 	ensure_dir "$XDG_DATA_HOME/codex"
-	curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
-	if pnpm list -g --depth=0 2>/dev/null | grep -Fq '@openai/codex@'; then
+	if grep -Fq '@openai/codex@' <<<"$pnpm_global"; then
 		echo "Removing legacy pnpm Codex installation..."
 		pnpm remove -g @openai/codex
+		hash -r
+	fi
+	if command -v codex >/dev/null 2>&1 || [ -x "$HOME/.local/bin/codex" ]; then
+		echo "codex CLI already installed."
+	else
+		curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
 	fi
 
 	echo "Configuring Codex..."

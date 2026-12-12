@@ -53,5 +53,5 @@ if [ "$quiet" != "off" ]; then
   fi
 fi
 curl -fsS --max-time 15 -o /dev/null \
-  --data-urlencode "chat_id=$user_id" --data-urlencode "text=$text" "${extra[@]}" \
+  --data-urlencode "chat_id=$user_id" --data-urlencode "text=$text" ${extra[@]+"${extra[@]}"} \
   -K - <<<"url = \"https://api.telegram.org/bot$token/sendMessage\""
