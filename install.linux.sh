@@ -877,31 +877,6 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
         "$DOTFILES_PATH/claude/settings.windows.json" > "$claude_win_dir/settings.json"
     fi
     log_done "Claude Code (Windows): settings.json rendered (statusline -> $dotfiles_win_fwd/claude/statusline.cjs)"
-
-    powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command - <<'PS' >/dev/null 2>&1 || true
-$docs = [Environment]::GetFolderPath('MyDocuments')
-if (-not $docs) { exit 0 }
-$stub = @(
-  '$__dotfilesProfile = Join-Path $(if ($env:DOTFILES_WIN) { $env:DOTFILES_WIN } else { Join-Path $env:USERPROFILE ".dotfiles" }) "winget\powershell-profile.ps1"',
-  'if (Test-Path -LiteralPath $__dotfilesProfile) { . $__dotfilesProfile }'
-) -join "`r`n"
-$stub += "`r`n"
-$utf8 = New-Object System.Text.UTF8Encoding($false)
-foreach ($sub in @('WindowsPowerShell', 'PowerShell')) {
-  $dir = Join-Path $docs $sub
-  New-Item -ItemType Directory -Force -Path $dir | Out-Null
-  $prof = Join-Path $dir 'Microsoft.PowerShell_profile.ps1'
-  if (Test-Path -LiteralPath $prof) {
-    $cur = [IO.File]::ReadAllText($prof)
-    if ($cur -eq $stub) { continue }
-    if ($cur -notmatch 'winget\\powershell-profile\.ps1' -and -not (Test-Path -LiteralPath "$prof.bak")) {
-      Copy-Item -LiteralPath $prof -Destination "$prof.bak" -Force
-    }
-  }
-  [IO.File]::WriteAllText($prof, $stub, $utf8)
-}
-PS
-    log_done "Windows PowerShell & PowerShell 7: \$PROFILE -> $dotfiles_win\\winget\\powershell-profile.ps1"
   else
     log_skip "dotfiles mirror: could not resolve %USERPROFILE%"
   fi

@@ -17,6 +17,16 @@
         "opacity": 85,
         "icon": null
     },
+    "profile_patch": [
+        {
+            "guid": "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}",
+            "commandline": "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NoLogo -NoExit -ExecutionPolicy Bypass -Command $p = if ($env:DOTFILES_WIN) { $env:DOTFILES_WIN } else { Join-Path $env:USERPROFILE .dotfiles }; . (Join-Path $p winget\\powershell-profile.ps1)"
+        },
+        {
+            "guid": "{574e775e-4f2a-5b96-ac1e-a2962a402336}",
+            "commandline": "pwsh.exe -NoProfile -NoLogo -NoExit -ExecutionPolicy Bypass -Command $p = if ($env:DOTFILES_WIN) { $env:DOTFILES_WIN } else { Join-Path $env:USERPROFILE .dotfiles }; . (Join-Path $p winget\\powershell-profile.ps1)"
+        }
+    ],
     "defaults": {
         "opacity": 85,
         "background": "#000000",

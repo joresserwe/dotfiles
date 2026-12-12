@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 exe=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
 (( $# )) && exec "$exe" "$@"
-exec "$exe" -NoLogo -NoExit -Command ". (Join-Path \$(if (\$env:DOTFILES_WIN) { \$env:DOTFILES_WIN } else { Join-Path \$env:USERPROFILE '.dotfiles' }) 'winget\\powershell-profile.ps1')"
+exec "$exe" -NoProfile -NoLogo -NoExit -ExecutionPolicy Bypass -Command ". (Join-Path \$(if (\$env:DOTFILES_WIN) { \$env:DOTFILES_WIN } else { Join-Path \$env:USERPROFILE '.dotfiles' }) 'winget\\powershell-profile.ps1')"
