@@ -17,6 +17,7 @@ Runs on the stock /usr/bin/python3 (3.9), so it works before Homebrew.
 """
 
 import base64
+import concurrent.futures
 import datetime as dt
 import json
 import os
@@ -151,9 +152,10 @@ def load_plist(raw):
     return data if isinstance(data, dict) else {}
 
 
-def export(domain, current_host):
+def _export_one(domain, current_host):
     flag = ["-currentHost"] if current_host else []
     data = load_plist(run(["defaults"] + flag + ["export", domain, "-"]))
+    used_path = False
     path = os.path.join(USER_PREFS, domain + ".plist")
     if not data and not current_host and domain != "NSGlobalDomain" and os.path.isfile(path):
         try:
@@ -162,15 +164,27 @@ def export(domain, current_host):
         except OSError:
             data = {}
         if data:
-            by_path.add(domain)
-    return {k: to_jsonable(v) for k, v in data.items() if not ignored_key(k)}
+            used_path = True
+    return {k: to_jsonable(v) for k, v in data.items() if not ignored_key(k)}, used_path
+
+
+def export(domain, current_host):
+    exported, used_path = _export_one(domain, current_host)
+    if used_path:
+        by_path.add(domain)
+    return exported
 
 
 def snapshot():
-    snap = {}
-    for current_host in (False, True):
-        scope = "currentHost" if current_host else "user"
-        snap[scope] = {d: export(d, current_host) for d in domains(current_host)}
+    tasks = [(False, d) for d in domains(False)] + [(True, d) for d in domains(True)]
+    snap = {"user": {}, "currentHost": {}}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = pool.map(lambda item: _export_one(item[1], item[0]), tasks)
+        for (current_host, domain), (exported, used_path) in zip(tasks, results):
+            if used_path:
+                by_path.add(domain)
+            scope = "currentHost" if current_host else "user"
+            snap[scope][domain] = exported
     return snap
 
 

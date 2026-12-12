@@ -115,6 +115,7 @@ struct Profile: Decodable {
     }
 }
 struct SavedDisplay: Decodable {
+    let name: String?
     let isDisabled: Bool
     let lastKnownID: CGDirectDisplayID?
 }
@@ -223,31 +224,57 @@ func consoleUser() throws -> Bool {
     return owner?.uint32Value == getuid()
 }
 
+func localNeedsReconcile(closed: Bool) -> Bool {
+    if displayState.string(forKey: priorKey) != nil { return true }
+    guard !closed, let entries = try? saved("displayState", as: [SavedDisplay].self) else { return false }
+    return entries.contains {
+        $0.isDisabled && $0.name != primaryName && $0.name != secondaryName &&
+            ($0.lastKnownID.map { CGDisplayIsBuiltin($0) != 0 } == true || $0.name?.hasPrefix("Built-in") == true)
+    }
+}
+
 func watch() throws {
     var pending: DispatchWorkItem?
     var releaseAt: Date?
     var wasRemote = false
-    func schedule(_ delay: Double) {
+    var settledLocal = false
+    var lastLidClosed = lidClosed()
+    func schedule(_ delay: Double, force: Bool = false) {
+        if force { settledLocal = false }
         pending?.cancel()
         let item = DispatchWorkItem {
             do {
-                guard try consoleUser() else { return }
+                guard try consoleUser() else { settledLocal = false; return }
                 let remote = try connected()
+                let closed = lidClosed()
+                if closed != lastLidClosed {
+                    lastLidClosed = closed
+                    settledLocal = false
+                }
                 if remote {
                     wasRemote = true
+                    settledLocal = false
                     releaseAt = nil
-                } else if wasRemote && lidClosed() {
+                } else if wasRemote && closed {
                     let deadline = releaseAt ?? Date(timeIntervalSinceNow: releaseDelay)
                     releaseAt = deadline
                     if deadline.timeIntervalSinceNow > 0 { schedule(deadline.timeIntervalSinceNow); return }
+                } else if !wasRemote && settledLocal && !localNeedsReconcile(closed: closed) {
+                    return
                 }
                 // After a screen lock moves the session off the console, this process stops
                 // receiving display changes and its display list goes stale, so each pass runs
                 // in a fresh process.
                 if try run(CommandLine.arguments[0], ["reconcile", remote ? "remote" : "local"]) == "pending" {
+                    settledLocal = false
                     schedule(2)
-                } else if !remote { wasRemote = false; releaseAt = nil }
+                } else if !remote {
+                    wasRemote = false
+                    releaseAt = nil
+                    settledLocal = true
+                }
             } catch {
+                settledLocal = false
                 NSLog("RustDesk displays: %@", String(describing: error))
             }
         }
@@ -262,7 +289,7 @@ func watch() throws {
     observer.standardOutput = events
     events.fileHandleForReading.readabilityHandler = { handle in
         if handle.availableData.isEmpty { handle.readabilityHandler = nil; return }
-        DispatchQueue.main.async { schedule(0) }
+        DispatchQueue.main.async { schedule(0, force: true) }
     }
     observer.terminationHandler = { _ in exit(1) }
     try observer.run()
@@ -276,9 +303,10 @@ func watch() throws {
     stop.resume()
     let center = NSWorkspace.shared.notificationCenter
     let wake = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
-        schedule(1)
+        schedule(1, force: true)
     }
     let timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in schedule(0) }
+    timer.tolerance = 10
     withExtendedLifetime((observer, events, wake, timer, stop)) { RunLoop.main.run() }
 }
 

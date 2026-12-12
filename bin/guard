@@ -6,4 +6,16 @@ DOTFILES_PATH="${DOTFILES_PATH:-$XDG_CONFIG_HOME/.dotfiles}"
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
 export PYTHONDONTWRITEBYTECODE=1
 
+for py in /opt/homebrew/bin/python3.{20..12} /usr/local/bin/python3.{20..12}; do
+    if [ -x "$py" ]; then
+        if [ -x /opt/homebrew/bin/python3 ] && [ /opt/homebrew/bin/python3 -ef "$py" ]; then
+            exec /opt/homebrew/bin/python3 "$DOTFILES_PATH/guard/guard.py" "$@"
+        fi
+        exec "$py" "$DOTFILES_PATH/guard/guard.py" "$@"
+    fi
+done
+if [ -x /opt/homebrew/bin/python3 ] && /opt/homebrew/bin/python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 12))' 2>/dev/null; then
+    exec /opt/homebrew/bin/python3 "$DOTFILES_PATH/guard/guard.py" "$@"
+fi
+
 exec uv run --no-project --python '>=3.12' "$DOTFILES_PATH/guard/guard.py" "$@"

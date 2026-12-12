@@ -10,18 +10,22 @@
 set -uo pipefail
 
 REMIND_DAYS="${REMIND_DAYS:-30}"
-state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/defaults-diff"
-stamp="$state_dir/last-remind"
-bin_dir="$(cd "$(dirname "$(readlink "$0" || echo "$0")")" && pwd)"
+[[ "${OSTYPE:-}" == darwin* ]] || exit 0
 
-[ "$(uname -s)" = Darwin ] || exit 0
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/defaults-diff"
 [ -e "$state_dir/snapshot.json" ] || exit 0 # no baseline yet
 
+stamp="$state_dir/last-remind"
 now="$(date +%s)"
-if [ "${1:-}" != --force ] && [ -e "$stamp" ]; then
-	last="$(cat "$stamp" 2>/dev/null || echo 0)"
+if [ "${1:-}" != --force ] && [ -r "$stamp" ]; then
+	IFS= read -r last <"$stamp" 2>/dev/null || last=0
+	[[ "$last" =~ ^[0-9]+$ ]] || last=0
 	[ $((now - last)) -ge $((REMIND_DAYS * 86400)) ] || exit 0
 fi
+
+target="$(readlink "$0" 2>/dev/null || printf '%s\n' "$0")"
+[[ "$target" == */* ]] && target_dir="${target%/*}" || target_dir="."
+bin_dir="$(cd "$target_dir" && pwd)"
 
 "$bin_dir/defaults-diff" >/dev/null || exit 1
 changes="$(grep -cE '^(# )?defaults ' "$state_dir/last.txt" || true)"

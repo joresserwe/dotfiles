@@ -1,6 +1,29 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+bundle_ids() {
+  {
+    printf '%s\n' "$1"
+    if [ -d "$2/Contents" ]; then
+      find "$2/Contents" -maxdepth 6 -path '*/Contents/Info.plist' -print0 2>/dev/null \
+        | xargs -0 -n1 /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' 2>/dev/null
+    fi
+  } | grep -v '^$' | sort -u
+}
+
+preview_app() {
+  printf '%s\n\n' "$1"
+  printf 'source  %s\nsize    %s\npath    %s\n\n' "$4" "$5" "$3"
+  printf 'permissions to reset:\n'
+  bundle_ids "$2" "$3" | sed 's/^/  /'
+}
+
+if [ "${1:-}" = _preview ]; then
+  shift
+  preview_app "$@"
+  exit 0
+fi
+
 XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 DOTFILES_PATH="${DOTFILES_PATH:-$XDG_CONFIG_HOME/.dotfiles}"
@@ -46,9 +69,21 @@ need_mo() {
 }
 
 tool_line() {
-  local label="$1" kind="$2" pkg="$3" v
-  if v="$(brew list "--$kind" --versions "$pkg" 2>/dev/null)" && [ -n "$v" ]; then
-    log_done "$label ${v#"$pkg" }"
+  local label="$1" kind="$2" pkg="$3" v="" d vers=()
+  if [ "$kind" = cask ]; then
+    [ -n "${BREW_PREFIX+x}" ] || BREW_PREFIX="${HOMEBREW_PREFIX:-$(brew --prefix 2>/dev/null || true)}"
+    if [ -n "$BREW_PREFIX" ] && [ -d "$BREW_PREFIX/Caskroom/$pkg" ]; then
+      for d in "$BREW_PREFIX/Caskroom/$pkg"/*; do
+        [ -d "$d" ] && vers+=("${d##*/}")
+      done
+      [ ${#vers[@]} -gt 0 ] && v="${vers[*]}"
+    fi
+  fi
+  if [ -z "$v" ] && v="$(brew list "--$kind" --versions "$pkg" 2>/dev/null)" && [ -n "$v" ]; then
+    v="${v#"$pkg" }"
+  fi
+  if [ -n "$v" ]; then
+    log_done "$label $v"
   else
     log_skip "$label not installed"
   fi
@@ -184,12 +219,30 @@ clean_permissions() {
   done <<<"$rows"
   vendors="$(app_entries | cut -f3 | while IFS= read -r id; do vendor_of "$id"; done | sort -u)"
   unknown="$(without_app $(printf '%s\n' ${ids[@]+"${ids[@]}"} | cut -f1 | sort -u))"
+  local candidates=() seen_ids="" query="" found_paths="" present="" p
   for part in ${ids[@]+"${ids[@]}"}; do
     id="${part%%$'\t'*}"
     grep -qxF "$id" <<<"$unknown" || continue
     grep -qxF "$(vendor_of "$id")" <<<"$vendors" && continue
-    [ -z "$(mdfind "kMDItemCFBundleIdentifier == '$id'" 2>/dev/null | head -1)" ] || continue
-    gone+=("$part")
+    candidates+=("$part")
+    if ! grep -qxF "$id" <<<"$seen_ids"; then
+      seen_ids+="$id"$'\n'
+      query+="${query:+ || }kMDItemCFBundleIdentifier == '${id//\'/\\\'}'"
+    fi
+  done
+  if [ -n "$query" ]; then
+    found_paths="$(mdfind "$query" 2>/dev/null || true)"
+    if [ -n "$found_paths" ]; then
+      present="$(while IFS= read -r p; do [ -n "$p" ] && printf '%s\0' "$p"; done <<<"$found_paths" \
+        | xargs -0 mdls -name kMDItemCFBundleIdentifier 2>/dev/null \
+        | sed -n 's/^kMDItemCFBundleIdentifier = "\(.*\)"$/\1/p' | sort -u)"
+    fi
+  fi
+  for part in ${candidates[@]+"${candidates[@]}"}; do
+    id="${part%%$'\t'*}"
+    if [ -z "$present" ] || ! grep -qxF "$id" <<<"$present"; then
+      gone+=("$part")
+    fi
   done
   if [ ${#gone[@]} -eq 0 ] && [ ${#paths[@]} -eq 0 ]; then
     log_skip "none"
@@ -226,16 +279,6 @@ cmd_clean() {
 app_entries() {
   mo uninstall --list 2>/dev/null \
     | jq -r '.[] | [.uninstall_name, .name, .bundle_id, .path, .source, .size] | @tsv'
-}
-
-bundle_ids() {
-  {
-    printf '%s\n' "$1"
-    if [ -d "$2/Contents" ]; then
-      find "$2/Contents" -maxdepth 6 -path '*/Contents/Info.plist' -print0 2>/dev/null \
-        | xargs -0 -n1 /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' 2>/dev/null
-    fi
-  } | grep -v '^$' | sort -u
 }
 
 ask() {
@@ -302,13 +345,6 @@ cmd_uninstall() {
     log_done "permissions reset"
   fi
   exec mo uninstall ${flags[@]+"${flags[@]}"} "${targets[@]}"
-}
-
-preview_app() {
-  printf '%s\n\n' "$1"
-  printf 'source  %s\nsize    %s\npath    %s\n\n' "$4" "$5" "$3"
-  printf 'permissions to reset:\n'
-  bundle_ids "$2" "$3" | sed 's/^/  /'
 }
 
 cmd="${1:-status}"

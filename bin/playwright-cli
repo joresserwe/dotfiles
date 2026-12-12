@@ -29,12 +29,14 @@ for arg in "$@"; do
   case "$arg" in
     -*) ;;
     open|attach)
-      find "$default_out_dir" -mindepth 1 -mtime +3 -delete 2>/dev/null || true
-      if [ -d "$PLAYWRIGHT_BROWSERS_PATH/daemon" ]; then
-        find "$PLAYWRIGHT_BROWSERS_PATH/daemon" -type f -name '*.err' -mtime +3 -delete 2>/dev/null || true
-      fi
-      find "${TMPDIR:-/tmp}" -maxdepth 1 -user "${USER:-$(id -un)}" \
-        \( -name 'playwright*' -o -name 'pw-*' \) -mtime +1 -exec rm -rf {} + 2>/dev/null || true
+      (
+        find "$default_out_dir" -mindepth 1 -mtime +3 -delete || true
+        if [ -d "$PLAYWRIGHT_BROWSERS_PATH/daemon" ]; then
+          find "$PLAYWRIGHT_BROWSERS_PATH/daemon" -type f -name '*.err' -mtime +3 -delete || true
+        fi
+        find "${TMPDIR:-/tmp}" -maxdepth 1 -user "${USER:-$(id -un)}" \
+          \( -name 'playwright*' -o -name 'pw-*' \) -mtime +1 -exec rm -rf {} + || true
+      ) </dev/null >/dev/null 2>&1 &
       break
       ;;
     *) break ;;

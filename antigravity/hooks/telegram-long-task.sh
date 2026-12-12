@@ -13,23 +13,26 @@ finish() {
 }
 
 [ -z "${TG_BOT_INTERNAL:-}" ] || finish
-conv_id="$(jq -r '.conversationId // empty' <<<"$input" 2>/dev/null)"
-[ -n "$conv_id" ] || finish
-
 dir="${XDG_STATE_HOME:-$HOME/.local/state}/agy-long-task"
-mkdir -p "$dir"
-mark="$dir/$conv_id"
 
 case "$mode" in
   start)
-    inv_num="$(jq -r '.invocationNum // 0' <<<"$input" 2>/dev/null)"
-    if [ "${inv_num:-0}" = "0" ]; then
+    IFS=$'\t' read -r inv_num conv_id < <(
+      jq -r '[(if (.invocationNum // "") == "" then "0" else (.invocationNum | tostring) end), (.conversationId // "")] | @tsv' <<<"$input" 2>/dev/null
+    ) || true
+    if [ "${inv_num:-0}" = "0" ] && [ -n "${conv_id:-}" ]; then
+      mkdir -p "$dir"
+      mark="$dir/$conv_id"
       date +%s >"$mark"
     fi
     ;;
   stop)
+    conv_id="$(jq -r '.conversationId // empty' <<<"$input" 2>/dev/null)"
+    [ -n "$conv_id" ] || finish
+    mark="$dir/$conv_id"
     [ -f "$mark" ] || finish
-    started="$(cat "$mark" 2>/dev/null || echo 0)"
+    IFS= read -r started <"$mark" 2>/dev/null || started=0
+    [[ "$started" =~ ^[0-9]+$ ]] || started=0
     rm -f "$mark"
     elapsed=$(( $(date +%s) - started ))
     [ "$elapsed" -ge "${AGY_NOTIFY_AFTER_SECONDS:-180}" ] || finish

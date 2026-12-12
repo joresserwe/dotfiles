@@ -4,10 +4,6 @@ import os
 import re
 from pathlib import Path
 
-from AppKit import (
-    NSBitmapImageRep, NSImage, NSPasteboard, NSPasteboardTypeString, NSPNGFileType, NSURL,
-)
-
 HOME = Path.home()
 INBOX = HOME / "Documents/telegram-inbox"
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "telegram-bot/config.json"
@@ -102,6 +98,10 @@ async def share_path(run, path):
 
 
 def clipboard():
+    from AppKit import (
+        NSBitmapImageRep, NSImage, NSPasteboard, NSPasteboardTypeString, NSPNGFileType, NSURL,
+    )
+
     board = NSPasteboard.generalPasteboard()
     if "org.nspasteboard.ConcealedType" in (board.types() or []):
         raise ValueError("보호된 클립보드 항목이에요")

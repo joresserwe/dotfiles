@@ -273,17 +273,18 @@ def human_duration(seconds: float) -> str:
 
 
 def collect_status() -> dict:
-    disks = []
-    for part in psutil.disk_partitions(all=False):
-        if "fixed" not in part.opts:
-            continue
-        try:
-            usage = psutil.disk_usage(part.mountpoint)
-        except OSError:
-            continue
-        disks.append((part.mountpoint.rstrip("\\"), usage))
     if MAC:
         disks = [("/", psutil.disk_usage("/"))]
+    else:
+        disks = []
+        for part in psutil.disk_partitions(all=False):
+            if "fixed" not in part.opts:
+                continue
+            try:
+                usage = psutil.disk_usage(part.mountpoint)
+            except OSError:
+                continue
+            disks.append((part.mountpoint.rstrip("\\"), usage))
     return {
         "cpu": psutil.cpu_percent(interval=0.7),
         "mem": psutil.virtual_memory(),

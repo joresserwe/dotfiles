@@ -437,14 +437,26 @@ def claude_session(info: dict, base_dir: Path, terms: dict[int, dict], mail_pid:
     }
 
 
-def claude_sessions(procs: dict[int, dict], terms: dict[int, dict], mail_pid: dict[int, dict], mail_native: dict[str, dict]) -> list[dict]:
+def claude_sessions(
+    procs: dict[int, dict],
+    terms: dict[int, dict],
+    mail_pid: dict[int, dict],
+    mail_native: dict[str, dict],
+    *,
+    only_pid: int | None = None,
+) -> list[dict]:
     out = []
     seen_pids = set()
     for base in claude_dirs():
         sess_dir = base / "sessions"
         if not sess_dir.is_dir():
             continue
-        for f in sess_dir.glob("*.json"):
+        files = (
+            [sess_dir / f"{only_pid}.json"]
+            if only_pid is not None and (sess_dir / f"{only_pid}.json").is_file()
+            else sess_dir.glob("*.json")
+        )
+        for f in files:
             try:
                 info = json.loads(f.read_text())
             except (OSError, ValueError):
@@ -452,7 +464,7 @@ def claude_sessions(procs: dict[int, dict], terms: dict[int, dict], mail_pid: di
             if info.get("kind") != "interactive" or info.get("entrypoint", "cli") != "cli":
                 continue
             pid = int(info.get("pid") or 0)
-            if pid in seen_pids or not live_claude(info, procs):
+            if (only_pid is not None and pid != only_pid) or pid in seen_pids or not live_claude(info, procs):
                 continue
             seen_pids.add(pid)
             out.append(claude_session(info, base, terms, mail_pid, mail_native))
@@ -535,18 +547,26 @@ def build_codex_session(
     *,
     cwd: str = "",
     started: float = 0.0,
+    names: dict[str, str] | None = None,
 ) -> dict:
     raw_cwd = cwd or proc_cwd(pid, (terms.get(pid) or {}).get("cwd", ""))
     started = started or proc_start_epoch(pid)
     term = terms.get(pid)
     thread = "-".join(rollout.stem.split("-")[-5:]) if rollout is not None else ""
     mail = mail_pid.get(pid) or (mail_native.get(thread) if thread else None) or {}
+    if mail.get("name"):
+        sess_name = mail["name"]
+    elif rollout is None:
+        sess_name = f"PID {pid}"
+    else:
+        t_names = thread_names(cdir) if names is None else names
+        sess_name = t_names.get(thread) or thread[:8]
     s = {
         "id": mail.get("session_id") or f"codex-{pid}",
         "pid": pid,
         "native_id": thread,
         "tool": "codex",
-        "name": mail.get("name") or (f"PID {pid}" if rollout is None else (thread_names(cdir).get(thread) or thread[:8])),
+        "name": sess_name,
         "cwd": display_path(raw_cwd),
         "raw_cwd": raw_cwd,
         "status": "running" if rollout is None else "idle",
@@ -630,6 +650,7 @@ def codex_sessions(procs: dict[int, dict], terms: dict[int, dict], mail_pid: dic
         except sqlite3.Error:
             db = None
     seen_rollouts = set()
+    names: dict[str, str] | None = None
     out = []
     try:
         for pid, argv in candidates:
@@ -646,7 +667,9 @@ def codex_sessions(procs: dict[int, dict], terms: dict[int, dict], mail_pid: dic
                 if rollout in seen_rollouts:
                     continue
                 seen_rollouts.add(rollout)
-            out.append(build_codex_session(pid, rollout, cdir, terms, mail_pid, mail_native, cwd=cwd, started=started))
+                if names is None:
+                    names = thread_names(cdir)
+            out.append(build_codex_session(pid, rollout, cdir, terms, mail_pid, mail_native, cwd=cwd, started=started, names=names))
     finally:
         if db is not None:
             db.close()
@@ -952,8 +975,58 @@ def cmd_wake(target: str) -> int:
     return 0
 
 
+def _target_hint(raw: str, mail_pid: dict[int, dict], mail_native: dict[str, dict]) -> tuple[str | None, int | None]:
+    for item in (*mail_pid.values(), *mail_native.values()):
+        if raw in (item.get("session_id"), item.get("native_id")):
+            pid = int(item.get("pid") or 0)
+            tool = str(item.get("agent") or "")
+            if pid > 0 and tool in ("claude", "codex", "agy"):
+                return tool, pid
+    m = re.fullmatch(r"(claude|codex|agy)-(\d+)", raw)
+    if m:
+        return m.group(1), int(m.group(2))
+    if raw.isdigit():
+        return None, int(raw)
+    return None, None
+
+
+def get_session(target: str) -> dict | None:
+    raw = (target or "").strip()
+    if not raw:
+        return None
+    procs, children = process_table()
+    mail_pid, mail_native = mail_registry()
+    tool, pid = _target_hint(raw, mail_pid, mail_native)
+    terms: dict[int, dict] | None = None
+    if pid is not None and pid in procs:
+        terms = terminal_map(children)
+        sub_procs = {pid: procs[pid]}
+        found = []
+        if tool in (None, "claude"):
+            found.extend(claude_sessions(procs, terms, mail_pid, mail_native, only_pid=pid))
+        if tool in (None, "codex"):
+            found.extend(codex_sessions(sub_procs, terms, mail_pid, mail_native))
+        if tool in (None, "agy"):
+            found.extend(agy_sessions(sub_procs, terms, mail_pid))
+        exact = [
+            s for s in found
+            if raw == s["id"] or (s["native_id"] and raw == s["native_id"]) or raw == str(s["pid"])
+        ]
+        if exact:
+            return resolve_session(exact, raw)
+    if terms is None:
+        terms = terminal_map(children)
+    sessions = (
+        claude_sessions(procs, terms, mail_pid, mail_native)
+        + codex_sessions(procs, terms, mail_pid, mail_native)
+        + agy_sessions(procs, terms, mail_pid)
+    )
+    sessions.sort(key=lambda s: s["since"], reverse=True)
+    return resolve_session(sessions, raw)
+
+
 def cmd_get(target: str) -> int:
-    s = resolve_session(all_sessions(), target)
+    s = get_session(target)
     if s is None:
         print(json.dumps({"ok": False, "error": f"세션을 못 찾았어요: {target}"}, ensure_ascii=False))
         return 1

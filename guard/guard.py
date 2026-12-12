@@ -1,4 +1,5 @@
 import argparse
+import array
 import ctypes
 import hashlib
 import ipaddress
@@ -6,7 +7,9 @@ import json
 import os
 import plistlib
 import re
+import select
 import shutil
+import socket
 import sqlite3
 import statistics
 import subprocess
@@ -14,7 +17,7 @@ import sys
 import threading
 import time
 import urllib.request
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 HOME = Path.home()
@@ -61,6 +64,7 @@ NOTIFY_WINDOW = 600
 PENDING_SECONDS = 3
 RESOLVER_SECONDS = 10
 FLOW_SECONDS = 60
+PID_PATH_TTL = 10
 NOTIFY_LIMIT = 5
 
 COOLDOWN = {
@@ -277,10 +281,29 @@ def lists_age():
     return max(ages) if len(ages) >= len(SOURCES) else None
 
 
+def _blob_contains(blob, needle):
+    lo, hi = 0, len(blob) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        start = blob.rfind(b"\n", lo, mid + 1) + 1
+        end = blob.find(b"\n", start, hi + 1)
+        entry = blob[start:end]
+        if entry == needle:
+            return True
+        if entry < needle:
+            lo = end
+        else:
+            hi = start - 1
+    return False
+
+
 class Blocklist:
     def __init__(self):
         self.ips = {}
-        self.starts = []
+        self.ips6 = {}
+        self.starts = array.array("I")
+        self.ends = array.array("I")
+        self.range_sources = ()
         self.ranges = []
         self.domains = {}
         self.allow = set()
@@ -293,22 +316,36 @@ class Blocklist:
 
     def load(self):
         self.loaded = now()
-        ips, ranges, domains = {}, [], {}
+        ips, ips6, ranges, domains = {}, {}, [], {}
         for name, (kind, _) in SOURCES.items():
             path = LISTS / f"{name}.txt"
             if not path.exists():
                 continue
-            for entry in path.read_text().split():
-                if kind == "ip":
-                    ips.setdefault(entry, name)
-                elif kind == "cidr":
+            if kind == "ip":
+                packed4 = []
+                for entry in path.read_text().split():
+                    if ":" in entry:
+                        ips6.setdefault(entry, name)
+                    else:
+                        try:
+                            packed4.append(int.from_bytes(socket.inet_pton(socket.AF_INET, entry), "big"))
+                        except OSError:
+                            continue
+                if packed4:
+                    ips[name] = array.array("I", sorted(set(packed4)))
+            elif kind == "cidr":
+                for entry in path.read_text().split():
                     network = ipaddress.ip_network(entry)
                     ranges.append((int(network.network_address), int(network.broadcast_address), name))
-                else:
-                    domains.setdefault(entry, name)
+            else:
+                entries = sorted(set(path.read_bytes().split()))
+                if entries:
+                    domains[name] = b"\n" + b"\n".join(entries) + b"\n"
         ranges.sort()
-        self.ips, self.ranges, self.domains = ips, ranges, domains
-        self.starts = [r[0] for r in ranges]
+        self.ips, self.ips6, self.ranges, self.domains = ips, ips6, ranges, domains
+        self.starts = array.array("I", (r[0] for r in ranges))
+        self.ends = array.array("I", (r[1] for r in ranges))
+        self.range_sources = tuple(r[2] for r in ranges)
         allow = set()
         if ALLOW_FILE.exists():
             allow = {
@@ -330,22 +367,31 @@ class Blocklist:
         return False
 
     def ip_hit(self, address):
-        if address in self.ips:
-            return self.ips[address]
-        if ":" in address or not self.ranges:
+        if ":" in address:
+            return self.ips6.get(address)
+        try:
+            value = int.from_bytes(socket.inet_pton(socket.AF_INET, address), "big")
+        except OSError:
             return None
-        value = int(ipaddress.ip_address(address))
+        for name, values in self.ips.items():
+            index = bisect_left(values, value)
+            if index < len(values) and values[index] == value:
+                return name
+        if not self.starts:
+            return None
         index = bisect_right(self.starts, value) - 1
-        if index >= 0 and self.ranges[index][1] >= value:
-            return self.ranges[index][2]
+        if index >= 0 and self.ends[index] >= value:
+            return self.range_sources[index]
         return None
 
     def domain_hit(self, name):
         labels = name.lower().rstrip(".").split(".")
         for index in range(len(labels) - 1):
             candidate = ".".join(labels[index:])
-            if candidate in self.domains:
-                return self.domains[candidate], candidate
+            encoded = candidate.encode("utf-8")
+            for source, blob in self.domains.items():
+                if _blob_contains(blob, encoded):
+                    return source, candidate
         return None
 
 
@@ -467,6 +513,7 @@ class Follower:
         self.inode = 0
         self.partial = b""
         self.last_data = now()
+        self.saved_state = None
 
     def _open(self):
         try:
@@ -480,15 +527,22 @@ class Follower:
             saved = None
         if saved is None:
             handle.seek(0, os.SEEK_END)
+            self.saved_state = None
         elif saved.get("inode") == status.st_ino and saved.get("pos", 0) <= status.st_size:
             handle.seek(saved["pos"])
+            self.saved_state = (saved["inode"], saved["pos"])
+        else:
+            self.saved_state = (saved.get("inode"), saved.get("pos"))
         self.handle, self.inode, self.partial = handle, status.st_ino, b""
         return True
 
     def save(self):
         if self.handle:
             position = self.handle.tell() - len(self.partial)
-            self.state_path.write_text(json.dumps({"inode": self.inode, "pos": position}))
+            state = (self.inode, position)
+            if state != self.saved_state:
+                self.state_path.write_text(json.dumps({"inode": self.inode, "pos": position}))
+                self.saved_state = state
 
     def read(self, limit=5000):
         if not self.handle and not self._open():
@@ -510,10 +564,26 @@ class Follower:
             if os.stat(self.path).st_ino != self.inode:
                 self.handle.close()
                 self.handle = None
-                self.state_path.write_text(json.dumps({"inode": 0, "pos": 0}))
+                if self.saved_state != (0, 0):
+                    self.state_path.write_text(json.dumps({"inode": 0, "pos": 0}))
+                    self.saved_state = (0, 0)
+                return self.read(limit)
         except OSError:
             pass
         return lines
+
+
+WATCH_SCHEDULES = (
+    ("canary", 10),
+    ("offset", 15),
+    ("capture", 60),
+    ("lists", 300),
+    ("health", 300),
+    ("digest", 600),
+    ("beacon", 900),
+    ("startup", 1800),
+    ("prune", 3600),
+)
 
 
 class Watcher:
@@ -528,6 +598,13 @@ class Watcher:
         self.pending = {}
         self.flows = {}
         self.paths = {}
+        self.pid_paths = {}
+        self.binaries = {path for (path,) in db.execute("SELECT path FROM binary")}
+        self.canary_mtime = None
+        self.canary_manifest = None
+        self._kq = None
+        self._kq_target = None
+        self._kq_rotated = False
         self.notified = []
         self.suppressed = 0
         self.learning_until = db_created(db) + LEARNING_SECONDS
@@ -586,11 +663,20 @@ class Watcher:
             print(f"{stamp(now())} telegram notification failed: {sent.stderr.strip()}", flush=True)
 
     def resolve_path(self, event):
-        path = pid_path(event["pid"])
-        if path:
-            self.paths[event["proc"]] = path
-            return path
-        return self.paths.get(event["proc"], "")
+        pid, proc = event["pid"], event["proc"]
+        if pid > 0:
+            current = now()
+            cached = self.pid_paths.get((pid, proc))
+            if cached and current < cached[1]:
+                return cached[0]
+            path = pid_path(pid)
+            if path:
+                if len(self.pid_paths) > 4096:
+                    self.pid_paths = {k: v for k, v in self.pid_paths.items() if current < v[1]}
+                self.pid_paths[(pid, proc)] = (path, current + PID_PATH_TTL)
+                self.paths[proc] = path
+                return path
+        return self.paths.get(proc, "")
 
     def handle(self, event):
         kind = event["kind"]
@@ -626,16 +712,22 @@ class Watcher:
 
     def record(self, event):
         kind = event["kind"]
-        flow = (kind, event["src"], event["sport"], event["dst"], event["dport"])
-        repeat = event["ts"] - self.flows.get(flow, 0) < FLOW_SECONDS
-        self.flows[flow] = event["ts"]
-        if repeat:
-            return
         peer = event["dst"] if event["out"] else event["src"]
         if event["out"] and not event["proc"]:
             proc, pid, seen = self.resolvers.get(peer, ("", 0, 0))
             if event["ts"] - seen < RESOLVER_SECONDS:
                 event["proc"], event["pid"] = proc, pid
+        if event["out"]:
+            flow = ("out", kind, event["src"], event["pid"], event.get("path") or event["proc"], event["dst"], event["dport"])
+            if event["ts"] - self.flows.get(flow, 0) < FLOW_SECONDS:
+                return
+            self.flows[flow] = event["ts"]
+        else:
+            flow = ("in", kind, event["src"], event["sport"], event["dst"], event["dport"])
+            repeat = event["ts"] - self.flows.get(flow, 0) < FLOW_SECONDS
+            self.flows[flow] = event["ts"]
+            if repeat:
+                return
         try:
             address = ipaddress.ip_address(peer.split("%")[0])
         except ValueError:
@@ -687,9 +779,10 @@ class Watcher:
             self.alert(sev, "blocklist", f"{who}|{matched}",
                        f"listed destination ({listed}): {base}" + (f" | parents: {chain}" if chain else ""))
 
-        if not path or sig in TRUSTED_SIGS:
+        if not path or sig in TRUSTED_SIGS or path in self.binaries:
             return
         known = self.db.execute("SELECT 1 FROM binary WHERE path=?", (path,)).fetchone()
+        self.binaries.add(path)
         if known:
             return
         self.db.execute("INSERT OR IGNORE INTO binary VALUES (?,?,?,?)", (path, now(), sig, detail))
@@ -718,10 +811,14 @@ class Watcher:
 
     def check_canary(self):
         try:
-            manifest = json.loads(CANARY_MANIFEST.read_text())
+            mtime = CANARY_MANIFEST.stat().st_mtime_ns
+            if mtime != self.canary_mtime or self.canary_manifest is None:
+                self.canary_manifest = json.loads(CANARY_MANIFEST.read_text())
+                self.canary_mtime = mtime
         except (OSError, ValueError):
+            self.canary_manifest = None
             return
-        for path, expected in manifest.items():
+        for path, expected in self.canary_manifest.items():
             try:
                 status = os.stat(path)
                 current = [status.st_size, status.st_mtime_ns, status.st_ino]
@@ -799,15 +896,62 @@ class Watcher:
             threading.Thread(target=update_lists, kwargs={"quiet": True}, daemon=True).start()
 
     def prune(self):
-        self.db.execute("DELETE FROM conn WHERE ts<?", (now() - CONN_RETENTION,))
-        self.db.execute("DELETE FROM alert WHERE ts<?", (now() - ALERT_RETENTION,))
+        current = now()
+        self.db.execute("DELETE FROM conn WHERE ts<?", (current - CONN_RETENTION,))
+        self.db.execute("DELETE FROM alert WHERE ts<?", (current - ALERT_RETENTION,))
         self.db.commit()
-        cutoff = now() - 60
+        cutoff = current - 60
         self.queries = {k: v for k, v in self.queries.items() if v[1] > cutoff}
         self.resolvers = {k: v for k, v in self.resolvers.items() if v[2] > cutoff}
         self.flows = {k: v for k, v in self.flows.items() if v > cutoff}
+        self.pid_paths = {k: v for k, v in self.pid_paths.items() if current < v[1]}
         if len(self.names) > 50000:
             self.names = dict(list(self.names.items())[-25000:])
+
+    def _idle_timeout(self):
+        current = now()
+        timeout = min(
+            max(0.0, self.timers.get(name, 0) + interval - current)
+            for name, interval in WATCH_SCHEDULES
+        )
+        if self.pending:
+            earliest = min(e["ts"] for e in self.pending.values()) + PENDING_SECONDS - current
+            timeout = min(timeout, max(0.1, earliest))
+        return min(max(timeout, 0.05), 10.0)
+
+    def _wait(self, timeout):
+        if not hasattr(select, "kqueue") or not isinstance(self.follower, Follower):
+            time.sleep(min(timeout, 1.0))
+            return
+        handle = self.follower.handle
+        if handle is None:
+            time.sleep(min(timeout, 1.0))
+            return
+        if self._kq is None:
+            self._kq = select.kqueue()
+        fd = handle.fileno()
+        target = (fd, self.follower.inode)
+        changes = []
+        if target != self._kq_target:
+            changes.append(select.kevent(
+                fd,
+                filter=select.KQ_FILTER_VNODE,
+                flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                fflags=(select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND
+                        | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE | select.KQ_NOTE_ATTRIB),
+            ))
+            self._kq_target = target
+            self._kq_rotated = False
+        wait_for = min(timeout, 1.0) if self._kq_rotated else timeout
+        try:
+            events = self._kq.control(changes, 1, wait_for)
+        except OSError:
+            self._kq_target = None
+            time.sleep(min(timeout, 1.0))
+            return
+        for ev in events:
+            if ev.fflags & (select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE):
+                self._kq_rotated = True
 
     def run(self):
         last_tick = now()
@@ -818,7 +962,7 @@ class Watcher:
                 if event:
                     self.handle(event)
             self.flush_pending()
-            if lines:
+            if lines or self.db.in_transaction:
                 self.db.commit()
             slept = now() - last_tick > 120
             last_tick = now()
@@ -843,8 +987,8 @@ class Watcher:
                 self.check_beacons()
             if self.due("prune", 3600):
                 self.prune()
-            if not lines:
-                time.sleep(1)
+            if not lines and not self.inbox:
+                self._wait(self._idle_timeout())
 
 
 def find_beacons(db, window):
@@ -1178,21 +1322,79 @@ def cmd_report(args):
     return 0
 
 
+_digests = {}
+_git_clean_repos = {}
+GIT_CACHE_TTL = 5.0
+
+
 def file_digest(path):
+    p = Path(path)
     try:
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+        status = p.stat()
+        key = (str(p), status.st_mtime_ns, status.st_size)
+        if key in _digests:
+            return _digests[key]
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
     except OSError:
         return None
+    if len(_digests) > 4096:
+        _digests.clear()
+    _digests[key] = digest
+    return digest
 
 
 SCRIPT_SUFFIXES = {".sh", ".py", ".js", ".mjs", ".ts", ".rb", ".pl", ".lua", ".applescript", ".scpt"}
 
 
+def _find_git_root(path):
+    for folder in (path.parent, *path.parents):
+        if (folder / ".git").exists():
+            return folder
+    return None
+
+
+def _repo_clean_files(top):
+    current = now()
+    cached = _git_clean_repos.get(top)
+    if cached and current < cached[0]:
+        return cached[1]
+    ls = run(["git", "-C", str(top), "ls-files", "-z"])
+    st = (
+        run(["git", "-C", str(top), "status", "--porcelain=v1", "-z", "-uno", "--no-renames"])
+        if ls.returncode == 0 else None
+    )
+    if ls.returncode != 0 or st is None or st.returncode != 0:
+        clean = frozenset()
+    else:
+        tracked = {entry for entry in ls.stdout.split("\0") if entry}
+        dirty = set()
+        tokens = iter(st.stdout.split("\0"))
+        for token in tokens:
+            if len(token) > 3:
+                dirty.add(token[3:])
+                if token[0] in "RC" or token[1] in "RC":
+                    dirty.add(next(tokens, ""))
+        clean = frozenset(tracked - dirty)
+    _git_clean_repos[top] = (current + GIT_CACHE_TTL, clean)
+    return clean
+
+
 def git_clean(path):
-    top = run(["git", "-C", str(path.parent), "rev-parse", "--show-toplevel"]).stdout.strip()
-    if not top or run(["git", "-C", top, "ls-files", "--error-unmatch", "--", str(path)]).returncode != 0:
+    try:
+        real = Path(path).resolve(strict=True)
+    except OSError:
         return False
-    return not run(["git", "-C", top, "status", "--porcelain", "--", str(path)]).stdout.strip()
+    if ".git" in real.parts:
+        return False
+    root = _find_git_root(real)
+    if root is None:
+        return False
+    try:
+        top = root.resolve(strict=True)
+        rel = real.relative_to(top).as_posix()
+    except (OSError, ValueError):
+        return False
+    return rel in _repo_clean_files(top)
 
 
 def content_mark(path):
@@ -1272,6 +1474,7 @@ def launch_items():
 
 
 def persistence_snapshot():
+    _git_clean_repos.clear()
     snapshot = {f"launch:{k}": v for k, v in launch_items().items()}
     helpers = Path("/Library/PrivilegedHelperTools")
     if helpers.is_dir():

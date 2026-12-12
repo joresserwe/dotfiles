@@ -4,7 +4,7 @@
 <dict>
     <key>Label</key><string>com.dotfiles.guard</string>
     <key>ProgramArguments</key>
-    <array><string>/bin/sh</string><string>-c</string><string>mkdir -p "$HOME/.local/state/guard" &amp;&amp; exec "$HOME/.local/bin/guard" watch >>"$HOME/.local/state/guard/watch.log" 2>&amp;1</string></array>
+    <array><string>/bin/sh</string><string>-c</string><string>mkdir -p "$HOME/.local/state/guard" &amp;&amp; export PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 &amp;&amp; if python3 -c "import sys; raise SystemExit(sys.version_info &lt; (3, 12))" 2>/dev/null; then set -- python3; else set -- uv run --no-project --python "&gt;=3.12"; fi &amp;&amp; exec "$@" "$HOME/.config/.dotfiles/guard/guard.py" watch >>"$HOME/.local/state/guard/watch.log" 2>&amp;1</string></array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>30</integer>

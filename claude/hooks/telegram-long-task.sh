@@ -7,23 +7,26 @@ session="$(jq -r '.session_id // empty' <<<"$input" 2>/dev/null)"
 [ -n "$session" ] || exit 0
 
 dir="${XDG_STATE_HOME:-$HOME/.local/state}/claude-long-task"
-mkdir -p "$dir"
 mark="$dir/$session"
 
 case "$mode" in
   start)
+    mkdir -p "$dir"
     date +%s >"$mark"
     ;;
   stop)
     [ -f "$mark" ] || exit 0
-    started="$(cat "$mark")"
+    IFS= read -r started <"$mark" 2>/dev/null || started=0
+    [[ "$started" =~ ^[0-9]+$ ]] || started=0
     rm -f "$mark"
     elapsed=$(( $(date +%s) - started ))
     [ "$elapsed" -ge "${CLAUDE_NOTIFY_AFTER_SECONDS:-180}" ] || exit 0
 
     dotfiles="${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}"
-    cwd="$(jq -r '.cwd // empty' <<<"$input")"
-    transcript="$(jq -r '.transcript_path // empty' <<<"$input")"
+    {
+      IFS= read -r cwd
+      IFS= read -r transcript
+    } < <(jq -r '(.cwd // ""), (.transcript_path // "")' <<<"$input" 2>/dev/null) || true
     mail_sid="$(python3 "$dotfiles/bin/agent-mail" whoami --agent claude --cwd "${cwd:-$PWD}" --native-id "$session" 2>/dev/null | jq -r '.session.session_id // empty' 2>/dev/null || true)"
     [ -n "$mail_sid" ] || mail_sid="$session"
     summary=

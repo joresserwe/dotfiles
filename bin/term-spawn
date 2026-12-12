@@ -8,7 +8,7 @@ dir="${1:-$PWD}"
 
 if [ -n "${TMUX:-}" ]; then
   exec tmux new-window -c "$dir"
-elif [ "$(uname -s)" = "Darwin" ] && [ -n "${KITTY_WINDOW_ID:-}" ] && command -v kitten >/dev/null 2>&1; then
+elif [[ "${OSTYPE:-}" == darwin* ]] && [ -n "${KITTY_WINDOW_ID:-}" ] && command -v kitten >/dev/null 2>&1; then
   exec kitten @ launch --type=tab --cwd "$dir" \
     --source-window "id:$KITTY_WINDOW_ID" --add-to-session .
 fi

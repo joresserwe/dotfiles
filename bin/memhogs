@@ -105,12 +105,20 @@ def lsof_fields(arguments):
             yield pid, line[1:]
 
 
+def mac_cwds(pids):
+    cwds = {}
+    pids = list(pids)
+    for i in range(0, len(pids), 250):
+        chunk = ",".join(str(pid) for pid in pids[i:i + 250])
+        cwds.update(lsof_fields(["-a", "-d", "cwd", "-p", chunk]))
+    return cwds
+
+
 def mac_procs():
     commands = {}
     for line in run(["ps", "-axww", "-o", "pid=,command="]).splitlines():
         pid, _, command = line.strip().partition(" ")
         commands[pid] = command.strip()
-    cwds = dict(lsof_fields(["-a", "-d", "cwd"]))
     procs = {}
     listing = run(["ps", "-axww", "-o", "pid=,ppid=,rss=,stat=,tty=,etime=,comm="])
     for line in listing.splitlines():
@@ -127,7 +135,7 @@ def mac_procs():
         else:
             arguments = command.partition(" ")[2]
         procs[pid] = Proc(
-            pid, ppid, [comm] + arguments.split(), int(cols[2]), cwds.get(pid, ""),
+            pid, ppid, [comm] + arguments.split(), int(cols[2]), "",
             cols[4] != "??", "s" in cols[3], elapsed(cols[5]),
         )
     return procs
@@ -158,11 +166,16 @@ def linux_ephemeral():
     return (int(bounds[0]), int(bounds[1])) if len(bounds) == 2 else (32768, 60999)
 
 
-def mac_ephemeral():
-    bounds = run(
-        ["sysctl", "-n", "net.inet.ip.portrange.first", "net.inet.ip.portrange.last"]
-    ).split()
-    return (int(bounds[0]), int(bounds[1])) if len(bounds) == 2 else (49152, 65535)
+def mac_sysctl():
+    vals = run([
+        "sysctl", "-n",
+        "net.inet.ip.portrange.first",
+        "net.inet.ip.portrange.last",
+        "hw.memsize",
+    ]).split()
+    bounds = (int(vals[0]), int(vals[1])) if len(vals) >= 2 else (49152, 65535)
+    total = (int(vals[2]) if len(vals) >= 3 else 0) // 1024
+    return bounds, total
 
 
 def linux_memory():
@@ -174,7 +187,7 @@ def linux_memory():
     return info["MemTotal"], cache, info["MemFree"]
 
 
-def mac_memory():
+def mac_memory(total=None):
     out = run(["vm_stat"])
     size = re.search(r"page size of (\d+) bytes", out)
     page_kb = int(size.group(1)) // 1024 if size else 4
@@ -182,7 +195,8 @@ def mac_memory():
         name: int(count)
         for name, count in re.findall(r'^"?([^":\n]+)"?:\s+(\d+)\.', out, re.M)
     }
-    total = int(run(["sysctl", "-n", "hw.memsize"]).strip() or 0) // 1024
+    if total is None:
+        total = int(run(["sysctl", "-n", "hw.memsize"]).strip() or 0) // 1024
     return (
         total,
         pages.get("File-backed pages", 0) * page_kb,
@@ -363,7 +377,8 @@ def main():
         (low, high), memory = linux_ephemeral(), linux_memory()
     elif sys.platform == "darwin":
         procs, ports = mac_procs(), mac_ports()
-        (low, high), memory = mac_ephemeral(), mac_memory()
+        (low, high), total_kb = mac_sysctl()
+        memory = mac_memory(total_kb)
     else:
         sys.exit(f"memhogs: unsupported platform {sys.platform}")
 
@@ -390,9 +405,18 @@ def main():
 
     rows = []
     folded = []
-    for key, members in sorted(
+    ordered_groups = sorted(
         groups.items(), key=lambda item: -sum(p.kb for p in item[1])
-    ):
+    )
+    if sys.platform == "darwin":
+        shown_pids = [
+            key for key, members in ordered_groups
+            if key != 0 and (opts.all or sum(p.kb for p in members) >= FOLD_KB)
+        ]
+        for pid, cwd in mac_cwds(shown_pids).items():
+            if pid in procs:
+                procs[pid].cwd = cwd
+    for key, members in ordered_groups:
         if key == 0:
             continue
         kb = sum(p.kb for p in members)

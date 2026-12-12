@@ -59,7 +59,15 @@ if args == ["--once"] {
     exit(2)
 }
 
+private let rustdeskBundleID = "com.carriez.rustdesk"
 var lastChangeCount = -1
+var screensAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+var timerRunning = false
+
+func rustdeskRunning() -> Bool {
+    NSRunningApplication.runningApplications(withBundleIdentifier: rustdeskBundleID)
+        .contains { !$0.isTerminated }
+}
 
 func poll() {
     autoreleasepool {
@@ -73,11 +81,58 @@ func poll() {
     }
 }
 
-poll()
-
 let timer = DispatchSource.makeTimerSource(queue: .main)
-timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250), leeway: .milliseconds(50))
 timer.setEventHandler(handler: poll)
-timer.resume()
 
-dispatchMain()
+func updateTimer(immediatePoll: Bool = false) {
+    if rustdeskRunning() && !screensAsleep {
+        if !timerRunning {
+            poll()
+            timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250), leeway: .milliseconds(50))
+            timer.resume()
+            timerRunning = true
+        } else if immediatePoll {
+            poll()
+        }
+    } else if timerRunning {
+        timer.suspend()
+        timerRunning = false
+    }
+}
+
+let center = NSWorkspace.shared.notificationCenter
+let observers = [
+    center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { note in
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        guard app?.bundleIdentifier == rustdeskBundleID else { return }
+        if CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
+            screensAsleep = false
+        }
+        updateTimer(immediatePoll: true)
+    },
+    center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { note in
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        if let bid = app?.bundleIdentifier, bid != rustdeskBundleID { return }
+        updateTimer()
+    },
+    center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { _ in
+        screensAsleep = true
+        updateTimer()
+    },
+    center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { _ in
+        screensAsleep = false
+        updateTimer(immediatePoll: true)
+    },
+    center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
+        if CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
+            screensAsleep = false
+            updateTimer(immediatePoll: true)
+        }
+    },
+]
+
+updateTimer(immediatePoll: true)
+
+withExtendedLifetime((timer, observers)) {
+    RunLoop.main.run()
+}

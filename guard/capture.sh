@@ -14,6 +14,7 @@ while :; do
     if [ -f "$dir/conn.log" ] && [ "$(stat -f %z "$dir/conn.log")" -ge "$max_bytes" ]; then
         mv -f "$dir/conn.log" "$dir/conn.log.1"
     fi
-    tcpdump -i pktap -k INPD -n -tt -l -c 100000 "$filter" >>"$dir/conn.log" 2>"$dir/tcpdump.err"
-    sleep 2
+    if ! tcpdump -i pktap -k INPD -n -tt -l -c 100000 "$filter" >>"$dir/conn.log" 2>"$dir/tcpdump.err"; then
+        sleep 2
+    fi
 done

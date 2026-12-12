@@ -108,8 +108,11 @@ TMUX_STYLE_RE = re.compile(r'#\[[^\]]*\]')
 
 
 def resolve_proc_comm(pid, comm):
-    base = os.path.basename((comm or '').strip())
+    raw_comm = (comm or '').strip()
+    base = os.path.basename(raw_comm)
     if not base or VERSION_COMM_RE.match(base):
+        if '/claude/' in raw_comm.lower() and VERSION_COMM_RE.match(base):
+            return 'claude'
         try:
             raw = Path(f'/proc/{pid}/cmdline').read_bytes()
             if raw:
@@ -183,7 +186,32 @@ def normalize_tmux_cc_state(raw):
     return cleaned
 
 
-def proc_parent_and_comm(pid):
+def ps_table():
+    table = {}
+    try:
+        out = subprocess.check_output(
+            ['ps', '-axo', 'pid=,ppid=,comm='],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        )
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) < 3:
+                continue
+            try:
+                pid, ppid = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
+            table[pid] = (ppid, resolve_proc_comm(pid, parts[2].strip()))
+    except Exception:
+        pass
+    return table
+
+
+def proc_parent_and_comm(pid, table=None):
+    if table is not None:
+        return table.get(pid, (0, ''))
     proc_comm = Path(f'/proc/{pid}/comm')
     proc_status = Path(f'/proc/{pid}/status')
     if proc_comm.exists() and proc_status.exists():
@@ -214,25 +242,35 @@ def proc_parent_and_comm(pid):
         return 0, ''
 
 
+_ANCESTOR_CACHE = {}
+
+
 def ancestor_chain(max_depth=16):
+    key = (os.getpid(), max_depth)
+    cached = _ANCESTOR_CACHE.get(key)
+    if cached is not None:
+        return cached
     chain = []
     detected_agent = None
     cur = os.getpid()
+    table = None if os.path.exists('/proc/self/status') else ps_table()
     visited = set()
     for _ in range(max_depth):
         if not cur or cur <= 1 or cur in visited:
             break
         visited.add(cur)
-        ppid, comm = proc_parent_and_comm(cur)
+        ppid, comm = proc_parent_and_comm(cur, table)
         chain.append((cur, comm))
         low = comm.lower()
         if detected_agent is None:
-            for key, agent in PROC_AGENT_MAP.items():
-                if low == key or low.startswith(key + '-'):
+            for akey, agent in PROC_AGENT_MAP.items():
+                if low == akey or low.startswith(akey + '-'):
                     detected_agent = agent
                     break
         cur = ppid
-    return chain, detected_agent
+    res = (chain, detected_agent)
+    _ANCESTOR_CACHE[key] = res
+    return res
 
 
 def paths_related(a, b):
@@ -557,11 +595,15 @@ def resolve_tmux_context(agent_hint=None, cwd_hint=None):
     if not panes:
         raise RuntimeError('Tmux has no open panes')
 
-    chain, detected_agent = ancestor_chain()
-    ancestor_pids = {pid for pid, _ in chain}
+    env_pane = (os.environ.get('TMUX_PANE') or '').strip()
+    if agent_hint and env_pane and any(p['pane_id'] == env_pane for p in panes):
+        ancestor_pids = set()
+        detected_agent = None
+    else:
+        chain, detected_agent = ancestor_chain()
+        ancestor_pids = {pid for pid, _ in chain}
     eff_agent = (agent_hint or detected_agent or '').lower()
     eff_cwd = os.path.abspath(cwd_hint or os.getcwd())
-    env_pane = (os.environ.get('TMUX_PANE') or '').strip()
 
     best = None
     best_score = -1

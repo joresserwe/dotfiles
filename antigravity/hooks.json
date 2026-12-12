@@ -15,7 +15,7 @@
     "PostInvocation": [
       {
         "type": "command",
-        "command": "python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/antigravity/hooks/comment-check.py\"",
+        "command": "/bin/sh -c 'd=\"${TMPDIR:-/tmp}\"; d=\"${d%/}/agy-comment-check-$(id -u)\"; set -- \"$d\"/*; if [ -e \"$1\" ]; then exec python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/antigravity/hooks/comment-check.py\"; fi; printf \"{}\\n\"'",
         "timeout": 5
       }
     ]
