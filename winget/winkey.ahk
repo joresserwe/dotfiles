@@ -967,8 +967,16 @@ JumpToWindow(idx) {
 ~F13 & q::JumpToWindow(6)
 ~F13 & w::JumpToWindow(7)
 ~F13 & e::JumpToWindow(8)
-~F13 & g::JumpToWindow(9)
+~F13 & g:: {
+    if GetKeyState("Shift", "P") {
+        return ShareX("-ScreenRecorderGIF")
+    }
+    JumpToWindow(9)
+}
 ~F13 & r:: {
+    if GetKeyState("Shift", "P") {
+        return ShareX("-ScreenRecorder")
+    }
     MarkHotkey("RunDlg")
     ComObject("Shell.Application").FileRun()
     SetTitleMatchMode("RegEx")
@@ -979,8 +987,73 @@ JumpToWindow(idx) {
 
 #HotIf !sessPicking && !sessTrigger && !sessForward && GetKeyState("F13")
 ^!s::ShareX("-RectangleRegion")
-^!v::ShareX("-ScreenRecorder")
-^!+v::ShareX("-ScreenRecorderGIF")
+#HotIf
+
+global secretBuf := 0, secretSize := 0
+SecretClear(*) {
+    global secretBuf, secretSize
+    SetTimer(SecretClear, 0)
+    if secretBuf {
+        DllCall("RtlZeroMemory", "Ptr", secretBuf, "UPtr", secretBuf.Size)
+        secretBuf := 0
+        secretSize := 0
+    }
+}
+OnSecretCopyData(wParam, lParam, msg, hwnd) {
+    global secretBuf, secretSize
+    if NumGet(lParam, 0, "UPtr") != 0x53454354
+        return
+    cb := NumGet(lParam, A_PtrSize, "UInt")
+    lp := NumGet(lParam, 2 * A_PtrSize, "Ptr")
+    if !cb || cb > 65536 || !lp
+        return 0
+    raw := StrGet(lp, cb, "UTF-8")
+    pos := InStr(raw, ":")
+    if !pos
+        return 0
+    try sec := Integer(SubStr(raw, 1, pos - 1))
+    catch
+        return 0
+    if sec < 1
+        return 0
+    enc := SubStr(raw, pos + 1)
+    size := 0
+    if !DllCall("crypt32\CryptStringToBinaryW", "Str", enc, "UInt", 0, "UInt", 1, "Ptr", 0, "UInt*", &size, "Ptr", 0, "Ptr", 0) || !size
+        return 0
+    buf := Buffer(size)
+    if !DllCall("crypt32\CryptStringToBinaryW", "Str", enc, "UInt", 0, "UInt", 1, "Ptr", buf, "UInt*", &size, "Ptr", 0, "Ptr", 0) {
+        DllCall("RtlZeroMemory", "Ptr", buf, "UPtr", buf.Size)
+        return 0
+    }
+    SecretClear()
+    secretBuf := buf
+    secretSize := size
+    SetTimer(SecretClear, -sec * 1000)
+    return 1
+}
+SecretType() {
+    global secretBuf, secretSize, hanjaHeld
+    MarkHotkey("SecretType")
+    loop 60 {
+        if !(hanjaHeld || GetKeyState("F13") || GetKeyState("Ctrl") || GetKeyState("Alt") || GetKeyState("v", "P"))
+            break
+        Sleep(50)
+    }
+    if !secretBuf || hanjaHeld || GetKeyState("F13") || GetKeyState("Ctrl") || GetKeyState("Alt")
+        return
+    SendText(StrGet(secretBuf, secretSize, "UTF-8"))
+}
+; UIPI drops Medium-integrity WM_COPYDATA to this elevated process without MSGFLT_ALLOW.
+DllCall("user32\ChangeWindowMessageFilterEx", "Ptr", A_ScriptHwnd, "UInt", 0x004A, "UInt", 1, "Ptr", 0)
+OnMessage(0x004A, OnSecretCopyData)
+OnExit(SecretClear)
+
+#HotIf secretBuf != 0 && !sessPicking && !sessTrigger && !sessForward && GetKeyState("F13")
+^!v::SecretType()
+#HotIf
+
+#HotIf !sessPicking && secretBuf != 0
+~Esc::SecretClear()
 #HotIf
 
 ShareX(task) {
