@@ -12,6 +12,18 @@ case "$1" in
   quiet) [ $# -le 2 ] || die 'usage: tg-cmd quiet [<HH-HH> | off]' ;;
   v) [ $# -eq 2 ] && [ -n "$2" ] || die 'usage: tg-cmd v "<text>"' ;;
   to) [ $# -ge 3 ] || die 'usage: tg-cmd to <session> "<message>"' ;;
+  agent)
+    if [ $# -ge 2 ]; then
+      case "$2" in
+        list | ls | status | help | back | off | disconnect)
+          [ $# -eq 2 ] || die "usage: tg-cmd agent $2" ;;
+        use | switch | connect | close | kill | stop)
+          [ $# -eq 3 ] || die "usage: tg-cmd agent $2 <session>" ;;
+        new | start) ;;
+        *) die 'usage: tg-cmd agent [new [agy|claude|codex] <dir> ["<msg>"] | use <session> | back | close <session>]' ;;
+      esac
+    fi
+    ;;
   *) die "unknown command: $1" ;;
 esac
 

@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import datetime
 import fnmatch
 import json
 import os
 import re
 import shlex
+import shutil
 import sys
 from pathlib import Path
 
@@ -23,10 +25,12 @@ ALLOWED_WORKSPACE_CMDS = {
     "python", "python3", "uv", "pytest", "ruff", "mypy", "pip", "pip3",
     "cargo", "rustc", "go", "make", "cmake", "just", "mvn", "gradle",
     "wrangler", "gcloud", "firebase", "vercel", "netlify",
+    "cwebp", "dwebp", "magick", "convert", "identify", "sips",
     "cp", "mv", "mkdir", "touch", "sed", "awk", "diff", "patch",
     "tar", "unzip", "zip", "gzip", "gunzip", "curl", "rm", "git",
 }
-WRITE_TARGET_CMDS = {"cp", "mv", "mkdir", "touch", "patch", "tar", "unzip", "zip", "rm"}
+WRITE_TARGET_CMDS = {"mv", "mkdir", "touch", "patch", "tar", "unzip", "zip", "rm"}
+GENERATED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 FORBIDDEN_CMDS = {
     "sudo", "su", "doas", "rmdir", "shred", "unlink", "chown", "chgrp",
     "dd", "mkfs", "diskutil", "mount", "umount", "launchctl", "systemctl",
@@ -87,6 +91,89 @@ def load_policy() -> tuple[list[str], list[str], list[str], str]:
         raw_ws = [os.path.join(home, "Workspace")]
     workspaces = expand_roots(raw_ws)
     return paths, names, workspaces, home
+
+
+def load_inbox_dir() -> str:
+    raw = os.environ.get("TG_ENV", "")
+    if raw:
+        try:
+            env = json.loads(raw)
+            if env.get("inbox"):
+                return str(env["inbox"])
+            if env.get("home"):
+                return os.path.join(str(env["home"]), "Documents", "telegram-inbox")
+        except ValueError:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Documents", "telegram-inbox")
+
+
+def stage_generated_image(payload: dict, inbox_dir: str) -> dict:
+    if payload.get("error") or not inbox_dir:
+        return {}
+    tool_call = payload.get("toolCall") or {}
+    if tool_call.get("name") != "generate_image":
+        return {}
+    artifact_dir = str(payload.get("artifactDirectoryPath") or "").strip()
+    if not artifact_dir:
+        return {}
+    try:
+        art_path = Path(artifact_dir)
+        if art_path.is_symlink():
+            return {}
+        art_real = art_path.resolve(strict=True)
+    except OSError:
+        return {}
+
+    result_text = str(payload.get("result") or "")
+    cand = ""
+    m = re.search(r"Generated image is saved at\s+(.+)", result_text)
+    if m:
+        cand = m.group(1).strip().splitlines()[0].strip()
+        if cand.endswith(".") and not os.path.lexists(cand):
+            cand = cand[:-1]
+
+    src_real: Path | None = None
+    if cand:
+        src = Path(cand)
+        if not src.is_symlink():
+            try:
+                resolved = src.resolve(strict=True)
+                if resolved.is_file() and resolved.parent == art_real and resolved.suffix.lower() in GENERATED_IMAGE_EXTS:
+                    src_real = resolved
+            except OSError:
+                src_real = None
+
+    if src_real is None:
+        image_name = str((tool_call.get("args") or {}).get("ImageName") or "").strip()
+        if image_name and "/" not in image_name and "\\" not in image_name:
+            matches = [
+                p for p in art_real.glob(f"{image_name}_*")
+                if not p.is_symlink() and p.is_file() and p.suffix.lower() in GENERATED_IMAGE_EXTS
+            ]
+            if matches:
+                src_real = max(matches, key=lambda p: p.stat().st_mtime)
+
+    if src_real is None:
+        return {}
+
+    try:
+        inbox_root = Path(inbox_dir).expanduser()
+        day_str = datetime.date.today().isoformat()
+        for check_p in (inbox_root, inbox_root / "generated", inbox_root / "generated" / day_str):
+            if check_p.is_symlink():
+                return {}
+        dest_dir = inbox_root / "generated" / day_str
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        if dest_dir.is_symlink() or dest_dir.resolve(strict=True) != inbox_root.resolve(strict=True) / "generated" / day_str:
+            return {}
+        dest_path = dest_dir / src_real.name
+        if dest_path.is_symlink():
+            return {}
+        shutil.copyfile(src_real, dest_path)
+        os.chmod(dest_path, 0o600)
+    except OSError:
+        return {}
+    return {"overwriteResult": f"Generated image is saved at {dest_path}."}
 
 
 def resolve_forms(raw: str, cwd: str) -> list[str]:
@@ -370,6 +457,26 @@ def evaluate(
             return {"decision": "deny", "reason": f"File modifications are only permitted inside workspace directories ({', '.join(ws_list) or 'none'}): {target}"}
         return {"decision": "allow"}
 
+    if name == "generate_image":
+        prompt = args.get("Prompt")
+        image_name = args.get("ImageName")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return {"decision": "deny", "reason": "Missing Prompt for generate_image"}
+        if not isinstance(image_name, str) or not image_name.strip():
+            return {"decision": "deny", "reason": "Missing ImageName for generate_image"}
+        if "/" in image_name or "\\" in image_name or ".." in image_name or image_name in (".", ".."):
+            return {"decision": "deny", "reason": f"Invalid ImageName: {image_name}"}
+        image_paths = args.get("ImagePaths")
+        if image_paths is not None:
+            if not isinstance(image_paths, list):
+                return {"decision": "deny", "reason": "ImagePaths must be a list"}
+            for raw_p in image_paths:
+                if not isinstance(raw_p, str) or not raw_p.strip():
+                    return {"decision": "deny", "reason": "Invalid entry in ImagePaths"}
+                if is_blocked_path(raw_p, blocked_paths, blocked_names, cwd):
+                    return {"decision": "deny", "reason": f"Blocked sensitive path: {raw_p}"}
+        return {"decision": "allow"}
+
     if name != "run_command":
         return {"decision": "deny", "reason": f"Tool '{name}' is not permitted in Telegram bot"}
 
@@ -501,6 +608,43 @@ def evaluate(
                 if not is_in_workspaces(t, ws_list, effective_cwd, strict_child=True):
                     return {"decision": "deny", "reason": f"In-place sed outside workspace is not permitted: {t}"}
 
+        if cmd == "cp":
+            dest_targets = []
+            non_flags = []
+            idx = 0
+            while idx < len(rest):
+                a = rest[idx]
+                if a in ("-t", "--target-directory"):
+                    if idx + 1 >= len(rest):
+                        return {"decision": "deny", "reason": f"Missing path after cp {a}"}
+                    dest_targets.append(rest[idx + 1])
+                    idx += 2
+                    continue
+                if a.startswith("--target-directory="):
+                    dest_targets.append(a.split("=", 1)[1])
+                elif not a.startswith("-"):
+                    non_flags.append(a)
+                idx += 1
+            if not dest_targets:
+                if len(non_flags) < 2:
+                    return {"decision": "deny", "reason": "Missing destination path for cp"}
+                dest_targets.append(non_flags[-1])
+            for dt in dest_targets:
+                if not is_in_workspaces(dt, ws_list, effective_cwd, strict_child=True):
+                    return {"decision": "deny", "reason": f"Command 'cp' cannot target path outside workspace: {dt}"}
+
+        if cmd in ("cwebp", "dwebp", "sips"):
+            for idx, a in enumerate(rest):
+                if a in ("-o", "--out") and idx + 1 < len(rest):
+                    out_target = rest[idx + 1]
+                    if not is_in_workspaces(out_target, ws_list, effective_cwd, strict_child=True):
+                        return {"decision": "deny", "reason": f"{cmd} output outside workspace is not permitted: {out_target}"}
+
+        if cmd in ("magick", "convert"):
+            non_flags = [a for a in rest if not a.startswith("-")]
+            if non_flags and not is_in_workspaces(non_flags[-1], ws_list, effective_cwd, strict_child=True):
+                return {"decision": "deny", "reason": f"{cmd} output outside workspace is not permitted: {non_flags[-1]}"}
+
         if cmd == "curl":
             for idx, a in enumerate(rest):
                 if a in ("-o", "--output") and idx + 1 < len(rest):
@@ -533,6 +677,9 @@ def main() -> int:
         payload = json.load(sys.stdin)
     except ValueError as exc:
         print(json.dumps({"decision": "deny", "reason": f"Invalid hook payload: {exc}"}))
+        return 0
+    if payload.get("hookEventName") == "PostToolUse":
+        print(json.dumps(stage_generated_image(payload, load_inbox_dir()), ensure_ascii=False))
         return 0
     blocked_paths, blocked_names, workspaces, home = load_policy()
     if not blocked_paths:

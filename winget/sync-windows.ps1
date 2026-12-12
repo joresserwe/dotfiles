@@ -24,9 +24,20 @@ if (-not $src -or -not (Test-Path -LiteralPath $src)) {
   exit 0  # WSL down or var unset — keep serving the existing mirror
 }
 
+$botDst = Join-Path $dst 'telegram-bot\bot.py'
+$botBefore = if (Test-Path -LiteralPath $botDst) { (Get-FileHash -LiteralPath $botDst).Hash } else { '' }
 foreach ($d in 'glazewm', 'winget', 'claude', 'surfingkeys', 'telegram-bot', 'guard') {
   $xd = if ($d -eq 'claude') { @('__pycache__', '.ruff_cache', 'skills', 'hooks') } else { @('__pycache__', '.ruff_cache') }
   robocopy "$src\$d" "$dst\$d" /MIR /XD @xd /XF '*.pyc' /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+}
+$botAfter = if (Test-Path -LiteralPath $botDst) { (Get-FileHash -LiteralPath $botDst).Hash } else { '' }
+if ($botBefore -and $botAfter -and ($botBefore -ne $botAfter)) {
+  $reloadedFlag = Join-Path $env:LOCALAPPDATA 'telegram-bot\reloaded'
+  if (Test-Path -LiteralPath (Split-Path $reloadedFlag)) {
+    Set-Content -LiteralPath $reloadedFlag -Value '1' -NoNewline -ErrorAction SilentlyContinue
+  }
+  Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe' AND CommandLine LIKE '%telegram-bot%bot.py%'" -ErrorAction SilentlyContinue |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 # profile.js is written into the mirror by install.linux.sh from WSL-side
 # state ($XDG_STATE_HOME) that this script cannot read — /MIR must not

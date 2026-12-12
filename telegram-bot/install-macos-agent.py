@@ -16,6 +16,24 @@ from pathlib import Path
 LABEL = "com.dotfiles.telegram-bot"
 
 
+def darwin_temp_dir() -> str:
+    env_tmp = (os.environ.get("TMPDIR") or "").strip()
+    if env_tmp and os.path.isdir(env_tmp):
+        return env_tmp
+    try:
+        out = subprocess.check_output(
+            ["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        ).strip()
+        if out and os.path.isdir(out):
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
 def env_path(name: str, fallback: Path) -> Path:
     return Path(os.environ.get(name) or fallback).expanduser()
 
@@ -166,6 +184,9 @@ def main(argv: list[str] | None = None) -> int:
         "DOTFILES_PATH": str(dotfiles),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
+    tmpdir = darwin_temp_dir()
+    if tmpdir:
+        environment["TMPDIR"] = tmpdir
     program_args = resolve_program_args(uv, bot, environment)
     plist = {
         "Label": LABEL,

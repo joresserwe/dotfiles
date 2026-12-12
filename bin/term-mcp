@@ -22,10 +22,15 @@ PROC_AGENT_MAP = {
     'codex': 'codex',
     'agy': 'agy',
 }
+_XDG_DATA_HOME = os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share')
 EXTRA_BIN_DIRS = (
     os.path.expanduser('~/.local/bin'),
+    os.path.join(_XDG_DATA_HOME, 'pnpm', 'bin'),
+    os.path.join(_XDG_DATA_HOME, 'pnpm'),
+    os.path.join(_XDG_DATA_HOME, 'mise', 'shims'),
     '/opt/homebrew/bin',
     '/home/linuxbrew/.linuxbrew/bin',
+    '/home/linuxbrew/.linuxbrew/sbin',
     '/usr/local/bin',
     '/Applications/kitty.app/Contents/MacOS',
     os.path.expanduser('~/Applications/kitty.app/Contents/MacOS'),
@@ -35,13 +40,14 @@ ANSI_ESCAPE_RE = re.compile(r'\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]
 
 def ensure_search_path():
     current = os.environ.get('PATH') or ''
-    parts = [p for p in current.split(os.pathsep) if p]
-    seen = set(parts)
-    for d in EXTRA_BIN_DIRS:
-        if d not in seen and os.path.isdir(d):
-            parts.append(d)
+    cur_parts = [p for p in current.split(os.pathsep) if p]
+    out = []
+    seen = set()
+    for d in (*EXTRA_BIN_DIRS, *cur_parts):
+        if d and d not in seen and (d in cur_parts or os.path.isdir(d)):
+            out.append(d)
             seen.add(d)
-    os.environ['PATH'] = os.pathsep.join(parts)
+    os.environ['PATH'] = os.pathsep.join(out)
 
 
 def find_bin(name, extra_paths=()):
@@ -316,22 +322,51 @@ def generate_yazi_client_id():
     return val if val > 0 else 1
 
 
+def darwin_user_temp_dir():
+    if sys.platform != 'darwin':
+        return ''
+    try:
+        out = subprocess.check_output(
+            ['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        ).strip()
+        return out if out and os.path.isdir(out) else ''
+    except Exception:
+        return ''
+
+
 def discover_kitty_sockets():
     candidates = []
     env_to = (os.environ.get('KITTY_LISTEN_ON') or '').strip()
     if env_to:
         candidates.append(env_to)
 
+    uid = os.getuid()
     dirs = []
-    for d in (os.environ.get('TMPDIR'), os.environ.get('XDG_RUNTIME_DIR'), '/tmp'):
-        if d and os.path.isdir(d) and d not in dirs:
-            dirs.append(d)
+    for d in (
+        os.environ.get('TMPDIR'),
+        darwin_user_temp_dir() if not os.environ.get('TMPDIR') else '',
+        os.environ.get('XDG_RUNTIME_DIR'),
+        '/tmp',
+        tempfile.gettempdir(),
+    ):
+        if d:
+            clean = d.rstrip('/')
+            if clean and os.path.isdir(clean) and clean not in dirs:
+                dirs.append(clean)
 
     for d in dirs:
-        for path in sorted(glob.glob(os.path.join(d, 'kitty-*')), reverse=True):
+        paths = sorted(
+            glob.glob(os.path.join(d, 'kitty*')),
+            key=lambda p: os.stat(p).st_mtime if os.path.exists(p) else 0,
+            reverse=True,
+        )
+        for path in paths:
             try:
-                mode = os.stat(path).st_mode
-                if stat.S_ISSOCK(mode):
+                st = os.stat(path)
+                if st.st_uid == uid and stat.S_ISSOCK(st.st_mode):
                     uri = f'unix:{path}'
                     if uri not in candidates:
                         candidates.append(uri)

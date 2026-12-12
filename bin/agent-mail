@@ -37,10 +37,15 @@ TERMINAL_WAKE_PROMPT = (
     '아직 안 보이면 mail_inbox(또는 agent-mail inbox)로 확인해 처리해줘.'
 )
 
+_XDG_DATA_HOME = os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share')
 EXTRA_BIN_DIRS = (
     os.path.expanduser('~/.local/bin'),
+    os.path.join(_XDG_DATA_HOME, 'pnpm', 'bin'),
+    os.path.join(_XDG_DATA_HOME, 'pnpm'),
+    os.path.join(_XDG_DATA_HOME, 'mise', 'shims'),
     '/opt/homebrew/bin',
     '/home/linuxbrew/.linuxbrew/bin',
+    '/home/linuxbrew/.linuxbrew/sbin',
     '/usr/local/bin',
     '/Applications/kitty.app/Contents/MacOS',
     os.path.expanduser('~/Applications/kitty.app/Contents/MacOS'),
@@ -66,13 +71,14 @@ CLAUDE_SKIP_SUBCOMMANDS = {
 
 def ensure_search_path():
     current = os.environ.get('PATH') or ''
-    parts = [p for p in current.split(os.pathsep) if p]
-    seen = set(parts)
-    for d in EXTRA_BIN_DIRS:
-        if d not in seen and os.path.isdir(d):
-            parts.append(d)
+    cur_parts = [p for p in current.split(os.pathsep) if p]
+    out = []
+    seen = set()
+    for d in (*EXTRA_BIN_DIRS, *cur_parts):
+        if d and d not in seen and (d in cur_parts or os.path.isdir(d)):
+            out.append(d)
             seen.add(d)
-    os.environ['PATH'] = os.pathsep.join(parts)
+    os.environ['PATH'] = os.pathsep.join(out)
 
 
 def find_bin(name, extra_paths=()):
@@ -545,6 +551,21 @@ def resolve_identity(agent=None, session_id=None, name=None, cwd=None, native_id
     }
 
 
+def darwin_user_temp_dir():
+    if sys.platform != 'darwin':
+        return ''
+    try:
+        out = subprocess.check_output(
+            ['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        ).strip()
+        return out if out and os.path.isdir(out) else ''
+    except Exception:
+        return ''
+
+
 def kitty_sockets():
     found = []
     seen = set()
@@ -554,7 +575,13 @@ def kitty_sockets():
         candidates.append(env_uri)
     uid = os.getuid()
     dirs = []
-    for d in (os.environ.get('TMPDIR'), os.environ.get('XDG_RUNTIME_DIR'), '/tmp', tempfile.gettempdir()):
+    for d in (
+        os.environ.get('TMPDIR'),
+        darwin_user_temp_dir() if not os.environ.get('TMPDIR') else '',
+        os.environ.get('XDG_RUNTIME_DIR'),
+        '/tmp',
+        tempfile.gettempdir(),
+    ):
         if d:
             clean = d.rstrip('/')
             if clean and clean not in dirs and os.path.isdir(clean):

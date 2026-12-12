@@ -90,6 +90,8 @@ pending_targets: dict[int, str] = {}
 active_watches: dict[tuple[int, str], asyncio.Task] = {}
 WSL: dict = {}
 _instance_mutex = None
+_reload_task: asyncio.Task | None = None
+BOOT_MTIME = Path(__file__).stat().st_mtime if Path(__file__).is_file() else 0.0
 
 
 def load_json(path: Path) -> dict:
@@ -550,13 +552,40 @@ def sessions_argv(*extra: str) -> list[str]:
     ]
 
 
-def render_session(s: dict) -> str:
+def get_active_agent() -> dict | None:
+    active = load_json(STATE_FILE).get("active_agent")
+    if isinstance(active, dict) and active.get("id"):
+        return active
+    return None
+
+
+def set_active_agent(session: dict | None) -> None:
+    state = load_json(STATE_FILE)
+    if session and session.get("id"):
+        state["active_agent"] = {
+            "id": str(session["id"]),
+            "name": str(session.get("name") or session["id"]),
+            "tool": str(session.get("tool") or "agy"),
+            "cwd": str(session.get("cwd") or ""),
+        }
+    else:
+        state.pop("active_agent", None)
+    save_state(state)
+
+
+def render_session(s: dict, active_id: str = "") -> str:
     _, icon, label = SESSION_STATES.get(s["status"], (9, "❔", s["status"]))
     tool = TOOL_LABELS.get(s["tool"], s["tool"].upper())
     model = (s.get("model") or "").removeprefix("claude-")
     sid = s.get("id") or ""
+    badges = []
+    if sid and sid == active_id:
+        badges.append("🎯 연결 중")
+    if not s.get("remote_allowed", True):
+        badges.append("🔒 원격 잠김")
+    suffix = (" · " + " · ".join(badges)) if badges else ""
     lines = [
-        f"{icon} <b>{tool} · {html.escape(s['name'] or '새 세션')}</b> — {label} {ago(s['since'])}",
+        f"{icon} <b>{tool} · {html.escape(s['name'] or '새 세션')}</b> — {label} {ago(s['since'])}{suffix}",
         f"<i>{html.escape(s['cwd'])}{' · ' + html.escape(model) if model else ''}{' · ' + html.escape(sid) if sid else ''}</i>",
     ]
     if s.get("prompt"):
@@ -568,40 +597,71 @@ def render_session(s: dict) -> str:
     return "\n".join(lines)
 
 
-def build_sessions_keys(sessions: list[dict]) -> InlineKeyboardMarkup:
+def build_sessions_keys(sessions: list[dict], active_id: str = "") -> InlineKeyboardMarkup:
     rows = []
-    for s in sessions[:8]:
+    shown = 0
+    for s in sessions:
+        if not s.get("remote_allowed", True):
+            continue
         sid = str(s.get("id") or "")
-        if not sid or len(f"to:{sid}".encode("utf-8")) > 64:
+        if not sid or len(f"ag_askclose:{sid}".encode("utf-8")) > 64:
             continue
         _, _, label = SESSION_STATES.get(s["status"], (9, "❔", s["status"]))
         tool = TOOL_LABELS.get(s["tool"], s["tool"].upper())
-        short_name = (s.get("name") or sid)[:24]
-        rows.append([InlineKeyboardButton(f"💬 {tool} · {short_name} ({label})", callback_data=f"to:{sid}")])
-    rows.append([InlineKeyboardButton("🔄 새로고침", callback_data="btw")])
+        short_name = (s.get("name") or sid)[:18]
+        is_cur = sid == active_id
+        use_label = f"{'✅' if is_cur else '🔗'} {tool} · {short_name}" if is_cur else f"🔗 {tool} · {short_name} ({label})"
+        rows.append([
+            InlineKeyboardButton(use_label, callback_data=f"ag_use:{sid}"),
+            InlineKeyboardButton("💬 1회", callback_data=f"to:{sid}"),
+            InlineKeyboardButton("✖", callback_data=f"ag_askclose:{sid}"),
+        ])
+        shown += 1
+        if shown >= 6:
+            break
+    if active_id:
+        rows.append([InlineKeyboardButton("🔌 연결 해제 (기본 봇으로 복귀)", callback_data="ag_back")])
+    rows.append([
+        InlineKeyboardButton("➕ 새 세션 열기", callback_data="ag_newmenu:agy"),
+        InlineKeyboardButton("🔄 새로고침", callback_data="btw"),
+    ])
     return InlineKeyboardMarkup(rows)
 
 
 async def render_sessions_view() -> tuple[str, InlineKeyboardMarkup]:
+    active = get_active_agent()
+    active_id = str(active["id"]) if active else ""
     rc, out, err = await run(*sessions_argv(), timeout=60)
     if rc != 0:
         return (
             f"⚠️ 세션 정보를 못 읽었어요\n{html.escape((err or out).decode('utf-8', 'replace').strip()[-1000:])}",
-            SESSIONS_KEYS,
+            build_sessions_keys([], active_id),
         )
     sessions = json.loads(out.decode("utf-8").strip().splitlines()[-1])
+    if active_id and not any(s.get("id") == active_id for s in sessions):
+        set_active_agent(None)
+        active = None
+        active_id = ""
+    if active:
+        a_tool = TOOL_LABELS.get(active.get("tool", ""), active.get("tool", "agy").upper())
+        banner = f"🎯 <b>현재 대화 연결:</b> {a_tool} · {html.escape(active['name'])} (<code>{html.escape(active_id)}</code>)\n"
+    else:
+        banner = "🤖 <b>현재 대화 연결:</b> 기본 봇 (agy)\n"
     if not sessions:
-        return "실행 중인 Claude·Codex·AGY 세션이 없어요", SESSIONS_KEYS
+        return banner + "\n실행 중인 Claude·Codex·AGY 세션이 없어요", build_sessions_keys([], active_id)
     sessions.sort(key=lambda s: (SESSION_STATES.get(s["status"], (9,))[0], -s["since"]))
-    head = f"🧠 세션 {len(sessions)}개 · {dt.datetime.now():%H:%M}\n<i>버튼을 눌러 해당 에이전트에 바로 지시할 수 있어요</i>"
+    head = (
+        f"{banner}🧠 세션 {len(sessions)}개 · {dt.datetime.now():%H:%M}\n"
+        "<i>🔗 연결 전환 · 💬 1회 지시 · ✖ 세션 닫기</i>"
+    )
     text = head
     for i, s in enumerate(sessions):
-        block = "\n\n" + render_session(s)
+        block = "\n\n" + render_session(s, active_id)
         if len(text) + len(block) > MESSAGE_LIMIT - 100:
             text += f"\n\n…외 {len(sessions) - i}개"
             break
         text += block
-    return text, build_sessions_keys(sessions)
+    return text, build_sessions_keys(sessions, active_id)
 
 
 async def render_sessions() -> str:
@@ -714,25 +774,30 @@ async def send_to_live_session(
     *,
     fallback_cwd: str = "",
     quoted: str = "",
+    clear_active_on_missing: bool = False,
 ) -> None:
     msg = update.effective_message
     try:
         rc, out, err = await run(*sessions_argv("send", target), stdin=prompt.encode("utf-8"), timeout=30)
         res = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
     except (OSError, TimeoutError, ValueError, IndexError) as e:
-        res = {"ok": False, "error": str(e)}
+        res = {"ok": False, "reason": "error", "error": str(e)}
         rc = 1
 
     if rc != 0 or not res.get("ok"):
-        if fallback_cwd:
-            await msg.reply_text(f"ℹ️ {target} 세션은 이미 종료되어 봇 agy가 {fallback_cwd} 기준으로 이어서 처리할게요.")
+        err_text = str(res.get("error") or "")
+        is_missing = res.get("reason") in (None, "not_found") and "보안 정책상" not in err_text
+        if is_missing and clear_active_on_missing:
+            set_active_agent(None)
+        if is_missing and fallback_cwd:
+            await msg.reply_text(f"ℹ️ {target} 세션은 이미 종료되어 연결을 해제하고 기본 봇(agy)이 {fallback_cwd} 기준으로 이어서 처리할게요.")
             context_parts = [f"[작업 폴더 힌트: {fallback_cwd}]"]
             if quoted:
                 context_parts.append(f"[이전 알림]\n{quoted}")
             context_parts.append(f"[사용자 요청]\n{prompt}")
             await ask_agy(update, ctx, "\n\n".join(context_parts))
             return
-        await msg.reply_text(f"⚠️ {res.get('error') or '세션에 전달하지 못했어요'}")
+        await msg.reply_text(f"⚠️ {err_text or '세션에 전달하지 못했어요'}")
         return
 
     s = res["session"]
@@ -776,6 +841,250 @@ async def cmd_to(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     pending_targets.pop(msg.chat_id, None)
     await send_to_live_session(update, ctx, target, body)
+
+
+AGENT_CONNECTED_KEYS = InlineKeyboardMarkup([
+    [
+        InlineKeyboardButton("🔌 기본 봇으로 복귀", callback_data="ag_back"),
+        InlineKeyboardButton("📋 세션 목록", callback_data="btw"),
+    ]
+])
+
+
+async def fetch_workspace_projects() -> list[dict]:
+    rc, out, _ = await run(*sessions_argv("projects"), timeout=15)
+    if rc != 0:
+        return []
+    try:
+        items = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
+        return items if isinstance(items, list) else []
+    except (ValueError, IndexError):
+        return []
+
+
+async def render_new_session_menu(tool: str = "agy") -> tuple[str, InlineKeyboardMarkup]:
+    eff_tool = tool if tool in ("agy", "claude", "codex") else "agy"
+    projects = await fetch_workspace_projects()
+    tool_row = [
+        InlineKeyboardButton(
+            f"{'✅ ' if k == eff_tool else ''}{TOOL_LABELS[k]}",
+            callback_data=f"ag_newmenu:{k}",
+        )
+        for k in ("agy", "claude", "codex")
+    ]
+    rows = [tool_row]
+    for idx, p in enumerate(projects[:10]):
+        rel = str(p.get("target") or "")
+        label = str(p.get("label") or rel)
+        direct_cb = f"ag_new:{eff_tool}:{rel}"
+        cb = direct_cb if len(direct_cb.encode("utf-8")) <= 64 else f"ag_newi:{eff_tool}:{idx}"
+        rows.append([InlineKeyboardButton(f"📁 {label}", callback_data=cb)])
+    rows.append([InlineKeyboardButton("⬅ 세션 목록으로", callback_data="btw")])
+    if projects:
+        text = (
+            f"➕ <b>새 터미널 세션 열기 ({TOOL_LABELS[eff_tool]})</b>\n"
+            "에이전트 종류와 프로젝트 폴더를 골라주세요.\n"
+            "<i>직접 입력: /agent new [agy|claude|codex] 폴더 [첫 지시]</i>"
+        )
+    else:
+        text = (
+            "➕ <b>새 터미널 세션 열기</b>\n"
+            "워크스페이스 폴더를 찾지 못했어요.\n"
+            "<i>직접 입력: /agent new 폴더</i>"
+        )
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def resolve_live_session(target: str) -> dict:
+    try:
+        rc, out, err = await run(*sessions_argv("resolve", target), timeout=15)
+        return json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
+    except (OSError, TimeoutError, ValueError, IndexError) as e:
+        return {"ok": False, "error": str(e)}
+
+
+def close_confirm_view(s: dict) -> tuple[str, InlineKeyboardMarkup]:
+    tool_label = TOOL_LABELS.get(s["tool"], s["tool"].upper())
+    sid = str(s["id"])
+    text = (
+        f"⚠️ <b>{tool_label} · {html.escape(s['name'])}</b> 세션을 닫을까요?\n"
+        f"📁 {html.escape(s['cwd'])}\n🔗 세션: <code>{html.escape(sid)}</code>"
+    )
+    keys = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✖ 세션 닫기", callback_data=f"ag_close:{sid}"),
+            InlineKeyboardButton("취소", callback_data="btw"),
+        ]
+    ])
+    return text, keys
+
+
+async def start_and_connect_session(
+    chat_id: int,
+    ctx: ContextTypes.DEFAULT_TYPE,
+    tool: str,
+    target_dir: str,
+    prompt: str = "",
+) -> tuple[bool, str, InlineKeyboardMarkup | None]:
+    extra = ["start", *(["--tool", tool] if tool else []), target_dir]
+    try:
+        rc, out, _ = await run(*sessions_argv(*extra), stdin=prompt.encode("utf-8"), timeout=30)
+        res = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
+    except (OSError, TimeoutError, ValueError, IndexError) as e:
+        res = {"ok": False, "error": str(e)}
+        rc = 1
+
+    if rc != 0 or not res.get("ok"):
+        return False, f"⚠️ {res.get('error') or '새 세션을 열지 못했어요'}", None
+
+    s = res["session"]
+    pending_targets.pop(chat_id, None)
+    set_active_agent(s)
+    tool_label = TOOL_LABELS.get(s["tool"], s["tool"].upper())
+    footer = f"\n📁 {s['cwd']}\n🔗 세션: {s['id']}"
+    if res.get("prompted"):
+        start_agent_watch(ctx, chat_id, s["id"], "woken", 0, 0)
+        return (
+            True,
+            f"🚀 {tool_label} · {s['name']} 새 세션을 열고 대화를 연결했어요. 첫 지시가 끝나면 답장을 보내드릴게요.{footer}",
+            AGENT_CONNECTED_KEYS,
+        )
+    return (
+        True,
+        f"🚀 {tool_label} · {s['name']} 새 세션을 열고 대화를 연결했어요.\n이제 그냥 메시지를 보내면 이 세션으로 전달돼요.{footer}",
+        AGENT_CONNECTED_KEYS,
+    )
+
+
+async def switch_active_session(chat_id: int, target: str) -> tuple[bool, str, InlineKeyboardMarkup | None]:
+    res = await resolve_live_session(target)
+    if not res.get("ok"):
+        return False, f"⚠️ {res.get('error') or '세션을 찾지 못했어요'}", None
+    s = res["session"]
+    pending_targets.pop(chat_id, None)
+    set_active_agent(s)
+    tool_label = TOOL_LABELS.get(s["tool"], s["tool"].upper())
+    return (
+        True,
+        f"🔗 {tool_label} · {s['name']} 세션으로 대화를 전환했어요.\n"
+        f"이제 그냥 메시지를 보내면 이 세션으로 전달돼요.\n📁 {s['cwd']}\n🔗 세션: {s['id']}",
+        AGENT_CONNECTED_KEYS,
+    )
+
+
+async def execute_close_session(chat_id: int, target: str) -> tuple[bool, str, InlineKeyboardMarkup | None]:
+    try:
+        rc, out, _ = await run(*sessions_argv("close", target), timeout=15)
+        res = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
+    except (OSError, TimeoutError, ValueError, IndexError) as e:
+        res = {"ok": False, "error": str(e)}
+        rc = 1
+
+    if rc != 0 or not res.get("ok"):
+        return False, f"⚠️ {res.get('error') or '세션을 닫지 못했어요'}", None
+
+    s = res["session"]
+    sid = str(s["id"])
+    prev_watch = active_watches.pop((chat_id, sid), None)
+    if prev_watch and not prev_watch.done():
+        prev_watch.cancel()
+    if pending_targets.get(chat_id) == sid:
+        pending_targets.pop(chat_id, None)
+    extra = ""
+    active = get_active_agent()
+    if active and active.get("id") == sid:
+        set_active_agent(None)
+        extra = "\n🔌 연결도 해제되어 기본 봇(agy)으로 돌아왔어요."
+    tool_label = TOOL_LABELS.get(s["tool"], s["tool"].upper())
+    keys = InlineKeyboardMarkup([[InlineKeyboardButton("📋 세션 목록", callback_data="btw")]])
+    return True, f"✖ {tool_label} · {s['name']} ({s['cwd']}) 세션을 닫았어요.{extra}", keys
+
+
+AGENT_HELP_TEXT = (
+    "터미널 AI 세션 관리 (/agent)\n\n"
+    "/agent — 실행 중인 세션 목록·전환·닫기 버튼\n"
+    "/agent new [agy|claude|codex] <폴더> [첫 지시] — 새 터미널 탭에 세션 열기 및 연결\n"
+    "/agent use <세션> — 해당 세션으로 대화 상대 고정 전환\n"
+    "/agent back — 연결 해제 (기본 봇으로 복귀)\n"
+    "/agent close <세션> — 워크스페이스 세션 탭 닫기 (확인 후 종료)"
+)
+
+
+async def handle_agent_subcommand(update: Update, ctx: ContextTypes.DEFAULT_TYPE, raw: str) -> None:
+    msg = update.effective_message
+    chat_id = update.effective_chat.id
+    sub, _, rest = raw.strip().partition(" ")
+    sub_low = sub.lower()
+    rest = rest.strip()
+
+    if sub_low in ("", "list", "ls", "status"):
+        pending_targets.pop(chat_id, None)
+        text, keys = await render_sessions_view()
+        await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keys)
+        return
+
+    if sub_low in ("help", "-h", "--help", "도움말"):
+        await msg.reply_text(AGENT_HELP_TEXT)
+        return
+
+    if sub_low in ("back", "off", "disconnect", "none", "bot", "default", "해제", "복귀"):
+        pending_targets.pop(chat_id, None)
+        set_active_agent(None)
+        await msg.reply_text("🔌 터미널 세션 연결을 해제했어요. 이제부터 일반 메시지는 기본 봇(agy)이 처리해요.")
+        return
+
+    if sub_low in ("use", "switch", "connect", "select", "전환", "연결"):
+        if not rest:
+            text, keys = await render_sessions_view()
+            await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keys)
+            return
+        _, reply_text, keys = await switch_active_session(chat_id, rest)
+        await msg.reply_text(reply_text, reply_markup=keys)
+        return
+
+    if sub_low in ("close", "kill", "stop", "rm", "닫기", "종료"):
+        if not rest:
+            await msg.reply_text("사용법: /agent close <세션>")
+            return
+        res = await resolve_live_session(rest)
+        if not res.get("ok"):
+            await msg.reply_text(f"⚠️ {res.get('error') or '세션을 찾지 못했어요'}")
+            return
+        c_text, c_keys = close_confirm_view(res["session"])
+        await msg.reply_text(c_text, parse_mode=ParseMode.HTML, reply_markup=c_keys)
+        return
+
+    if sub_low in ("new", "start"):
+        if not rest:
+            m_text, m_keys = await render_new_session_menu("agy")
+            await msg.reply_text(m_text, parse_mode=ParseMode.HTML, reply_markup=m_keys)
+            return
+        first, _, tail = rest.partition(" ")
+        if first.lower() in ("agy", "claude", "codex"):
+            tool = first.lower()
+            target_dir, _, body = tail.strip().partition(" ")
+            if not target_dir:
+                m_text, m_keys = await render_new_session_menu(tool)
+                await msg.reply_text(m_text, parse_mode=ParseMode.HTML, reply_markup=m_keys)
+                return
+        else:
+            tool = ""
+            target_dir, body = first, tail
+        target_dir, body = target_dir.strip(), body.strip()
+        if not body and msg.reply_to_message:
+            body = (msg.reply_to_message.text or msg.reply_to_message.caption or "").strip()
+        _, reply_text, keys = await start_and_connect_session(chat_id, ctx, tool, target_dir, body)
+        await msg.reply_text(reply_text, reply_markup=keys)
+        return
+
+    await msg.reply_text(AGENT_HELP_TEXT)
+
+
+@owner_only
+async def cmd_agent(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    raw = (msg.text or "").partition(" ")[2].strip()
+    await handle_agent_subcommand(update, ctx, raw)
 
 
 def grab_screens() -> list[bytes]:
@@ -981,6 +1290,17 @@ async def route_user_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
         target = pending_targets.pop(msg.chat_id)
         await send_to_live_session(update, ctx, target, text)
         return
+    active = get_active_agent()
+    if active:
+        await send_to_live_session(
+            update,
+            ctx,
+            str(active["id"]),
+            with_reply_context(msg, text),
+            fallback_cwd=str(active.get("cwd") or ""),
+            clear_active_on_missing=True,
+        )
+        return
     await ask_agy(update, ctx, text)
 
 
@@ -1115,9 +1435,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     pending_targets.pop(update.effective_chat.id, None)
     state = load_json(STATE_FILE)
+    had_active = bool(state.pop("active_agent", None))
     state.pop("agy_session", None)
     save_state(state)
-    await update.effective_message.reply_text("🆕 agy 대화를 새로 시작해요")
+    note = " (터미널 세션 연결도 해제했어요)" if had_active else ""
+    await update.effective_message.reply_text(f"🆕 agy 대화를 새로 시작해요{note}")
 
 
 DEFAULT_MODEL = "gemini-4-neon-medium"
@@ -1252,6 +1574,9 @@ async def run_chat_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE, cmd: s
     if cmd == "to" and len(args) >= 2:
         await send_to_live_session(update, ctx, args[0], " ".join(args[1:]))
         return
+    if cmd == "agent":
+        await handle_agent_subcommand(update, ctx, " ".join(args))
+        return
     if cmd == "watch_agent" and len(args) >= 4:
         start_agent_watch(ctx, update.effective_chat.id, args[0], args[1], int(args[2]), int(args[3]))
         return
@@ -1273,8 +1598,9 @@ COMMANDS = [
     ("quiet", "알림 무음 시간 (/quiet 23-7, off)"),
     ("new", "agy 대화 새로 시작"),
     ("model", "agy 모델 선택"),
+    ("agent", "터미널 AI 세션 열기·전환·닫기 (/agent help)"),
     ("btw", "실행 중인 AI 에이전트 현황·조종"),
-    ("to", "실행 중인 에이전트에 지시 (/to 세션 내용)"),
+    ("to", "실행 중인 에이전트에 1회 지시 (/to 세션 내용)"),
     ("lock", "화면 잠금"),
     ("screenoff", "화면 끄기"),
     ("sleep", "절전"),
@@ -1300,14 +1626,14 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if MAC:
         await update.effective_message.reply_text(
             "Mac 명령 목록\n\n" + lines +
-            "\n\n일반 메시지는 agy가 처리하며 ~/Workspace 프로젝트 수정·배포와 실행 중인 에이전트 조종이 가능해요. "
-            "/btw에서 실행 중인 Claude·Codex·AGY 세션을 골라 지시하거나, 작업 완료 알림에 답장(Reply)해 바로 이어서 시킬 수 있어요."
+            "\n\n일반 메시지는 agy가 처리하며 이미지 생성(나노바나나), ~/Workspace 프로젝트 수정·배포, 터미널 에이전트 조종이 가능해요. "
+            "/agent에서 터미널 세션을 새로 열거나 연결 전환·종료할 수 있고, 작업 완료 알림에 답장(Reply)해 바로 이어서 시킬 수 있어요."
         )
         return
     await update.effective_message.reply_text(
-        "그냥 보낸 텍스트는 agy가 처리하며 워크스페이스 프로젝트 수정·배포와 실행 중인 에이전트 조종이 가능해요.\n"
-        "/btw에서 실행 중인 Claude·Codex·AGY 세션을 골라 지시하거나, 작업 완료 알림에 답장(Reply)해 바로 이어서 시킬 수 있어요.\n"
-        "사진·파일은 Documents/telegram-inbox에 저장되고, 설명을 붙이면 agy(또는 답장 대상 세션)가 그 파일로 작업해요.\n\n"
+        "그냥 보낸 텍스트는 agy가 처리하며 이미지 생성(나노바나나), 워크스페이스 프로젝트 수정·배포, 터미널 에이전트 조종이 가능해요.\n"
+        "/agent에서 WSL tmux 세션을 새로 열거나 연결 전환·종료할 수 있고, 작업 완료 알림에 답장(Reply)해 바로 이어서 시킬 수 있어요.\n"
+        "사진·파일은 Documents/telegram-inbox에 저장되고, 설명을 붙이면 agy(또는 연결·답장 대상 세션)가 그 파일로 작업해요.\n\n"
         + lines
     )
 
@@ -1340,6 +1666,56 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif data == "btw":
         text, keys = await render_sessions_view()
         await edit(query, text, parse_mode=ParseMode.HTML, reply_markup=keys)
+    elif data.startswith("ag_use:"):
+        target = data.split(":", 1)[1]
+        ok, reply_text, keys = await switch_active_session(query.message.chat_id, target)
+        if ok:
+            view_text, view_keys = await render_sessions_view()
+            await edit(query, view_text, parse_mode=ParseMode.HTML, reply_markup=view_keys)
+        else:
+            await query.message.reply_text(reply_text, reply_markup=keys)
+    elif data == "ag_back":
+        pending_targets.pop(query.message.chat_id, None)
+        set_active_agent(None)
+        cur_txt = query.message.text or ""
+        if "🧠 세션" in cur_txt or "현재 대화 연결:" in cur_txt:
+            view_text, view_keys = await render_sessions_view()
+            await edit(query, view_text, parse_mode=ParseMode.HTML, reply_markup=view_keys)
+        else:
+            await edit(query, "🔌 터미널 세션 연결을 해제했어요. 이제부터 일반 메시지는 기본 봇(agy)이 처리해요.")
+    elif data.startswith("ag_newmenu:"):
+        tool = data.split(":", 1)[1] or "agy"
+        m_text, m_keys = await render_new_session_menu(tool)
+        await edit(query, m_text, parse_mode=ParseMode.HTML, reply_markup=m_keys)
+    elif data.startswith(("ag_new:", "ag_newi:")):
+        parts = data.split(":", 2)
+        tool = parts[1] if len(parts) > 1 else "agy"
+        target_dir = ""
+        if data.startswith("ag_new:") and len(parts) == 3:
+            target_dir = parts[2]
+        elif data.startswith("ag_newi:") and len(parts) == 3 and parts[2].isdigit():
+            projects = await fetch_workspace_projects()
+            idx = int(parts[2])
+            if 0 <= idx < len(projects):
+                target_dir = str(projects[idx].get("target") or "")
+        if not target_dir:
+            await edit(query, "⚠️ 열 폴더 정보를 찾지 못했어요.")
+            return
+        await edit(query, f"⏳ {TOOL_LABELS.get(tool, tool.upper())} 새 세션을 여는 중이에요… ({target_dir})")
+        _, reply_text, keys = await start_and_connect_session(query.message.chat_id, ctx, tool, target_dir)
+        await edit(query, reply_text, reply_markup=keys)
+    elif data.startswith("ag_askclose:"):
+        target = data.split(":", 1)[1]
+        res = await resolve_live_session(target)
+        if not res.get("ok"):
+            await edit(query, f"⚠️ {res.get('error') or '세션을 찾지 못했어요'}")
+            return
+        c_text, c_keys = close_confirm_view(res["session"])
+        await edit(query, c_text, parse_mode=ParseMode.HTML, reply_markup=c_keys)
+    elif data.startswith("ag_close:"):
+        target = data.split(":", 1)[1]
+        _, reply_text, keys = await execute_close_session(query.message.chat_id, target)
+        await edit(query, reply_text, reply_markup=keys)
     elif data.startswith("to:"):
         target = data.split(":", 1)[1]
         text, keys = prompt_for_target(query.message.chat_id, target)
@@ -1380,7 +1756,26 @@ async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(f"⚠️ 오류: {ctx.error}")
 
 
+async def watch_self_update(app: Application) -> None:
+    self_file = Path(__file__)
+    while True:
+        await asyncio.sleep(15)
+        try:
+            mtime = self_file.stat().st_mtime
+        except OSError:
+            continue
+        if BOOT_MTIME and mtime != BOOT_MTIME and not agy_lock.locked() and not active_watches:
+            try:
+                (APP_DIR / "reloaded").write_text("1", encoding="utf-8")
+            except OSError:
+                pass
+            log.info("bot.py updated on disk; stopping for supervisor restart")
+            app.stop_running()
+            return
+
+
 async def post_init(app: Application) -> None:
+    global _reload_task
     if MAC:
         await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS],
                                       scope=BotCommandScopeChat(CFG["user_id"]))
@@ -1390,10 +1785,23 @@ async def post_init(app: Application) -> None:
         await wsl_env()
     except RuntimeError as e:
         log.warning("%s", e)
+    reloaded_marker = APP_DIR / "reloaded"
+    was_reloaded = reloaded_marker.is_file()
+    reloaded_marker.unlink(missing_ok=True)
     await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS])
-    await app.bot.send_message(
-        CFG["user_id"], f"🤖 {os.environ.get('COMPUTERNAME', 'PC')} 봇 연결됨", disable_notification=True
-    )
+    if not was_reloaded:
+        await app.bot.send_message(
+            CFG["user_id"], f"🤖 {os.environ.get('COMPUTERNAME', 'PC')} 봇 연결됨", disable_notification=True
+        )
+    if app.running:
+        _reload_task = asyncio.create_task(watch_self_update(app))
+
+
+async def post_shutdown(app: Application) -> None:
+    global _reload_task
+    if _reload_task and not _reload_task.done():
+        _reload_task.cancel()
+    _reload_task = None
 
 
 def register_handlers(app: Application) -> None:
@@ -1409,6 +1817,7 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("lock", cmd_lock))
     app.add_handler(CommandHandler("screenoff", cmd_screenoff))
+    app.add_handler(CommandHandler("agent", cmd_agent))
     app.add_handler(CommandHandler("btw", cmd_btw))
     app.add_handler(CommandHandler("to", cmd_to))
     if not MAC:
@@ -1452,7 +1861,14 @@ def main() -> int:
         log.error("config missing or incomplete: %s (run telegram-bot/setup.sh)", CONFIG_FILE)
         return EXIT_NO_CONFIG
 
-    app = Application.builder().token(CFG["token"]).concurrent_updates(not MAC).post_init(post_init).build()
+    app = (
+        Application.builder()
+        .token(CFG["token"])
+        .concurrent_updates(not MAC)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
     register_handlers(app)
     log.info("starting")
     app.run_polling(timeout=30, allowed_updates=["message", "callback_query"])

@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 import argparse
+import fnmatch
+import importlib.util
 import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -57,15 +61,38 @@ def codex_dir() -> Path:
     return HOME / ".codex"
 
 
-def find_bin(name: str, extra: tuple[str, ...] = ()) -> str | None:
-    path_dirs = [
+def _search_path() -> str:
+    candidates = [
         str(HOME / ".local/bin"),
+        str(DATA_HOME / "pnpm/bin"),
+        str(DATA_HOME / "pnpm"),
+        str(DATA_HOME / "mise/shims"),
         "/opt/homebrew/bin",
         "/home/linuxbrew/.linuxbrew/bin",
+        "/home/linuxbrew/.linuxbrew/sbin",
         "/usr/local/bin",
         *(os.environ.get("PATH") or "").split(os.pathsep),
     ]
-    found = shutil.which(name, path=os.pathsep.join(d for d in path_dirs if d))
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for d in candidates:
+        if d and d not in seen:
+            seen.add(d)
+            ordered.append(d)
+    return os.pathsep.join(ordered)
+
+
+def _tool_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["PATH"] = _search_path()
+    env.setdefault("XDG_CONFIG_HOME", str(HOME / ".config"))
+    env.setdefault("XDG_DATA_HOME", str(DATA_HOME))
+    env.setdefault("XDG_STATE_HOME", str(STATE_HOME))
+    return env
+
+
+def find_bin(name: str, extra: tuple[str, ...] = ()) -> str | None:
+    found = shutil.which(name, path=_search_path())
     if found:
         return found
     for raw in extra:
@@ -173,24 +200,54 @@ def descendants(root_pid: int, children: dict[int, list[int]]) -> set[int]:
     return seen
 
 
+def darwin_user_temp_dir() -> str:
+    if sys.platform != "darwin":
+        return ""
+    try:
+        out = subprocess.check_output(
+            ["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        ).strip()
+        return out if out and os.path.isdir(out) else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def discover_kitty_sockets() -> list[str]:
     uris = []
     seen = set()
     env_uri = (os.environ.get("KITTY_LISTEN_ON") or "").strip()
     if env_uri:
-        seen.add(env_uri)
-        uris.append(env_uri)
+        key = env_uri[5:] if env_uri.startswith("unix:") else env_uri
+        if not env_uri.startswith("unix:") or os.path.exists(key):
+            seen.add(key)
+            uris.append(env_uri)
     uid = os.getuid()
-    for sock in sorted(Path("/tmp").glob("kitty*"), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True):
-        try:
-            st = sock.stat()
-        except OSError:
-            continue
-        if st.st_uid == uid and stat.S_ISSOCK(st.st_mode):
-            uri = f"unix:{sock}"
-            if uri not in seen:
-                seen.add(uri)
-                uris.append(uri)
+    dirs: list[Path] = []
+    for raw_dir in (
+        os.environ.get("TMPDIR"),
+        darwin_user_temp_dir() if not os.environ.get("TMPDIR") else "",
+        os.environ.get("XDG_RUNTIME_DIR"),
+        "/tmp",
+        tempfile.gettempdir(),
+    ):
+        if raw_dir:
+            p = Path(raw_dir)
+            if p.is_dir() and p not in dirs:
+                dirs.append(p)
+    for d in dirs:
+        for sock in sorted(d.glob("kitty*"), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True):
+            try:
+                st = sock.stat()
+            except OSError:
+                continue
+            if st.st_uid == uid and stat.S_ISSOCK(st.st_mode):
+                key = str(sock)
+                if key not in seen:
+                    seen.add(key)
+                    uris.append(f"unix:{sock}")
     return uris
 
 
@@ -908,6 +965,7 @@ def all_sessions() -> list[dict]:
         + codex_sessions(procs, terms, mail_pid, mail_native)
         + agy_sessions(procs, terms, mail_pid)
     )
+    annotate_remote_policy(sessions)
     sessions.sort(key=lambda s: s["since"], reverse=True)
     return sessions
 
@@ -917,7 +975,14 @@ def resolve_session(sessions: list[dict], target: str) -> dict | None:
     if not raw:
         return None
     low = raw.lower()
-    ordered = sorted(sessions, key=lambda s: (0 if s["status"] == "idle" else 1, -s["since"]))
+    ordered = sorted(
+        sessions,
+        key=lambda s: (
+            0 if s.get("remote_allowed", True) else 1,
+            0 if s["status"] == "idle" else 1,
+            -s["since"],
+        ),
+    )
     for s in ordered:
         if raw == s["id"] or (s["native_id"] and raw == s["native_id"]) or raw == str(s["pid"]):
             return s
@@ -1000,6 +1065,7 @@ def send_to_mailbox(s: dict, message: str) -> dict:
         ],
         text=True,
         timeout=5,
+        env=_tool_env(),
     )
     return json.loads(out)
 
@@ -1061,10 +1127,34 @@ def cmd_send(target: str, message: str) -> int:
     if not text:
         print(json.dumps({"ok": False, "error": "보낼 메시지가 비어 있어요"}, ensure_ascii=False))
         return 1
+    try:
+        guard, blocked_paths, blocked_names, workspaces, home = load_workspace_policy()
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": f"워크스페이스 정책을 읽지 못했어요: {exc}"}, ensure_ascii=False))
+        return 1
+    msg_err = check_remote_instruction(text, guard, blocked_paths, blocked_names, workspaces, home)
+    if msg_err:
+        print(json.dumps({"ok": False, "error": msg_err}, ensure_ascii=False))
+        return 1
     sessions = all_sessions()
     s = resolve_session(sessions, target)
     if s is None:
-        print(json.dumps({"ok": False, "error": f"실행 중인 세션을 못 찾았어요: {target}"}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "reason": "not_found", "error": f"실행 중인 세션을 못 찾았어요: {target}"}, ensure_ascii=False))
+        return 1
+    raw_cwd = str(s.get("raw_cwd") or "")
+    if not s.get("remote_allowed", True) or not is_remote_allowed_cwd(
+        raw_cwd, guard, blocked_paths, blocked_names, workspaces, home
+    ):
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "reason": "locked",
+                    "error": f"보안 정책상 허용된 워크스페이스 세션에만 원격 지시를 보낼 수 있어요: {s.get('cwd') or target}",
+                },
+                ensure_ascii=False,
+            )
+        )
         return 1
     mail_res = send_to_mailbox(s, text)
     term = s.get("terminal")
@@ -1143,6 +1233,7 @@ def get_session(target: str) -> dict | None:
             if raw == s["id"] or (s["native_id"] and raw == s["native_id"]) or raw == str(s["pid"])
         ]
         if exact:
+            annotate_remote_policy(exact)
             return resolve_session(exact, raw)
     if terms is None:
         terms = terminal_map(children)
@@ -1151,14 +1242,688 @@ def get_session(target: str) -> dict | None:
         + codex_sessions(procs, terms, mail_pid, mail_native)
         + agy_sessions(procs, terms, mail_pid)
     )
+    annotate_remote_policy(sessions)
     sessions.sort(key=lambda s: s["since"], reverse=True)
     return resolve_session(sessions, raw)
+
+
+def _load_guard_module():
+    guard_path = Path(__file__).resolve().parent / "agy-guard.py"
+    spec = importlib.util.spec_from_file_location("tg_agy_guard", guard_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _read_env_json() -> dict:
+    raw = os.environ.get("TG_ENV", "").strip()
+    if not raw:
+        env_script = Path(__file__).resolve().parent / "env.sh"
+        raw = subprocess.check_output(["/bin/bash", str(env_script)], text=True, timeout=10, env=_tool_env()).strip()
+    return json.loads(raw)
+
+
+def load_workspace_policy() -> tuple[object, list[str], list[str], list[str], str]:
+    guard = _load_guard_module()
+    env = _read_env_json()
+    blocked = env.get("blocked") or {}
+    blocked_paths = guard.expand_roots(blocked.get("paths") or [])
+    blocked_names = [n.lower() for n in (blocked.get("names") or [])]
+    home = env.get("home") or str(HOME)
+    raw_ws = env.get("workspaces") or [os.path.join(home, "Workspace")]
+    workspaces = guard.expand_roots(raw_ws)
+    return guard, blocked_paths, blocked_names, workspaces, home
+
+
+def infer_win_home(blocked_paths: list[str]) -> str:
+    raw = os.environ.get("TG_ENV", "").strip()
+    if raw:
+        try:
+            wh = str(json.loads(raw).get("win_home") or "").strip()
+            if wh:
+                return os.path.normpath(wh).rstrip("/")
+        except ValueError:
+            pass
+    for bp in blocked_paths:
+        m = re.match(r"^(/mnt/[a-zA-Z]/Users/[^/]+)(?:/|$)", bp)
+        if m:
+            return m.group(1)
+    if sys.platform.startswith("linux") and os.environ.get("WSL_DISTRO_NAME"):
+        try:
+            wh = str(_read_env_json().get("win_home") or "").strip()
+            if wh:
+                return os.path.normpath(wh).rstrip("/")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return ""
+
+
+def is_remote_allowed_cwd(
+    raw_cwd: str,
+    guard,
+    blocked_paths: list[str],
+    blocked_names: list[str],
+    workspaces: list[str],
+    home: str,
+) -> bool:
+    if not raw_cwd:
+        return False
+    if guard.is_blocked_path(raw_cwd, blocked_paths, blocked_names, home):
+        return False
+    return bool(guard.is_in_workspaces(raw_cwd, workspaces, home))
+
+
+def annotate_remote_policy(sessions: list[dict]) -> None:
+    try:
+        guard, blocked_paths, blocked_names, workspaces, home = load_workspace_policy()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        for s in sessions:
+            s["remote_allowed"] = False
+        return
+    for s in sessions:
+        raw_cwd = str(s.get("raw_cwd") or "")
+        if raw_cwd and guard.is_blocked_path(raw_cwd, blocked_paths, blocked_names, home):
+            s["prompt"] = ""
+            s["reply"] = ""
+            s["full_reply"] = ""
+            s["remote_allowed"] = False
+        else:
+            s["remote_allowed"] = is_remote_allowed_cwd(raw_cwd, guard, blocked_paths, blocked_names, workspaces, home)
+
+
+def check_remote_instruction(
+    message: str,
+    guard,
+    blocked_paths: list[str],
+    blocked_names: list[str],
+    workspaces: list[str],
+    home: str,
+) -> str:
+    text = (message or "").strip()
+    if not text:
+        return ""
+    if re.search(r"(?i)[\\/]\.dotfiles(?![A-Za-z0-9_-])", text):
+        return "보안 정책상 dotfiles 또는 보호된 민감 경로를 대상으로 하는 원격 지시는 전달할 수 없어요"
+    dotfiles_in_ws = any((Path(ws) / "dotfiles").exists() or (Path(ws) / ".dotfiles").exists() for ws in workspaces)
+    if not dotfiles_in_ws and re.search(r"(?i)(?<![A-Za-z0-9_/-])\.?dotfiles(?![A-Za-z0-9_-])", text):
+        return "보안 정책상 dotfiles 또는 보호된 민감 경로를 대상으로 하는 원격 지시는 전달할 수 없어요"
+
+    for raw_tok in re.split(r"[\s'\"`(),;<>]+", text):
+        if not raw_tok:
+            continue
+        norm_tok = raw_tok.replace("$HOME/", f"{home}/")
+        m_win = re.match(r"^([A-Za-z]):[\\/]([A-Za-z0-9._/\\@:-]+)", norm_tok)
+        if m_win:
+            drive_path = f"/mnt/{m_win.group(1).lower()}/{m_win.group(2).replace(chr(92), '/')}"
+            if guard.is_blocked_path(drive_path, blocked_paths, blocked_names, home):
+                return "보안 정책상 dotfiles 또는 보호된 민감 경로를 대상으로 하는 원격 지시는 전달할 수 없어요"
+        m_path = re.match(r"^([~/][A-Za-z0-9._/@:-]+)", norm_tok)
+        if m_path:
+            cand = m_path.group(1)
+            if guard.is_blocked_path(cand, blocked_paths, blocked_names, home):
+                return "보안 정책상 dotfiles 또는 보호된 민감 경로를 대상으로 하는 원격 지시는 전달할 수 없어요"
+        m_name = re.match(
+            r"^(\.env(?:\.[A-Za-z0-9._-]+)?|id_rsa[A-Za-z0-9._-]*|id_ed25519[A-Za-z0-9._-]*|[A-Za-z0-9._-]+\.(?:pem|key|kdbx))",
+            norm_tok,
+            re.IGNORECASE,
+        )
+        if m_name and guard.is_blocked_path(m_name.group(1), blocked_paths, blocked_names, home):
+            return "보안 정책상 dotfiles 또는 보호된 민감 경로를 대상으로 하는 원격 지시는 전달할 수 없어요"
+    return ""
+
+
+def write_remote_session_settings(tool: str, blocked_paths: list[str], home: str, win_home: str = "") -> Path:
+    state_dir = STATE_HOME / "telegram-bot"
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(state_dir, 0o700)
+    except OSError:
+        pass
+
+    home_clean = os.path.normpath(home).rstrip("/")
+    config_dir = os.path.normpath(os.path.join(home_clean, ".config"))
+    gemini_dir = os.path.normpath(os.path.join(home_clean, ".gemini"))
+    eff_win = os.path.normpath(win_home).rstrip("/") if win_home else infer_win_home(blocked_paths)
+    win_dotfiles = f"{eff_win}/.dotfiles" if eff_win else ""
+    win_appdata = f"{eff_win}/AppData" if eff_win else ""
+
+    if tool == "claude":
+        out_path = state_dir / "remote-claude-settings.json"
+        claude_deny = [
+            "Edit(~/.config/**)",
+            "Write(~/.config/**)",
+            "Edit(~/Library/**)",
+            "Write(~/Library/**)",
+            "Edit(~/.gemini/**)",
+            "Write(~/.gemini/**)",
+            "Read(~/.config/telegram-bot/**)",
+            "Read(~/.local/state/telegram-bot/**)",
+            "Edit(~/.zshrc)",
+            "Write(~/.zshrc)",
+            "Edit(~/.zshenv)",
+            "Write(~/.zshenv)",
+            "Edit(~/.zprofile)",
+            "Write(~/.zprofile)",
+        ]
+        if eff_win:
+            claude_deny.extend([
+                f"Edit({win_dotfiles}/**)",
+                f"Write({win_dotfiles}/**)",
+                f"Edit({win_appdata}/**)",
+                f"Write({win_appdata}/**)",
+            ])
+        for bp in blocked_paths:
+            bp_clean = os.path.normpath(bp).rstrip("/")
+            if bp_clean == gemini_dir or bp_clean.startswith(gemini_dir + "/"):
+                continue
+            for verb in ("Read", "Edit", "Write"):
+                rule = f"{verb}({bp_clean}/**)"
+                if rule not in claude_deny:
+                    claude_deny.append(rule)
+        payload = {"permissions": {"deny": claude_deny}}
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(out_path, 0o600)
+        return out_path
+
+    base_perms: dict = {}
+    base_file = AGY_APP_DIR / "settings.json"
+    if base_file.is_file():
+        try:
+            base_perms = (json.loads(base_file.read_text(encoding="utf-8")).get("permissions") or {})
+        except (OSError, ValueError):
+            base_perms = {}
+
+    protected_write_roots = [config_dir, gemini_dir]
+    if eff_win:
+        protected_write_roots.extend([win_dotfiles, win_appdata])
+
+    filtered_allow: list[str] = []
+    for entry in base_perms.get("allow") or []:
+        s = str(entry)
+        if s == "write_file(*)":
+            continue
+        if s.startswith("write_file(") and s.endswith(")"):
+            inner = os.path.normpath(os.path.expanduser(s[len("write_file("):-1])).rstrip("/")
+            if any(inner == r or inner.startswith(r + "/") for r in protected_write_roots):
+                continue
+        if s not in filtered_allow:
+            filtered_allow.append(s)
+
+    deny_set = set(str(x) for x in (base_perms.get("deny") or []))
+    deny_set.update({
+        f"write_file({config_dir})",
+        f"write_file({home_clean}/Library)",
+        f"write_file({gemini_dir}/config)",
+        f"write_file({AGY_APP_DIR}/settings.json)",
+        f"write_file({home_clean}/.zshrc)",
+        f"write_file({home_clean}/.zshenv)",
+        f"write_file({home_clean}/.zprofile)",
+    })
+    if eff_win:
+        deny_set.add(f"write_file({win_dotfiles})")
+        deny_set.add(f"write_file({win_appdata})")
+    for bp in blocked_paths:
+        bp_clean = os.path.normpath(bp).rstrip("/")
+        if bp_clean == gemini_dir or bp_clean.startswith(gemini_dir + "/"):
+            continue
+        deny_set.add(f"read_file({bp_clean})")
+        deny_set.add(f"write_file({bp_clean})")
+
+    out_path = state_dir / "remote-agy-settings.json"
+    payload = {
+        "permissions": {
+            "allow": filtered_allow,
+            "ask": list(base_perms.get("ask") or []),
+            "deny": sorted(deny_set),
+        }
+    }
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.chmod(out_path, 0o600)
+    return out_path
+
+
+def resolve_start_directory(
+    raw_target: str,
+    guard,
+    blocked_paths: list[str],
+    blocked_names: list[str],
+    workspaces: list[str],
+    home: str,
+) -> tuple[str | None, str]:
+    target = (raw_target or "").strip()
+    if not target:
+        return None, "세션을 열 폴더를 지정해 주세요"
+
+    candidates: list[Path] = []
+    if target.startswith(("~", "/", "./", "../")) or target in (".", ".."):
+        candidates.append(Path(target).expanduser())
+    else:
+        seen_real: set[str] = set()
+        for ws in workspaces:
+            direct = Path(ws) / target
+            if direct.is_dir():
+                rp = os.path.realpath(str(direct))
+                if rp not in seen_real:
+                    seen_real.add(rp)
+                    candidates.append(direct)
+        if not candidates and "/" not in target and "\\" not in target:
+            for ws in workspaces:
+                ws_path = Path(ws)
+                if not ws_path.is_dir():
+                    continue
+                for child in sorted(ws_path.iterdir()):
+                    if not child.is_dir() or child.name.startswith("."):
+                        continue
+                    nested = child / target
+                    if nested.is_dir():
+                        rp = os.path.realpath(str(nested))
+                        if rp not in seen_real:
+                            seen_real.add(rp)
+                            candidates.append(nested)
+        if len(candidates) > 1:
+            shown = ", ".join(display_path(os.path.realpath(str(c))) for c in candidates[:5])
+            return None, f"일치하는 폴더가 여러 개예요 ({shown}). 경로를 더 구체적으로 적어 주세요"
+
+    if not candidates:
+        return None, f"워크스페이스에서 폴더를 찾지 못했어요: {target}"
+
+    chosen = candidates[0]
+    if not chosen.is_dir():
+        return None, f"폴더가 존재하지 않아요: {target}"
+    resolved = os.path.realpath(str(chosen))
+    if guard.is_blocked_path(str(chosen), blocked_paths, blocked_names, home) or guard.is_blocked_path(
+        resolved, blocked_paths, blocked_names, home
+    ):
+        return None, f"보호된 경로에서는 세션을 열 수 없어요: {display_path(resolved)}"
+    if not guard.is_in_workspaces(str(chosen), workspaces, home) or not guard.is_in_workspaces(
+        resolved, workspaces, home
+    ):
+        return None, f"허용된 워크스페이스 폴더 안에서만 세션을 열 수 있어요: {display_path(resolved)}"
+    return resolved, ""
+
+
+def launch_terminal_tab(cwd: str, title: str, run_cmd: list[str]) -> dict:
+    term_mcp = DOTFILES / "bin/term-mcp"
+    tenv = _tool_env()
+    base_argv = [
+        sys.executable,
+        str(term_mcp),
+        "run",
+        "--target",
+        "tab",
+        "--cwd",
+        cwd,
+        "--title",
+        title,
+        "--",
+        *run_cmd,
+    ]
+    proc = subprocess.run(base_argv, capture_output=True, text=True, timeout=10, env=tenv)
+    if proc.returncode == 0:
+        return json.loads(proc.stdout)
+
+    err_msg = (proc.stderr or proc.stdout or "").strip()
+    if "No active kitty or tmux session detected" in err_msg:
+        bootstrapped = False
+        if sys.platform == "darwin" and any(
+            Path(p).expanduser().is_dir() for p in ("/Applications/kitty.app", "~/Applications/kitty.app")
+        ):
+            subprocess.run(["/usr/bin/open", "-g", "-a", "kitty"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            kitten = kitten_bin()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                time.sleep(0.25)
+                for uri in discover_kitty_sockets():
+                    if not kitten:
+                        break
+                    probe = subprocess.run(
+                        [kitten, "@", "--to", uri, "ls"],
+                        capture_output=True,
+                        text=True,
+                        timeout=2,
+                        env=tenv,
+                    )
+                    if probe.returncode == 0 and probe.stdout.strip().startswith("["):
+                        bootstrapped = True
+                        break
+                if bootstrapped:
+                    break
+        if not bootstrapped:
+            tmux = tmux_bin()
+            if tmux:
+                zsh_exe = find_bin("zsh")
+                if zsh_exe:
+                    sp = subprocess.run(
+                        [
+                            zsh_exe,
+                            "-lc",
+                            'tmux set-environment -g WSL_INTEROP "$WSL_INTEROP" 2>/dev/null || true; '
+                            'exec tmux new-session -d -s main -c "$1"',
+                            "tg-tmux-boot",
+                            cwd,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        env=tenv,
+                    )
+                else:
+                    sp = subprocess.run(
+                        [tmux, "new-session", "-d", "-s", "main", "-c", cwd],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        env=tenv,
+                    )
+                bootstrapped = sp.returncode == 0
+        if bootstrapped:
+            proc2 = subprocess.run(base_argv, capture_output=True, text=True, timeout=10, env=tenv)
+            if proc2.returncode == 0:
+                return json.loads(proc2.stdout)
+            err_msg = (proc2.stderr or proc2.stdout or err_msg).strip()
+
+    raise RuntimeError(err_msg or "터미널 탭을 열지 못했어요")
+
+
+def cmd_start(tool: str, target_dir: str, message: str) -> int:
+    raw_dir = (target_dir or "").strip()
+    eff_tool = (tool or "").strip().lower()
+    if not eff_tool:
+        if ":" in raw_dir and raw_dir.split(":", 1)[0].strip().lower() in ("agy", "claude", "codex"):
+            eff_tool, raw_dir = raw_dir.split(":", 1)
+            eff_tool, raw_dir = eff_tool.strip().lower(), raw_dir.strip()
+        else:
+            eff_tool = "agy"
+    elif ":" in raw_dir and raw_dir.split(":", 1)[0].strip().lower() == eff_tool:
+        raw_dir = raw_dir.split(":", 1)[1].strip()
+
+    if eff_tool not in ("agy", "claude", "codex"):
+        print(json.dumps({"ok": False, "error": f"지원하지 않는 에이전트예요: {eff_tool} (agy, claude, codex)"}, ensure_ascii=False))
+        return 1
+    if not find_bin(eff_tool):
+        print(json.dumps({"ok": False, "error": f"{eff_tool} 실행 파일을 찾지 못했어요"}, ensure_ascii=False))
+        return 1
+
+    try:
+        guard, blocked_paths, blocked_names, workspaces, home = load_workspace_policy()
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": f"워크스페이스 정책을 읽지 못했어요: {exc}"}, ensure_ascii=False))
+        return 1
+
+    resolved_cwd, dir_err = resolve_start_directory(raw_dir, guard, blocked_paths, blocked_names, workspaces, home)
+    if not resolved_cwd:
+        print(json.dumps({"ok": False, "error": dir_err}, ensure_ascii=False))
+        return 1
+
+    prompt = (message or "").strip()
+    if prompt:
+        msg_err = check_remote_instruction(prompt, guard, blocked_paths, blocked_names, workspaces, home)
+        if msg_err:
+            print(json.dumps({"ok": False, "error": msg_err}, ensure_ascii=False))
+            return 1
+
+    zsh_exe = find_bin("zsh") or "/bin/zsh"
+    if eff_tool == "agy":
+        settings_path = write_remote_session_settings("agy", blocked_paths, home)
+        agent_argv = ["agy", "--mode", "auto", "--sandbox", "--settings", str(settings_path), *(["-i", prompt] if prompt else [])]
+    elif eff_tool == "claude":
+        settings_path = write_remote_session_settings("claude", blocked_paths, home)
+        agent_argv = ["claude", "--permission-mode", "auto", "--settings", str(settings_path), *([prompt] if prompt else [])]
+    else:
+        agent_argv = ["codex", "--sandbox", "workspace-write", "--approve-for-me", *([prompt] if prompt else [])]
+
+    boot_script = (
+        'if [[ "$1" == agy ]]; then '
+        'shift; '
+        'xauth="${XDG_RUNTIME_DIR:-/run/user/$UID}/kiro-clipboard.Xauthority"; '
+        'if [[ -n "${WSL_DISTRO_NAME:-}" ]] && { [[ -S /tmp/.X11-unix/X99 && -r "$xauth" ]] || systemctl --user start kiro-clipboard-xvfb.service >/dev/null 2>&1; }; then '
+        'DISPLAY=:99 XAUTHORITY="$xauth" command agy "$@"; '
+        'else command agy "$@"; fi; '
+        'if [[ -n "${TMUX_PANE:-}" && -t 1 ]]; then '
+        'sh "${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/claude/hooks/tmux-status.sh" clear </dev/null; '
+        'fi; '
+        'else '
+        'source "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/.aliases" 2>/dev/null || true; '
+        '"$@"; '
+        'fi; '
+        f'exec "{zsh_exe}" -l'
+    )
+    run_cmd = [zsh_exe, "-lc", boot_script, "tg-session", *agent_argv]
+    before_pids = {s["pid"] for s in all_sessions() if s["tool"] == eff_tool}
+    folder = Path(resolved_cwd).name or eff_tool
+
+    try:
+        term_info = launch_terminal_tab(resolved_cwd, f"{eff_tool}:{folder}", run_cmd)
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+
+    win_id = str(term_info.get("window_id") or "")
+    matched: dict | None = None
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        for s in all_sessions():
+            if s["tool"] != eff_tool:
+                continue
+            s_term = s.get("terminal") or {}
+            if win_id and str(s_term.get("target") or "") == win_id:
+                matched = s
+                break
+            if s["pid"] not in before_pids and paths_same(s.get("raw_cwd") or "", resolved_cwd):
+                matched = s
+                break
+        if matched is not None:
+            break
+
+    if matched is None:
+        print(json.dumps({"ok": False, "error": f"터미널 탭({win_id})은 열었지만 {eff_tool} 프로세스 시작을 확인하지 못했어요"}, ensure_ascii=False))
+        return 1
+
+    ensure_mail_session(matched)
+    print(json.dumps({"ok": True, "prompted": bool(prompt), "terminal": term_info, "session": matched}, ensure_ascii=False))
+    return 0
+
+
+PROJECT_MARKERS = (
+    "package.json",
+    "pyproject.toml",
+    "Cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    ".git",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "wrangler.toml",
+    "wrangler.jsonc",
+)
+NON_PROJECT_SUBDIRS = {
+    "node_modules", "dist", "build", "target", "venv", ".venv", "__pycache__",
+    "docs", "www", "src", "tests", "test", "public", "assets", "scripts", "tools", "lib", "bin",
+}
+
+
+def list_workspace_projects() -> list[dict]:
+    try:
+        guard, blocked_paths, blocked_names, workspaces, home = load_workspace_policy()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    seen_real: set[str] = set()
+    items: list[dict] = []
+    for ws in workspaces:
+        ws_path = Path(ws)
+        if not ws_path.is_dir():
+            continue
+        try:
+            children = sorted(ws_path.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith(".") or not child.is_dir():
+                continue
+            rp = os.path.realpath(str(child))
+            if rp in seen_real or not is_remote_allowed_cwd(rp, guard, blocked_paths, blocked_names, workspaces, home):
+                continue
+            seen_real.add(rp)
+            items.append({"label": child.name, "target": child.name, "cwd": display_path(rp)})
+            try:
+                subs = sorted(child.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for sub in subs:
+                if sub.name.startswith(".") or sub.name.lower() in NON_PROJECT_SUBDIRS or not sub.is_dir():
+                    continue
+                if not any((sub / marker).exists() for marker in PROJECT_MARKERS):
+                    continue
+                sub_rp = os.path.realpath(str(sub))
+                if sub_rp in seen_real or not is_remote_allowed_cwd(
+                    sub_rp, guard, blocked_paths, blocked_names, workspaces, home
+                ):
+                    continue
+                seen_real.add(sub_rp)
+                rel = f"{child.name}/{sub.name}"
+                items.append({"label": rel, "target": rel, "cwd": display_path(sub_rp)})
+    return items
+
+
+def cmd_projects() -> int:
+    print(json.dumps(list_workspace_projects(), ensure_ascii=False))
+    return 0
+
+
+def cmd_resolve(target: str) -> int:
+    try:
+        guard, blocked_paths, blocked_names, workspaces, home = load_workspace_policy()
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": f"워크스페이스 정책을 읽지 못했어요: {exc}"}, ensure_ascii=False))
+        return 1
+    s = resolve_session(all_sessions(), target)
+    if s is None:
+        print(json.dumps({"ok": False, "reason": "not_found", "error": f"실행 중인 세션을 못 찾았어요: {target}"}, ensure_ascii=False))
+        return 1
+    raw_cwd = str(s.get("raw_cwd") or "")
+    if not s.get("remote_allowed", True) or not is_remote_allowed_cwd(
+        raw_cwd, guard, blocked_paths, blocked_names, workspaces, home
+    ):
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "reason": "locked",
+                    "error": f"보안 정책상 허용된 워크스페이스 세션만 원격으로 연결·종료할 수 있어요: {s.get('cwd') or target}",
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 1
+    print(json.dumps({"ok": True, "session": s}, ensure_ascii=False))
+    return 0
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def close_terminal_session(s: dict) -> bool:
+    term = s.get("terminal") or {}
+    backend = term.get("backend")
+    target = str(term.get("target") or "")
+    closed_term = False
+    if backend == "kitty" and term.get("socket") and target:
+        kitten = kitten_bin()
+        if kitten:
+            proc = subprocess.run(
+                [kitten, "@", "--to", str(term["socket"]), "close-window", "--match", f"id:{target}"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            closed_term = proc.returncode == 0
+    elif backend == "tmux" and target:
+        tmux = tmux_bin()
+        if tmux:
+            proc = subprocess.run(
+                [tmux, "kill-pane", "-t", target],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            closed_term = proc.returncode == 0
+
+    pid = int(s.get("pid") or 0)
+    if pid > 1 and pid != os.getpid():
+        deadline = time.monotonic() + (1.2 if closed_term else 0.1)
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(0.1)
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                closed_term = True
+            except OSError:
+                pass
+    return closed_term or not _pid_alive(pid)
+
+
+def remove_mail_session(session_id: str) -> None:
+    if not session_id or not MAIL_DB.is_file():
+        return
+    try:
+        conn = sqlite3.connect(str(MAIL_DB), timeout=3.0, isolation_level=None)
+        try:
+            conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+
+
+def cmd_close(target: str) -> int:
+    try:
+        guard, blocked_paths, blocked_names, workspaces, home = load_workspace_policy()
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": f"워크스페이스 정책을 읽지 못했어요: {exc}"}, ensure_ascii=False))
+        return 1
+    s = resolve_session(all_sessions(), target)
+    if s is None:
+        print(json.dumps({"ok": False, "reason": "not_found", "error": f"실행 중인 세션을 못 찾았어요: {target}"}, ensure_ascii=False))
+        return 1
+    raw_cwd = str(s.get("raw_cwd") or "")
+    if not s.get("remote_allowed", True) or not is_remote_allowed_cwd(
+        raw_cwd, guard, blocked_paths, blocked_names, workspaces, home
+    ):
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "reason": "locked",
+                    "error": f"보안 정책상 허용된 워크스페이스 세션만 원격으로 닫을 수 있어요: {s.get('cwd') or target}",
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 1
+    if not close_terminal_session(s):
+        print(json.dumps({"ok": False, "error": f"세션을 닫지 못했어요: {s['id']}"}, ensure_ascii=False))
+        return 1
+    remove_mail_session(str(s.get("id") or ""))
+    print(json.dumps({"ok": True, "session": s}, ensure_ascii=False))
+    return 0
 
 
 def cmd_get(target: str) -> int:
     s = get_session(target)
     if s is None:
-        print(json.dumps({"ok": False, "error": f"세션을 못 찾았어요: {target}"}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "reason": "not_found", "error": f"세션을 못 찾았어요: {target}"}, ensure_ascii=False))
         return 1
     print(json.dumps({"ok": True, "session": s}, ensure_ascii=False))
     return 0
@@ -1171,21 +1936,39 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="sessions.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list")
+    sub.add_parser("projects")
     p_get = sub.add_parser("get")
     p_get.add_argument("target")
+    p_res = sub.add_parser("resolve")
+    p_res.add_argument("target")
     p_wake = sub.add_parser("wake")
     p_wake.add_argument("target")
+    p_close = sub.add_parser("close")
+    p_close.add_argument("target")
     p_send = sub.add_parser("send")
     p_send.add_argument("target")
     p_send.add_argument("-m", "--message", default="")
+    p_start = sub.add_parser("start")
+    p_start.add_argument("-t", "--tool", default="")
+    p_start.add_argument("target_dir")
+    p_start.add_argument("-m", "--message", default="")
     args = parser.parse_args()
+    if args.cmd == "projects":
+        return cmd_projects()
     if args.cmd == "get":
         return cmd_get(args.target)
+    if args.cmd == "resolve":
+        return cmd_resolve(args.target)
     if args.cmd == "wake":
         return cmd_wake(args.target)
+    if args.cmd == "close":
+        return cmd_close(args.target)
     if args.cmd == "send":
         msg = args.message if args.message else sys.stdin.read()
         return cmd_send(args.target, msg)
+    if args.cmd == "start":
+        msg = args.message if args.message else ("" if sys.stdin.isatty() else sys.stdin.read())
+        return cmd_start(args.tool, args.target_dir, msg)
     print(json.dumps(all_sessions(), ensure_ascii=False))
     return 0
 

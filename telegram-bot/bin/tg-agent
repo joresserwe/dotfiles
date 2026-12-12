@@ -16,7 +16,7 @@ def die(msg: str) -> None:
 
 def main() -> int:
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
-        print("usage:\n  tg-agent list\n  tg-agent send <target> <message>")
+        print("usage:\n  tg-agent list\n  tg-agent send <target> <message>\n  tg-agent start [agy|claude|codex] <workspace_dir> [message]")
         return 0
     sub = sys.argv[1]
     if sub == "list":
@@ -67,6 +67,48 @@ def main() -> int:
                 fh.write(json.dumps(action, ensure_ascii=False) + "\n")
         s = res["session"]
         print(f"sent ({res['state']}): {s['id']} [{s['tool']} · {s['name']}] @ {s['cwd']}")
+        return 0
+
+    if sub in ("start", "new"):
+        rest = sys.argv[2:]
+        if not rest or (len(rest) == 1 and rest[0].lower() in ("agy", "claude", "codex")):
+            die("usage: tg-agent start [agy|claude|codex] <workspace_dir> [message]")
+        if rest[0].lower() in ("agy", "claude", "codex"):
+            tool = rest[0].lower()
+            target_dir = rest[1]
+            message = " ".join(rest[2:]).strip()
+        else:
+            tool = ""
+            target_dir = rest[0]
+            message = " ".join(rest[1:]).strip()
+        cmd = [sys.executable, str(SESSIONS), "start"]
+        if tool:
+            cmd.extend(["--tool", tool])
+        cmd.append(target_dir)
+        proc = subprocess.run(
+            cmd,
+            input=message,
+            text=True,
+            capture_output=True,
+            timeout=25,
+        )
+        try:
+            res = json.loads((proc.stdout or "").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            die((proc.stderr or proc.stdout or "failed to start session").strip())
+        if not res.get("ok"):
+            die(res.get("error") or "failed to start session")
+        s = res["session"]
+        actions_path = os.environ.get("TG_ACTIONS", "")
+        if actions_path and res.get("prompted"):
+            action = {
+                "cmd": "watch_agent",
+                "args": [s["id"], "woken", "0", "0"],
+            }
+            with open(actions_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(action, ensure_ascii=False) + "\n")
+        mode = "prompted" if res.get("prompted") else "idle"
+        print(f"started ({mode}): {s['id']} [{s['tool']} · {s['name']}] @ {s['cwd']}")
         return 0
 
     die(f"unknown subcommand: {sub}")
