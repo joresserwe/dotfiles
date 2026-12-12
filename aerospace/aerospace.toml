@@ -171,7 +171,6 @@ alt-shift-g = []
 alt-shift-i = []
 alt-shift-o = []
 alt-shift-q = []
-alt-shift-r = []
 alt-shift-v = []
 alt-shift-w = []
 alt-shift-x = []
@@ -219,6 +218,7 @@ alt-m = 'fullscreen'
 alt-shift-m = 'exec-and-forget exec "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/minimize.sh"'
 
 alt-shift-s = 'exec-and-forget open macshot://capture'
+alt-shift-r = 'exec-and-forget open macshot://record'
 alt-shift-t = 'layout tiles horizontal vertical'
 
 # Focus monitor (alt-[ / alt-])
