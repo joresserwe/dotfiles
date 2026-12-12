@@ -251,10 +251,14 @@ apps_logins() {
     _apps_login Cloudflare wrangler login
   fi
   if app_enabled oci; then
+    local oci_cfg oci_region
+    oci_cfg="$(_apps_oci_config)"
+    oci_region="${OCI_CLI_REGION:-ap-tokyo-1}"
     _apps_oci_relocate
-    if [ ! -f "$(_apps_oci_config)" ]; then
-      _apps_login "Oracle Cloud (pick your home region)" \
-        oci setup bootstrap --profile-name DEFAULT --config-location "$(_apps_oci_config)"
+    if [ ! -f "$oci_cfg" ]; then
+      mkdir -p "$(dirname "$oci_cfg")" && chmod 700 "$(dirname "$oci_cfg")"
+      _apps_login "Oracle Cloud ($oci_region)" \
+        oci --region "$oci_region" setup bootstrap --profile-name DEFAULT --config-location "$oci_cfg"
       _apps_oci_relocate
     fi
   fi
@@ -279,16 +283,22 @@ _apps_oci_relocate() {
     [ -d "$p" ] || continue
     p="$(basename "$p")"
     if [ -e "$keys/$p" ]; then
-      log_manual "oci: $keys/$p already exists, so $old/sessions/$p was left in place"
-      continue
+      if [ -f "$cfg" ] \
+        && grep -Fq -e "$old/sessions/$p/" -e "~/.oci/sessions/$p/" "$cfg" \
+        && ! grep -Fq "$keys/$p/" "$cfg"; then
+        rm -rf "$keys/$p"
+      else
+        log_manual "oci: $keys/$p already exists, so $old/sessions/$p was left in place"
+        continue
+      fi
     fi
     mv "$old/sessions/$p" "$keys/$p"
+    if [ -f "$cfg" ] && grep -Fq -e "$old/sessions/$p/" -e "~/.oci/sessions/$p/" "$cfg"; then
+      sed -e "s|$old/sessions/$p/|$keys/$p/|g" -e "s|~/.oci/sessions/$p/|$keys/$p/|g" "$cfg" >"$cfg.tmp" \
+        && mv "$cfg.tmp" "$cfg" && chmod 600 "$cfg"
+    fi
   done
   rmdir "$old/sessions" 2>/dev/null || true
-  if [ -f "$cfg" ] && grep -q -e "$old/sessions/" -e '~/.oci/sessions/' "$cfg"; then
-    sed -e "s|$old/sessions/|$keys/|g" -e "s|~/.oci/sessions/|$keys/|g" "$cfg" >"$cfg.tmp" \
-      && mv "$cfg.tmp" "$cfg" && chmod 600 "$cfg"
-  fi
   if rmdir "$old" 2>/dev/null; then
     log_done "oci: moved ~/.oci to $(dirname "$cfg") and $keys"
   else
