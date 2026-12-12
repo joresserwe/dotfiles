@@ -8,30 +8,53 @@ input="$(cat)"
 command -v jq >/dev/null 2>&1 || exit 0
 [[ -n "$input" ]] || exit 0
 
+vars="$(jq -r '
+  "model=" + ((.model.display_name // "") | @sh),
+  "effort=" + ((.effort.level // "") | @sh),
+  "cwd=" + ((.workspace.current_dir // "") | @sh),
+  "pct=" + ((.context_window.used_percentage // 0 | floor | tostring) | @sh),
+  "tok=" + ((.context_window.total_input_tokens // 0 | floor | tostring) | @sh),
+  "size=" + ((.context_window.context_window_size // 0 | floor | tostring) | @sh),
+  "cost=" + ((.cost.total_cost_usd // 0 | tostring) | @sh),
+  "ms=" + ((.cost.total_duration_ms // 0 | floor | tostring) | @sh),
+  "p5=" + (((.rate_limits.five_hour.used_percentage // null) | if . == null then "" else (round | tostring) end) | @sh),
+  "p7=" + (((.rate_limits.seven_day.used_percentage // null) | if . == null then "" else (round | tostring) end) | @sh)
+' <<< "$input" 2>/dev/null)" || exit 0
+[[ -n "$vars" ]] || exit 0
+eval "$vars"
+
 E=$'\e'
 R="${E}[0m"
 SEP=" ${E}[38;5;238m│${R} "
 
-j() { printf '%s' "$input" | jq -r "$1" 2>/dev/null; }
-
-model="$(j '.model.display_name // empty')"
 line="${E}[1;38;5;141m󰫢 ${model}${R}"
-effort="$(j '.effort.level // empty')"
 [[ -n "$effort" ]] && line+=" ${E}[38;5;221m ${effort}${R}"
 
-cwd="$(j '.workspace.current_dir // empty')"
 dir="${cwd##*/}"
 line+="${SEP}${E}[38;5;75m ${dir}${R}"
 
-branch="$(git -C "$cwd" branch --show-current 2>/dev/null)"
+branch=""
+staged=0 modified=0 untracked=0
+{
+  if IFS= read -r header && [[ "$header" == "## "* ]]; then
+    b="${header#\#\# }"
+    case "$b" in
+      "HEAD (no branch)"*|"HEAD") branch="" ;;
+      "No commits yet on "*) b="${b#No commits yet on }"; b="${b%%...*}"; branch="${b%% *}" ;;
+      "Initial commit on "*) b="${b#Initial commit on }"; b="${b%%...*}"; branch="${b%% *}" ;;
+      *) b="${b%%...*}"; branch="${b%% *}" ;;
+    esac
+    if [[ -n "$branch" ]]; then
+      while IFS= read -r l; do
+        [[ ${#l} -lt 2 ]] && continue
+        if [[ "${l:0:1}" == "?" ]]; then untracked=$((untracked+1)); continue; fi
+        [[ "${l:0:1}" != " " ]] && staged=$((staged+1))
+        [[ "${l:1:1}" != " " ]] && modified=$((modified+1))
+      done
+    fi
+  fi
+} < <(git --no-optional-locks -C "$cwd" status --porcelain=v1 -b 2>/dev/null)
 if [[ -n "$branch" ]]; then
-  staged=0 modified=0 untracked=0
-  while IFS= read -r l; do
-    [[ ${#l} -lt 2 ]] && continue
-    if [[ "${l:0:1}" == "?" ]]; then untracked=$((untracked+1)); continue; fi
-    [[ "${l:0:1}" != " " ]] && staged=$((staged+1))
-    [[ "${l:1:1}" != " " ]] && modified=$((modified+1))
-  done < <(git -C "$cwd" status --porcelain 2>/dev/null)
   g="${E}[38;5;114m ${branch}${R}"
   (( staged ))    && g+=" ${E}[38;5;114m●${staged}${R}"
   (( modified ))  && g+=" ${E}[38;5;221m~${modified}${R}"
@@ -39,7 +62,6 @@ if [[ -n "$branch" ]]; then
   line+="${SEP}${g}"
 fi
 
-pct="$(j '.context_window.used_percentage // 0 | floor')"
 if   (( pct >= 85 )); then barColor='38;5;203'
 elif (( pct >= 60 )); then barColor='38;5;221'
 else                       barColor='38;5;114'; fi
@@ -50,8 +72,6 @@ for ((i = 0; i < filled; i++)); do bar+='━'; done
 bar+="${E}[38;5;238m"
 for ((i = filled; i < width; i++)); do bar+='─'; done
 
-tok="$(j '.context_window.total_input_tokens // 0')"
-size="$(j '.context_window.context_window_size // 0')"
 window=0
 if (( pct > 0 && pct < 100 && tok > 0 )); then
   lo=$(( tok * 200 / (2 * pct + 1) )); hi=$(( tok * 200 / (2 * pct - 1) ))
@@ -65,24 +85,21 @@ tokens="$(( (tok + 500) / 1000 ))k"
 (( window )) && tokens+="/$(( window / 1000 ))k"
 line+="${SEP}${E}[${barColor}m󰧑 ${bar}${R} ${E}[1m${pct}%${R} ${E}[38;5;245m(${tokens})${R}"
 
-cost="$(j '.cost.total_cost_usd // 0')"
-line+="${SEP}${E}[38;5;221m\$$(printf '%.2f' "$cost")${R}"
+printf -v cost_fmt '%.2f' "$cost"
+line+="${SEP}${E}[38;5;221m\$${cost_fmt}${R}"
 
-ms="$(j '.cost.total_duration_ms // 0 | floor')"
 total_min=$(( ms / 60000 )); h=$(( total_min / 60 )); m=$(( total_min % 60 ))
 if (( h > 0 )); then dur="${h}h ${m}m"; else dur="${m}m"; fi
 line+="${SEP}${E}[38;5;245m󰔛 ${dur}${R}"
 
 rl_color() {
-  if   (( $1 >= 80 )); then printf '38;5;203'
-  elif (( $1 >= 50 )); then printf '38;5;221'
-  else                      printf '38;5;114'; fi
+  if   (( $1 >= 80 )); then rlc='38;5;203'
+  elif (( $1 >= 50 )); then rlc='38;5;221'
+  else                      rlc='38;5;114'; fi
 }
 rl=()
-p5="$(j '.rate_limits.five_hour.used_percentage // empty | round')"
-[[ -n "$p5" ]] && rl+=("${E}[38;5;245m5h${R}${E}[$(rl_color "$p5")m${p5}%${R}")
-p7="$(j '.rate_limits.seven_day.used_percentage // empty | round')"
-[[ -n "$p7" ]] && rl+=("${E}[38;5;245m7d${R}${E}[$(rl_color "$p7")m${p7}%${R}")
+if [[ -n "$p5" ]]; then rl_color "$p5"; rl+=("${E}[38;5;245m5h${R}${E}[${rlc}m${p5}%${R}"); fi
+if [[ -n "$p7" ]]; then rl_color "$p7"; rl+=("${E}[38;5;245m7d${R}${E}[${rlc}m${p7}%${R}"); fi
 if (( ${#rl[@]} )); then
   dot="${E}[38;5;238m·${R}"
   joined="${rl[0]}"

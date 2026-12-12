@@ -183,6 +183,6 @@
   },
   "statusLine": {
     "type": "command",
-    "command": "bash \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/antigravity/statusline.sh\""
+    "command": "python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/antigravity/statusline.sh\""
   }
 }

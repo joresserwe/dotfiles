@@ -1,11 +1,12 @@
-#!/usr/bin/env bash
-exec python3 -c '
+#!/usr/bin/env python3
+""":"
+exec python3 "$0" "$@"
+"""
 import json
 import os
 import sys
 import time
 import unicodedata
-from datetime import datetime
 
 raw = sys.stdin.read()
 if not raw.strip():
@@ -243,43 +244,218 @@ def model_rates(model_key, prompt_tokens):
     return (4.0, 0.4, 18.0) if high_ctx else (2.0, 0.2, 12.0)
 
 
-def parse_transcript(path, need_cost, fallback_model):
-    start_ts = None
-    est_usd = 0.0
-    saw_tokens = False
-    if not path:
-        return start_ts, None
+def transcript_cache_paths(path, ino):
+    ap = os.path.abspath(path)
+    tail = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in ap)[-80:]
+    key = f"{ino}_{tail}.json"
+    xdg = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    tmp = (os.environ.get("TMPDIR") or "/tmp").rstrip("/") or "/tmp"
+    dirs = (
+        os.path.join(xdg, "antigravity-statusline"),
+        os.path.join(tmp, f"antigravity-statusline-{os.getuid()}"),
+    )
+    out = []
+    for cdir in dirs:
+        cp = os.path.join(cdir, key)
+        if cp not in out:
+            out.append(cp)
+    return out
+
+
+def load_transcript_cache(cache_files):
+    for cp in cache_files:
+        try:
+            with open(cp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("v") == 1:
+                return data
+        except Exception:
+            continue
+    return None
+
+
+def save_transcript_cache(cache_files, data):
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    for cp in cache_files:
+        cdir = os.path.dirname(cp)
+        tmp = f"{cp}.{os.getpid()}.tmp"
+        try:
+            os.makedirs(cdir, mode=0o700, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp, cp)
+            return
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def parse_created_at(ca):
+    if not ca or not isinstance(ca, str):
+        return None
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            for idx, line in enumerate(f):
-                if idx == 0:
-                    try:
-                        first = json.loads(line)
-                        ca = first.get("created_at")
-                        if ca:
-                            start_ts = datetime.fromisoformat(ca.replace("Z", "+00:00")).timestamp()
-                    except Exception:
-                        pass
-                    if not need_cost:
-                        break
-                if not need_cost:
-                    break
-                if "\"input_tokens\"" not in line and "\"output_tokens\"" not in line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                inp = int(obj.get("input_tokens") or 0)
-                cr = int(obj.get("cache_read_tokens") or 0)
-                out = int(obj.get("output_tokens") or 0)
-                if not (inp or cr or out):
-                    continue
-                saw_tokens = True
-                r_in, r_cr, r_out = model_rates(obj.get("model") or fallback_model, inp + cr)
-                est_usd += (inp * r_in + cr * r_cr + out * r_out) / 1_000_000.0
+        from datetime import datetime
+        return datetime.fromisoformat(ca.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def parse_transcript(path, need_cost, fallback_model):
+    if not path:
+        return None, None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None, None
+
+    cache_files = transcript_cache_paths(path, st.st_ino)
+    cached = load_transcript_cache(cache_files)
+
+    if not need_cost:
+        if (
+            cached
+            and cached.get("ino") == st.st_ino
+            and isinstance(cached.get("offset"), int)
+            and 0 <= cached["offset"] <= st.st_size
+            and (cached.get("start_ts") is not None or cached["offset"] > 0)
+        ):
+            return cached.get("start_ts"), None
+        start_ts = None
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                first_line = f.readline()
+            if first_line:
+                first = json.loads(first_line)
+                start_ts = parse_created_at(first.get("created_at"))
+        except Exception:
+            pass
+        return start_ts, None
+
+    can_reuse = (
+        cached is not None
+        and cached.get("ino") == st.st_ino
+        and isinstance(cached.get("offset"), int)
+        and 0 <= cached["offset"] <= st.st_size
+        and (not cached.get("used_fallback_model") or cached.get("fallback_model") == fallback_model)
+    )
+
+    if (
+        can_reuse
+        and cached.get("mtime_ns") == st.st_mtime_ns
+        and cached.get("size") == st.st_size
+        and cached["offset"] == st.st_size
+    ):
+        est = float(cached.get("est_usd") or 0.0)
+        return cached.get("start_ts"), (est if cached.get("saw_tokens") else None)
+
+    if can_reuse and cached["offset"] > 0:
+        offset = cached["offset"]
+        created_at = cached.get("created_at") or ""
+        start_ts = cached.get("start_ts")
+        est_usd = float(cached.get("est_usd") or 0.0)
+        saw_tokens = bool(cached.get("saw_tokens"))
+        sum_in = int(cached.get("input_tokens") or 0)
+        sum_cr = int(cached.get("cache_read_tokens") or 0)
+        sum_out = int(cached.get("output_tokens") or 0)
+        last_model = cached.get("last_model") or ""
+        used_fallback = bool(cached.get("used_fallback_model"))
+    else:
+        offset = 0
+        created_at = ""
+        start_ts = None
+        est_usd = 0.0
+        saw_tokens = False
+        sum_in = 0
+        sum_cr = 0
+        sum_out = 0
+        last_model = ""
+        used_fallback = False
+
+    try:
+        with open(path, "rb") as f:
+            if offset:
+                f.seek(offset)
+            raw_bytes = f.read()
     except Exception:
         return start_ts, None
+
+    last_nl = raw_bytes.rfind(b"\n")
+    if last_nl >= 0:
+        complete_bytes = raw_bytes[: last_nl + 1]
+        trailing_bytes = raw_bytes[last_nl + 1 :]
+    else:
+        complete_bytes = b""
+        trailing_bytes = raw_bytes
+
+    def consume_lines(chunk_text, at_file_start):
+        nonlocal created_at, start_ts, est_usd, saw_tokens, sum_in, sum_cr, sum_out, last_model, used_fallback
+        for idx, line in enumerate(chunk_text.splitlines()):
+            if at_file_start and idx == 0:
+                try:
+                    first = json.loads(line)
+                    ca = first.get("created_at")
+                    if ca:
+                        created_at = ca
+                        start_ts = parse_created_at(ca)
+                except Exception:
+                    pass
+            if "\"input_tokens\"" not in line and "\"output_tokens\"" not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            inp = int(obj.get("input_tokens") or 0)
+            cr = int(obj.get("cache_read_tokens") or 0)
+            out = int(obj.get("output_tokens") or 0)
+            if not (inp or cr or out):
+                continue
+            saw_tokens = True
+            sum_in += inp
+            sum_cr += cr
+            sum_out += out
+            line_model = obj.get("model") or ""
+            if line_model:
+                last_model = line_model
+            else:
+                used_fallback = True
+            r_in, r_cr, r_out = model_rates(line_model or fallback_model, inp + cr)
+            est_usd += (inp * r_in + cr * r_cr + out * r_out) / 1_000_000.0
+
+    if complete_bytes:
+        consume_lines(complete_bytes.decode("utf-8", errors="ignore"), at_file_start=(offset == 0))
+    new_offset = offset + len(complete_bytes)
+
+    if new_offset > 0 or not trailing_bytes:
+        save_transcript_cache(
+            cache_files,
+            {
+                "v": 1,
+                "ino": st.st_ino,
+                "mtime_ns": st.st_mtime_ns if not trailing_bytes else 0,
+                "size": st.st_size if not trailing_bytes else new_offset,
+                "offset": new_offset,
+                "created_at": created_at,
+                "start_ts": start_ts,
+                "fallback_model": fallback_model,
+                "last_model": last_model,
+                "used_fallback_model": used_fallback,
+                "saw_tokens": saw_tokens,
+                "input_tokens": sum_in,
+                "cache_read_tokens": sum_cr,
+                "output_tokens": sum_out,
+                "est_usd": est_usd,
+            },
+        )
+
+    if trailing_bytes:
+        consume_lines(
+            trailing_bytes.decode("utf-8", errors="ignore"),
+            at_file_start=(offset == 0 and not complete_bytes),
+        )
+
     return start_ts, (est_usd if saw_tokens else None)
 
 
@@ -462,4 +638,3 @@ if term_w > 0:
     sys.stdout.write("\n".join(" ".join(s for _, s, _, _ in r) for r in rows[:2]) + "\n")
 else:
     sys.stdout.write(" ".join(s for _, s, _, _ in active) + "\n")
-'

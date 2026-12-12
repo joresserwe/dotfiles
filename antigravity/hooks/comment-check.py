@@ -109,11 +109,12 @@ def handle_post_tool_use(payload, state_path):
         old_lines = set()
     else:
         return
+    leader_re = re.compile(r'^\s*(?:' + '|'.join(re.escape(leader) for leader in leaders) + r')')
     count = 0
     for line in new_text.splitlines():
         if line in old_lines or DIRECTIVE.match(line):
             continue
-        if any(re.match(r'^\s*' + re.escape(leader), line) for leader in leaders):
+        if leader_re.match(line):
             count += 1
     if count and state_path:
         record_comments(state_path, path, count)

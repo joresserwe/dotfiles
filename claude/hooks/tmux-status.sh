@@ -10,7 +10,7 @@ start) badge=keep ;;
 working) badge="#[fg=#1e66f5]" ;;
 done) badge="#[fg=#40a02b]" ;;
 attention)
-  printf '%s' "$input" | grep -q 'waiting for your input' && exit 0
+  case "$input" in *'waiting for your input'*) exit 0 ;; esac
   badge="#[fg=#d20f39]!"
   ;;
 clear)

@@ -253,13 +253,12 @@ def ancestor_chain(max_depth=16):
     chain = []
     detected_agent = None
     cur = os.getpid()
-    table = None if os.path.exists('/proc/self/status') else ps_table()
     visited = set()
     for _ in range(max_depth):
         if not cur or cur <= 1 or cur in visited:
             break
         visited.add(cur)
-        ppid, comm = proc_parent_and_comm(cur, table)
+        ppid, comm = proc_parent_and_comm(cur, None)
         chain.append((cur, comm))
         low = comm.lower()
         if detected_agent is None:
