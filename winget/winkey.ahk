@@ -22,6 +22,7 @@
 ; A_KeybdHookInstalled (it's v1-only), so tracking `lastHotkey` from within
 ; each hotkey handler is the best proxy for hook liveness.
 global lastHotkey := "never"
+global vmRawF13 := false, fgIsVm := false, fgIsSession := false, fgIsMacRustDesk := false, fgAltQExcluded := false
 MarkHotkey(name) {
     global lastHotkey
     lastHotkey := name . "@" . FormatTime(, "HH:mm:ss")
@@ -30,8 +31,25 @@ DbgLog(tag) {
     global lastHotkey
     try FileAppend(FormatTime(, "yyyy-MM-dd HH:mm:ss") " " tag " lastHotkey=" lastHotkey "`n", A_Temp . "\winkey-debug.log")
 }
+dbgLogPath := A_Temp "\winkey-debug.log"
+try {
+    if FileExist(dbgLogPath) && FileGetSize(dbgLogPath) > 524288 {
+        f := FileOpen(dbgLogPath, "r", "UTF-8-RAW")
+        f.Seek(-131072, 2)
+        tailBuf := Buffer(131072)
+        tailLen := f.RawRead(tailBuf, 131072)
+        f.Close()
+        tailStr := StrGet(tailBuf, tailLen, "UTF-8")
+        if nlPos := InStr(tailStr, "`n")
+            tailStr := SubStr(tailStr, nlPos + 1)
+        f := FileOpen(dbgLogPath, "w", "UTF-8-RAW")
+        f.Write(tailStr)
+        f.Close()
+    }
+}
 DbgLog("START script=" . A_ScriptFullPath . " ahk=" . A_AhkVersion)
-SetTimer(DbgLog.Bind("TICK"), 10000)
+if EnvGet("WINKEY_DEBUG") = "1"
+    SetTimer(DbgLog.Bind("TICK"), 10000)
 
 ; Cold-boot hook race: at logon the low-level keyboard hook installed by
 ; this script sometimes lands below Korean TSF / other services that are
@@ -53,21 +71,6 @@ SetTimer(DbgLog.Bind("TICK"), 10000)
 ; integrity predecessor), and a built-in API turns out to be enough.
 SetTimer(() => Rehook(), -5000)
 
-; Reload signal for Hyper+C. ahk-reload.vbs touches the signal file; this
-; timer polls for it and calls Reload() in-process. Using a signal file
-; avoids #SingleInstance Force's "Could not close the previous script"
-; dialog, which AHK pops up when the old instance is mid-hotkey (common on
-; Hyper+C since Hanja is still being released while this fires).
-reloadSignal := A_Temp "\winkey-reload.signal"
-CheckReloadSignal() {
-    global reloadSignal
-    if FileExist(reloadSignal) {
-        try FileDelete(reloadSignal)
-        Reload()
-    }
-}
-SetTimer(CheckReloadSignal, 500)
-
 ; Windows drops a WH_KEYBOARD_LL hook whose callback stalls past
 ; LowLevelHooksTimeout — the process stays healthy while every hook hotkey
 ; goes deaf. InstallKeybdHook(true, true) repositions the hook at the top of
@@ -77,7 +80,7 @@ SetTimer(CheckReloadSignal, 500)
 ; A liveness probe would have to inject a keystroke, and injected input resets
 ; the system idle timer — powering a blanked display back on and keeping the
 ; native display timeout from ever elapsing.
-SetTimer(() => GameForeground() || Rehook(), 60000)
+SetTimer(() => (GameForeground() || hanjaHeld || macOptionHeld || macCommandHeld || vmWinHeld || GetKeyState("F13", "P") || GetKeyState("LAlt", "P")) || Rehook(), 60000)
 
 ; --- Windows taskbar suppression ---------------------------------
 ; Hide Shell_TrayWnd (primary) + Shell_SecondaryTrayWnd (per extra monitor)
@@ -109,7 +112,7 @@ HideShellTaskbars()
 ; same signal so the same shell-settle race that motivates the 5s-post-init
 ; reinstall above also gets handled for mid-session Explorer restarts.
 OnMessage(DllCall("RegisterWindowMessage", "Str", "TaskbarCreated", "UInt"),
-    (*) => (HideShellTaskbars(), Rehook()))
+    (*) => (HideShellTaskbars(), InstallTaskbarShowHook(), Rehook()))
 ; TaskbarCreated only covers RE-CREATION. Explorer also re-SHOWs the existing
 ; taskbar window without recreating it (attention flashes, focus changes,
 ; Start/Win interactions, monitor hotplug) — after that the SW_HIDE is undone
@@ -125,9 +128,22 @@ TaskbarShowHook(hHook, event, hwnd, idObject, idChild, idThread, dwmsTime) {
             DllCall("ShowWindow", "Ptr", hwnd, "Int", 0)  ; SW_HIDE
     }
 }
-DllCall("SetWinEventHook", "UInt", 0x8002, "UInt", 0x8002, "Ptr", 0,
-    "Ptr", CallbackCreate(TaskbarShowHook, "F"), "UInt", 0, "UInt", 0,
-    "UInt", 0)  ; WINEVENT_OUTOFCONTEXT
+global taskbarShowCb := CallbackCreate(TaskbarShowHook, "F")
+global taskbarShowHookHandle := 0
+InstallTaskbarShowHook() {
+    global taskbarShowHookHandle, taskbarShowCb
+    if taskbarShowHookHandle {
+        DllCall("UnhookWinEvent", "Ptr", taskbarShowHookHandle)
+        taskbarShowHookHandle := 0
+    }
+    prevHidden := DetectHiddenWindows(true)
+    trayHwnd := WinExist("ahk_class Shell_TrayWnd")
+    explorerPid := trayHwnd ? WinGetPID(trayHwnd) : 0
+    DetectHiddenWindows(prevHidden)
+    taskbarShowHookHandle := DllCall("SetWinEventHook", "UInt", 0x8002, "UInt", 0x8002, "Ptr", 0,
+        "Ptr", taskbarShowCb, "UInt", explorerPid, "UInt", 0, "UInt", 0, "Ptr")
+}
+InstallTaskbarShowHook()
 
 ; Zebar's bar window survives fullscreen<->windowed resolution changes
 ; but stays invisible after a session disconnect -> reconnect even though
@@ -180,8 +196,10 @@ global hanjaHeld := false, hyperMac := false, hyperStale := false
 *VK19:: {
     global hanjaHeld, hyperMac, hyperStale
     hyperStale := false
-    if !hanjaHeld
+    if !hanjaHeld {
         hyperMac := MacRustDeskActive()
+        SetTimer(HyperWatch, 250)
+    }
     hanjaHeld := true
     MarkHotkey("VK19")
     if hyperMac
@@ -194,6 +212,7 @@ global hanjaHeld := false, hyperMac := false, hyperStale := false
 HyperUp() {
     global hanjaHeld, hyperMac, hyperStale
     hanjaHeld := false, hyperStale := false
+    SetTimer(HyperWatch, 0)
     if hyperMac {
         hyperMac := false
         SendEvent("{Blind}{vkE8}{LCtrl up}{LAlt up}{LWin up}")
@@ -204,7 +223,11 @@ HyperUp() {
 
 HyperWatch() {
     static missed := 0
-    if !hanjaHeld || hyperStale || GetKeyState("VK19", "P")
+    if !hanjaHeld {
+        SetTimer(HyperWatch, 0)
+        return missed := 0
+    }
+    if hyperStale || GetKeyState("VK19", "P")
         return missed := 0
     if ++missed < 4
         return
@@ -212,16 +235,17 @@ HyperWatch() {
     DbgLog("HYPER released by watchdog")
     HyperUp()
 }
-SetTimer(HyperWatch, 250)
 
 ; Reinstalling the hook zeroes its physical key state, so a held Hyper reads
 ; as released until VK19 auto-repeats again, which stops once Tab is pressed
 ; (the picker over Tilon committed itself mid-cycle). Only a rehook for input
 ; the hook missed may have swallowed the real release.
 Rehook(missed := false) {
-    global hyperStale
+    global hyperStale, macOptionStale, macCommandStale
     InstallKeybdHook(true, true)
     hyperStale := hanjaHeld && !missed
+    macOptionStale := macOptionHeld && !missed
+    macCommandStale := macCommandHeld && !missed
 }
 
 SESSION_KEYS := "asdfghjkl"
@@ -230,6 +254,7 @@ global sessCur := 0, sessPrev := 0, sessLastLocal := 0, sessStateLast := ""
 global sessOverlays := []
 sessionStateFile := A_ScriptDir "\..\zebar\mac-bar\session-state.txt"
 global macOptionHeld := false, macCommandHeld := false
+global macOptionStale := false, macCommandStale := false, macLAltCarryover := false
 
 #HotIf sessPicking || (!sessForward && (hanjaHeld || (GetKeyState("Ctrl") && GetKeyState("Alt") && GetKeyState("F13"))))
 *Tab::SessionTab()
@@ -252,7 +277,6 @@ global macOptionHeld := false, macCommandHeld := false
 #HotIf
 
 SessionWindows() {
-    hidden := DetectHiddenWindows(true)
     list := []
     for hwnd in WinGetList("ahk_class DStation9_AccordD")
         if DllCall("IsWindowVisible", "Ptr", hwnd)
@@ -270,7 +294,6 @@ SessionWindows() {
         list.Push(hwnd)
     if list.Length > StrLen(SESSION_KEYS)
         list.Length := StrLen(SESSION_KEYS)
-    DetectHiddenWindows(hidden)
     return list
 }
 
@@ -283,13 +306,43 @@ IsCloaked(hwnd) {
 GLAZE_CLI := '"C:\Program Files\glzr.io\GlazeWM\cli\glazewm.exe"'
 GLAZE_WORKSPACES := A_Temp "\winkey-glazewm-workspaces.json"
 
+SendGlazeDaemon(cmd, fallbackPs1 := "", waitReply := false) {
+    access := waitReply ? 0xC0000000 : 0x40000000
+    hPipe := DllCall("CreateFileW", "Str", "\\.\pipe\dotfiles-glazewm-cmd", "UInt", access, "UInt", 0, "Ptr", 0, "UInt", 3, "UInt", 0, "Ptr", 0, "Ptr")
+    if (hPipe = -1 && A_LastError = 231 && DllCall("WaitNamedPipeW", "Str", "\\.\pipe\dotfiles-glazewm-cmd", "UInt", 50))
+        hPipe := DllCall("CreateFileW", "Str", "\\.\pipe\dotfiles-glazewm-cmd", "UInt", access, "UInt", 0, "Ptr", 0, "UInt", 3, "UInt", 0, "Ptr", 0, "Ptr")
+    if (hPipe != -1 && hPipe != 0) {
+        payload := cmd "`n"
+        buf := Buffer(StrPut(payload, "UTF-8"))
+        written := 0
+        ok := DllCall("WriteFile", "Ptr", hPipe, "Ptr", buf, "UInt", StrPut(payload, buf, "UTF-8") - 1, "UInt*", &written, "Ptr", 0)
+        reply := ""
+        if (ok && waitReply) {
+            rbuf := Buffer(256, 0), read := 0
+            if DllCall("ReadFile", "Ptr", hPipe, "Ptr", rbuf, "UInt", 255, "UInt*", &read, "Ptr", 0) && read > 0
+                reply := StrGet(rbuf, read, "UTF-8")
+        }
+        DllCall("CloseHandle", "Ptr", hPipe)
+        if ok
+            return waitReply ? reply : "1"
+    }
+    if (fallbackPs1 != "")
+        Run('powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' fallbackPs1 '"', , "Hide")
+    return ""
+}
+
 GlazeQuery(wait) {
+    if SendGlazeDaemon(wait ? "dump-workspaces-sync" : "dump-workspaces", "", wait) != ""
+        return
     try FileDelete(GLAZE_WORKSPACES)
     cmd := A_ComSpec ' /c "' GLAZE_CLI ' query workspaces > "' GLAZE_WORKSPACES '.tmp" && move /y "' GLAZE_WORKSPACES '.tmp" "' GLAZE_WORKSPACES '""'
     try wait ? RunWait(cmd, , "Hide") : Run(cmd, , "Hide")
 }
 
 GlazeFocus(hwnd) {
+    res := SendGlazeDaemon("focus-hwnd " hwnd, "", true)
+    if (res != "")
+        return Trim(res) = "1"
     gw := GLAZE_CLI, out := GLAZE_WORKSPACES
     loop 40 {
         if FileExist(out)
@@ -318,9 +371,9 @@ IsSession(hwnd) {
     return false
 }
 
-MacRustDeskActive() {
+CheckMacRustDesk(hwnd) {
     static lastPeer := "", lastRead := 0, isMac := false
-    if !(hwnd := WinActive("ahk_exe rustdesk.exe"))
+    if !hwnd
         return false
     try title := WinGetTitle(hwnd)
     catch
@@ -332,11 +385,13 @@ MacRustDeskActive() {
         try {
             config := FileRead(A_AppData "\RustDesk\config\peers\" lastPeer ".toml", "UTF-8")
             if RegExMatch(config, "ms)^\[info\]\h*\R(.*?)(?:^\[|\z)", &info)
-                isMac := RegExMatch(info[1], "m)^platform\h*=\h*(['`"])Mac OS\1\h*\r?$")
+                isMac := RegExMatch(info[1], "m)^platform\h*=\h*(['`"])Mac OS\1\h*\r?$") != 0
         }
     }
     return isMac
 }
+
+MacRustDeskActive() => fgIsMacRustDesk
 
 SessionName(hwnd) {
     title := WinGetTitle(hwnd)
@@ -537,7 +592,6 @@ CursorInto(hwnd) {
 }
 
 TopLocalWindow() {
-    hidden := DetectHiddenWindows(true)
     top := 0, elsewhere := 0
     for hwnd in WinGetList() {
         try {
@@ -554,7 +608,6 @@ TopLocalWindow() {
                 elsewhere := hwnd
         }
     }
-    DetectHiddenWindows(hidden)
     return top || elsewhere
 }
 
@@ -577,7 +630,7 @@ SessionIcon(kind) => Chr(kind = "T" ? 0xF015F : kind = "R" ? 0xF1483 : 0xF02DC)
 SessionOverlay(entries) {
     global sessOverlays
     if sessOverlays.Length && sessOverlays[1].cards.Length = entries.Length
-        return SessionOverlayPaint()
+        return SessionOverlayPaint(entries)
     SessionOverlayClose()
     localHwnd := sessLastLocal && WinExist(sessLastLocal) ? sessLastLocal : TopLocalWindow()
     ctx := DllCall("SetThreadDpiAwarenessContext", "Ptr", -4, "Ptr")
@@ -616,7 +669,7 @@ SessionOverlay(entries) {
         w := pad * 2 + n * cw + (n - 1) * gap, h := pad * 2 + ch
         sessOverlays.Push({gui: g, cards: cards, x: l + (r - l - w) // 2, y: t + (b - t - h) // 2, w: w, h: h})
     }
-    SessionOverlayPaint()
+    SessionOverlayPaint(entries)
     for o in sessOverlays {
         g := o.gui
         try {
@@ -664,8 +717,10 @@ MonitorDpi(x, y) {
     return dpi
 }
 
-SessionOverlayPaint() {
-    cur := SessionIndex(SessionEntries(), sessCur)
+SessionOverlayPaint(entries := 0) {
+    if !entries
+        entries := SessionEntries()
+    cur := SessionIndex(entries, sessCur)
     for o in sessOverlays {
         for i, c in o.cards {
             on := i = sessSel
@@ -800,7 +855,7 @@ CycleOnMonitor(dir) {
 }
 ; F13 combos (physical Win+U/D/F after the kernel remap). `~F13 &` keeps F13
 ; flowing to glazewm's hook — see the F13 comment block above.
-#HotIf !SessionActive() && !HyperHeld()
+#HotIf !HyperHeld() && !fgIsSession
 ~F13 & u::(MarkHotkey("WinU"), CycleOnMonitor(1))
 ~F13 & d::(MarkHotkey("WinD"), CycleOnMonitor(-1))
 ; Win+F was glazewm's wm-cycle-focus, but that needs a focused window as
@@ -872,20 +927,21 @@ FloatKey(dir, dx, dy) {
     mode := ""
     try mode := Trim(FileRead(A_Temp "\glazewm-float-focus.flag"))
     if (mode = "workspace") {
-        RunWait(gw ' command focus --workspace-in-direction ' dir, , 'Hide')
+        if SendGlazeDaemon("glaze focus --workspace-in-direction " dir) = ""
+            RunWait(gw ' command focus --workspace-in-direction ' dir, , 'Hide')
         return
     }
     if GetKeyState("Shift", "P") {
-        RunWait(gw ' command move --direction ' dir, , 'Hide')
-        mirror := EnvGet('DOTFILES_WIN')
-        if mirror
-            Run('powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' mirror '\glazewm\recenter-floating.ps1"', , 'Hide')
+        if SendGlazeDaemon("glaze move --direction " dir) = ""
+            RunWait(gw ' command move --direction ' dir, , 'Hide')
         return
     }
-    if !FloatNav(dx, dy)
-        RunWait(gw ' command focus --workspace-in-direction ' dir, , 'Hide')
+    if !FloatNav(dx, dy) {
+        if SendGlazeDaemon("glaze focus --workspace-in-direction " dir) = ""
+            RunWait(gw ' command focus --workspace-in-direction ' dir, , 'Hide')
+    }
 }
-#HotIf FileExist(A_Temp "\glazewm-float-focus.flag") && !SessionActive() && !HyperHeld()
+#HotIf !HyperHeld() && !fgIsSession && FileExist(A_Temp "\glazewm-float-focus.flag")
 ~F13 & h::FloatKey("left", -1, 0)
 ~F13 & j::FloatKey("down", 0, 1)
 ~F13 & k::FloatKey("up", 0, -1)
@@ -898,7 +954,7 @@ FloatKey(dir, dx, dy) {
 ; closed the last MANAGED window in the background. WinClose targets the
 ; real foreground window — polite WM_CLOSE, same net effect as Alt+F4.
 ; League/Riot are excluded: Alt+Q/W/E/R level abilities in-game.
-#HotIf !WinActive("ahk_exe League of Legends.exe") && !WinActive("ahk_exe LeagueClientUx.exe") && !WinActive("ahk_exe RiotClientUx.exe") && !WinActive("ahk_exe AccordD64.exe") && !MacRustDeskActive()
+#HotIf !fgAltQExcluded
 !q::(MarkHotkey("AltQ"), WinClose("A"))
 #HotIf
 
@@ -907,10 +963,9 @@ FloatKey(dir, dx, dy) {
 ; change hook and MonitorImeState fallback, and WinActivate restores minimized windows
 ; and pulls cross-workspace ones (glazewm follows external focus changes,
 ; same as alt-tab). Custom combos fire on every modifier variant, so shift
-; is dispatched here too: f13+shift+z = restore most-recently-minimized via
-; restore-window.ps1 (low-frequency, spawn cost acceptable there).
+; is dispatched here too: f13+shift+z = restore most-recently-minimized.
 global curActiveHwnd := 0, prevActiveHwnd := 0
-#HotIf !SessionActive() && !HyperHeld()
+#HotIf !HyperHeld() && !fgIsSession
 ~F13 & z:: {
     global prevActiveHwnd
     if GetKeyState("Shift", "P") {
@@ -918,7 +973,7 @@ global curActiveHwnd := 0, prevActiveHwnd := 0
         mirror := EnvGet("DOTFILES_WIN")
         if (mirror = "")
             mirror := EnvGet("USERPROFILE") "\.dotfiles"
-        Run('powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' mirror '\glazewm\restore-window.ps1"', , 'Hide')
+        SendGlazeDaemon("restore", mirror "\glazewm\restore-window.ps1")
         return
     }
     MarkHotkey("PrevWin")
@@ -953,7 +1008,7 @@ JumpToWindow(idx) {
         WinActivate("ahk_id " hwnd)
     }
 }
-#HotIf !SessionActive() && !HyperHeld()
+#HotIf !HyperHeld() && !fgIsSession
 ~F13 & a::JumpToWindow(1)
 ~F13 & s:: {
     if GetKeyState("Shift", "P") {
@@ -974,11 +1029,19 @@ JumpToWindow(idx) {
     JumpToWindow(9)
 }
 ~F13 & r:: {
+    static shellApp := 0
     if GetKeyState("Shift", "P") {
         return ShareX("-ScreenRecorder")
     }
     MarkHotkey("RunDlg")
-    ComObject("Shell.Application").FileRun()
+    try {
+        if !shellApp
+            shellApp := ComObject("Shell.Application")
+        shellApp.FileRun()
+    } catch {
+        shellApp := ComObject("Shell.Application")
+        shellApp.FileRun()
+    }
     SetTitleMatchMode("RegEx")
     if hwnd := WinWait("^(실행|Run)$ ahk_class #32770 ahk_exe explorer.exe", , 2)
         WinActivate(hwnd)
@@ -1072,8 +1135,8 @@ HideZebarFromAltTab() {
 }
 SetTimer(HideZebarFromAltTab, 2000)
 
-VmActive() => WinActive("ahk_exe AccordD64.exe")
-SessionActive() => IsSession(WinExist("A"))
+VmActive() => fgIsVm
+SessionActive() => fgIsSession
 
 ; Tilon's RDP client re-takes the top of the hook chain, repeatedly and
 ; seconds after it gains focus, and then swallows every physical key
@@ -1082,7 +1145,7 @@ SessionActive() => IsSession(WinExist("A"))
 ; means we were bumped; the idle-time re-install keeps the bump window short.
 RehookUnderTilon() {
     static last := 0
-    if !VmActive()
+    if !fgIsVm
         return
     missed := A_TimeIdle <= 1000 && A_TimeIdleKeyboard - A_TimeIdle >= 150
     if missed ? A_TickCount - last < 300 : A_TickCount - last < 1000 || A_TimeIdleKeyboard < 400
@@ -1092,7 +1155,6 @@ RehookUnderTilon() {
         DbgLog("SESSION rehook (missed input)")
     Rehook(missed)
 }
-SetTimer(RehookUnderTilon, 200)
 
 ; The RDP client drops keys posted to its input window unless WM_SETFOCUS
 ; arrived first (observed: no packets left the host while minimized or in the
@@ -1119,24 +1181,31 @@ KeepTilonAlive() {
 }
 SetTimer(KeepTilonAlive, 30 * 60000)
 
-RawF13() => FileExist(A_Temp "\vm-raw-f13.flag")
+RawF13() => vmRawF13
 HyperHeld() => GetKeyState("Ctrl") || GetKeyState("Alt")
 
 try FileDelete(A_Temp "\vm-raw-f13.flag")
 
+AsyncKeyDown(vk) => (DllCall("GetAsyncKeyState", "Int", vk, "Short") & 0x8000) != 0
+
 global vmWinHeld := false
-#HotIf !sessPicking && !sessTrigger && !sessForward && MacRustDeskActive()
+#HotIf !sessPicking && !sessTrigger && !sessForward && fgIsMacRustDesk
 *F13:: {
-    global macOptionHeld
+    global macOptionHeld, macOptionStale
+    macOptionStale := false
     if !macOptionHeld {
         macOptionHeld := true
+        SetTimer(MacModWatch, 250)
         SendEvent("{Blind}{LAlt down}")
     }
 }
 *LAlt:: {
-    global macCommandHeld
+    global macCommandHeld, macCommandStale, macLAltCarryover
+    macCommandStale := false
     if !macCommandHeld {
+        macLAltCarryover := !macOptionHeld && AsyncKeyDown(0xA4)
         macCommandHeld := true
+        SetTimer(MacModWatch, 250)
         SendEvent("{Blind}{LWin down}")
     }
 }
@@ -1144,26 +1213,71 @@ global vmWinHeld := false
 *vk15::SendEvent("{Blind}{F18}")
 *RAlt up::return
 
-#HotIf macOptionHeld
-*F13 up::ReleaseMacModifiers(true, false)
 #HotIf macCommandHeld
 *LAlt up::ReleaseMacModifiers(false, true)
 #HotIf
 
 ReleaseMacModifiers(option := true, command := true) {
-    global macOptionHeld, macCommandHeld
+    global macOptionHeld, macCommandHeld, macOptionStale, macCommandStale, macLAltCarryover
     if option && macOptionHeld {
-        macOptionHeld := false
+        macOptionHeld := false, macOptionStale := false
         SendEvent("{Blind}{LAlt up}")
     }
     if command && macCommandHeld {
-        macCommandHeld := false
+        macCommandHeld := false, macCommandStale := false
         SendEvent("{Blind}{vkE8}{LWin up}")
+        if macLAltCarryover {
+            macLAltCarryover := false
+            if !macOptionHeld && !hanjaHeld && AsyncKeyDown(0xA4)
+                SendEvent("{Blind}{LAlt up}")
+        }
     }
+    if !macOptionHeld && !macCommandHeld
+        SetTimer(MacModWatch, 0)
 }
-OnExit((*) => ReleaseMacModifiers())
 
-#HotIf VmActive() && !RawF13() && !sessPicking && !sessTrigger && !sessForward
+MacModWatch() {
+    static optMissed := 0, cmdMissed := 0
+    if !macOptionHeld && !macCommandHeld {
+        SetTimer(MacModWatch, 0)
+        optMissed := 0, cmdMissed := 0
+        return
+    }
+    if macOptionHeld {
+        if macOptionStale || GetKeyState("F13", "P")
+            optMissed := 0
+        else if ++optMissed >= 4 {
+            optMissed := 0
+            DbgLog("MAC-OPT released by watchdog")
+            ReleaseMacModifiers(true, false)
+        }
+    } else
+        optMissed := 0
+    if macCommandHeld {
+        if macCommandStale || GetKeyState("LAlt", "P")
+            cmdMissed := 0
+        else if ++cmdMissed >= 4 {
+            cmdMissed := 0
+            DbgLog("MAC-CMD released by watchdog")
+            ReleaseMacModifiers(false, true)
+        }
+    } else
+        cmdMissed := 0
+}
+
+ReleaseStuckF13(force := false) {
+    if hanjaHeld || sessForward || macOptionHeld || vmWinHeld
+        return
+    if !AsyncKeyDown(0x7C)
+        return
+    if !force && GetKeyState("F13", "P")
+        return
+    DbgLog("F13 released (stuck" (force ? " transition" : "") ")")
+    SendEvent("{Blind}{F13 up}")
+}
+OnExit((*) => (ReleaseMacModifiers(), ReleaseStuckF13()))
+
+#HotIf fgIsVm && !vmRawF13 && !sessPicking && !sessTrigger && !sessForward
 *F13:: {
     global vmWinHeld
     MarkHotkey("VmWin")
@@ -1173,6 +1287,8 @@ OnExit((*) => ReleaseMacModifiers())
 #HotIf
 ~*F13 up:: {
     global vmWinHeld
+    if macOptionHeld
+        ReleaseMacModifiers(true, false)
     if vmWinHeld {
         vmWinHeld := false
         Send("{Blind}{LWin up}")
@@ -1187,23 +1303,20 @@ SessionTriggerUp(key) {
     sessTrigger := ""
     if sessForward {
         sessForward := false
-        if key = "F13"
+        if key = "F13" || AsyncKeyDown(0x7C)
             Send("{Blind}{F13 up}{LAlt up}{LCtrl up}")
     }
     if sessPicking
         SessionCommit()
 }
 
-#HotIf VmActive()
+#HotIf fgIsVm
 ^!F12:: {
+    global vmRawF13
     MarkHotkey("VmRawToggle")
-    flag := A_Temp "\vm-raw-f13.flag"
-    if FileExist(flag)
-        FileDelete(flag)
-    else
-        FileAppend("", flag)
+    vmRawF13 := !vmRawF13
     SyncGlazePause()
-    ToolTip("VM raw F13: " (RawF13() ? "ON" : "OFF"))
+    ToolTip("VM raw F13: " (vmRawF13 ? "ON" : "OFF"))
     SetTimer(() => ToolTip(), -1500)
 }
 #HotIf
@@ -1214,11 +1327,12 @@ global glazePausedByUs := false
 Run(A_ComSpec ' /c "' GLAZE_CLI ' query paused | findstr "data.:true" && ' GLAZE_CLI ' command wm-toggle-pause"', , "Hide")
 SyncGlazePause() {
     global glazePausedByUs
-    want := (VmActive() && RawF13()) ? 1 : 0
+    want := (fgIsVm && vmRawF13) ? 1 : 0
     if (want = glazePausedByUs)
         return
     glazePausedByUs := want
-    Run('"C:\Program Files\glzr.io\GlazeWM\cli\glazewm.exe" command wm-toggle-pause', , 'Hide')
+    if SendGlazeDaemon("glaze wm-toggle-pause") = ""
+        Run('"C:\Program Files\glzr.io\GlazeWM\cli\glazewm.exe" command wm-toggle-pause', , 'Hide')
 }
 
 ; --- IME state monitor for Zebar --------------------------------------
@@ -1258,7 +1372,7 @@ IME_GetConversionMode(hWnd) {
 ; keystroke system-wide (observed 2026-07-29 in LoL: rapid keypresses lagged
 ; up to ~50ms whenever the game held focus).
 GameForeground(hwnd := 0) {
-    static exes := ["League of Legends.exe"]
+    static exes := ["League of Legends.exe", "rct2.exe", "Game.exe", "VLauncher.exe"]
     try exe := WinGetProcessName(hwnd ? "ahk_id " hwnd : "A")
     catch
         return false
@@ -1268,30 +1382,65 @@ GameForeground(hwnd := 0) {
     return false
 }
 
-MonitorImeState() {
-    global imeStateFile, lastImeState
-    ; WinExist, not WinGetID — the timer fires during focus transitions
-    ; (e.g. mid-Win+U cycle) when no window has "A" yet, and v2's WinGetID
-    ; throws TargetError in that case while WinExist returns 0 cleanly.
-    hwnd := WinExist("A")
-    if (macOptionHeld || macCommandHeld) && !MacRustDeskActive()
-        ReleaseMacModifiers()
+UpdateForegroundState(hwnd := 0) {
+    global fgIsVm, fgIsSession, fgIsMacRustDesk, fgAltQExcluded
+    static tilonTimerArmed := false, prevGrab := false, prevRdSession := false
     if !hwnd
-        return
-    ; Keep previous-window history for ~F13 & z even when the foreground game skips IME queries.
-    global curActiveHwnd, prevActiveHwnd
-    if (hwnd != curActiveHwnd) {
-        try {
-            if (WinGetTitle(hwnd) != "") {
-                if curActiveHwnd
-                    prevActiveHwnd := curActiveHwnd
-                curActiveHwnd := hwnd
-            }
+        hwnd := WinExist("A")
+    isRdSession := false
+    isGrab := false
+    if !hwnd {
+        fgIsVm := false, fgIsSession := false, fgIsMacRustDesk := false, fgAltQExcluded := false
+    } else {
+        exe := "", cls := ""
+        try exe := WinGetProcessName(hwnd)
+        try cls := WinGetClass(hwnd)
+        isTilon := (cls = "DStation9_AccordD")
+        fgIsVm := (exe = "AccordD64.exe")
+        if (exe = "rustdesk.exe") {
+            try isRdSession := InStr(WinGetTitle(hwnd), " - Remote Desktop") != 0
+        }
+        fgIsSession := isTilon || isRdSession
+        fgIsMacRustDesk := isRdSession ? CheckMacRustDesk(hwnd) : false
+        fgAltQExcluded := fgIsVm || fgIsMacRustDesk
+            || (exe = "League of Legends.exe") || (exe = "LeagueClientUx.exe") || (exe = "RiotClientUx.exe")
+        isGrab := fgIsSession || (exe = "1Remote.exe") || (exe = "mstsc.exe")
+    }
+    if (macOptionHeld || macCommandHeld) && !fgIsMacRustDesk
+        ReleaseMacModifiers()
+    if (!prevGrab && isGrab) {
+        if !(fgIsVm && vmRawF13)
+            ReleaseStuckF13(true)
+    } else if (prevGrab && !isGrab && !hanjaHeld && !sessForward) {
+        if AsyncKeyDown(0x7C) || GetKeyState("F13", "P") {
+            ReleaseStuckF13(true)
+            Rehook()
+        }
+        if !macOptionHeld && AsyncKeyDown(0xA4) && !GetKeyState("LAlt", "P") {
+            DbgLog("LALT released (stuck transition)")
+            SendEvent("{Blind}{LAlt up}")
         }
     }
-    SyncGlazePause()
-    SessionTrack(hwnd)
-    if GameForeground(hwnd)
+    if (!prevRdSession && isRdSession) {
+        for delay in [120, 400, 1000]
+            SetTimer(() => fgIsSession && Rehook(), -delay)
+    }
+    prevGrab := isGrab
+    prevRdSession := isRdSession
+    if (fgIsVm && !tilonTimerArmed) {
+        tilonTimerArmed := true
+        SetTimer(RehookUnderTilon, 200)
+    } else if (!fgIsVm && tilonTimerArmed) {
+        tilonTimerArmed := false
+        SetTimer(RehookUnderTilon, 0)
+    }
+}
+
+UpdateImeOnly(hwnd := 0) {
+    global imeStateFile, lastImeState
+    if !hwnd
+        hwnd := WinExist("A")
+    if !hwnd || GameForeground(hwnd)
         return
     mode := IME_GetConversionMode(hwnd)
     if mode = -1  ; UIPI-blocked this tick; leave lastImeState as-is
@@ -1308,12 +1457,56 @@ MonitorImeState() {
     }
 }
 
-RefreshImeAfterInput() => MonitorImeState()
+MonitorImeState() {
+    ; WinExist, not WinGetID — the timer fires during focus transitions
+    ; (e.g. mid-Win+U cycle) when no window has "A" yet, and v2's WinGetID
+    ; throws TargetError in that case while WinExist returns 0 cleanly.
+    hwnd := WinExist("A")
+    UpdateForegroundState(hwnd)
+    if (macOptionHeld || macCommandHeld) && !fgIsMacRustDesk
+        ReleaseMacModifiers()
+    if !fgIsSession {
+        ReleaseStuckF13(false)
+        if !hanjaHeld && !sessForward && !macOptionHeld && AsyncKeyDown(0xA4) && !GetKeyState("LAlt", "P") {
+            DbgLog("LALT released (stuck)")
+            SendEvent("{Blind}{LAlt up}")
+        }
+    }
+    if !hwnd
+        return
+    ; Keep previous-window history for ~F13 & z even when the foreground game skips IME queries.
+    global curActiveHwnd, prevActiveHwnd
+    if (hwnd != curActiveHwnd) {
+        try {
+            if (WinGetTitle(hwnd) != "") {
+                if curActiveHwnd
+                    prevActiveHwnd := curActiveHwnd
+                curActiveHwnd := hwnd
+            }
+        }
+    }
+    SyncGlazePause()
+    SessionTrack(hwnd)
+    UpdateImeOnly(hwnd)
+}
+
+RefreshImeAfterInput() {
+    hwnd := WinExist("A")
+    if !hwnd
+        return
+    if (hwnd != curActiveHwnd)
+        return MonitorImeState()
+    UpdateImeOnly(hwnd)
+}
 QueueImeRefresh(*) => SetTimer(RefreshImeAfterInput, -20)
+OnForegroundEvent(hHook, event, hwnd, idObject, idChild, idThread, dwmsTime) {
+    UpdateForegroundState(WinExist("A") || hwnd)
+    SetTimer(MonitorImeState, -20)
+}
 
 ~*vk15::QueueImeRefresh()
 ~*RAlt Up::QueueImeRefresh()
 DllCall("SetWinEventHook", "UInt", 3, "UInt", 3, "Ptr", 0,
-    "Ptr", CallbackCreate(QueueImeRefresh, , 7), "UInt", 0, "UInt", 0, "UInt", 0)
+    "Ptr", CallbackCreate(OnForegroundEvent, , 7), "UInt", 0, "UInt", 0, "UInt", 0)
 MonitorImeState()
 SetTimer(MonitorImeState, 1000)
