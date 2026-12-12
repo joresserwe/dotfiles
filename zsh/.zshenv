@@ -28,6 +28,17 @@ case "$OSTYPE" in
   darwin*)
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/Runtime}"
     export HOMEBREW_PREFIX="/opt/homebrew"
+    if [ -x "$HOMEBREW_PREFIX/bin/brew" ]; then
+      export HOMEBREW_CELLAR="$HOMEBREW_PREFIX/Cellar"
+      export HOMEBREW_REPOSITORY="$HOMEBREW_PREFIX"
+      if [ -n "${ZSH_VERSION:-}" ]; then
+        fpath[1,0]="$HOMEBREW_PREFIX/share/zsh/site-functions"
+        export FPATH
+      fi
+      export PATH="$HOMEBREW_PREFIX/bin:$HOMEBREW_PREFIX/sbin${PATH+:$PATH}"
+      [ -z "${MANPATH-}" ] || { export MANPATH="${MANPATH%"${MANPATH##*[!:]}"}"; export MANPATH=":${MANPATH#"${MANPATH%%[!:]*}"}"; }
+      export INFOPATH="$HOMEBREW_PREFIX/share/info:${INFOPATH:-}"
+    fi
     if [ -z "${ATUIN_HOME:-}" ] && [ ! -e "$HOME/.atuin/config.toml" ] && [ ! -e "$HOME/.atuin/server.toml" ]; then
       export ATUIN_CONFIG_DIR="${ATUIN_CONFIG_DIR:-$XDG_CONFIG_HOME/atuin}"
     fi
@@ -67,9 +78,9 @@ case "$OSTYPE" in
         esac
       fi
     fi
+    [ -x "$HOMEBREW_PREFIX/bin/brew" ] && eval "$($HOMEBREW_PREFIX/bin/brew shellenv)"
     ;;
 esac
-[ -x "$HOMEBREW_PREFIX/bin/brew" ] && eval "$($HOMEBREW_PREFIX/bin/brew shellenv)"
 
 # vim (< 9.1.0327) has no XDG support: EXINIT points it at the XDG vimrc.
 # Unlike VIMINIT, EXINIT is read only when no vimrc/init is found, so nvim

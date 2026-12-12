@@ -14,7 +14,6 @@ ZSH_THEME="powerlevel10k/powerlevel10k"
 
 plugins=(
 	git
-	fzf
 	zsh-autosuggestions
 
 	sprunge
@@ -24,15 +23,22 @@ plugins=(
 # Must be on fpath BEFORE oh-my-zsh runs compinit.
 [ -d "$XDG_DATA_HOME/zsh/site-functions" ] && fpath=("$XDG_DATA_HOME/zsh/site-functions" $fpath)
 
+zstyle ':omz:update' mode disabled
+ZSH_DISABLE_COMPFIX=true
 [ -f "$ZSH/oh-my-zsh.sh" ] && . "$ZSH/oh-my-zsh.sh"
+
+if command -v fzf &>/dev/null; then
+  local _fzf_cache="$XDG_CACHE_HOME/fzf/init.zsh"
+  if [[ ! -f "$_fzf_cache" || "${commands[fzf]}" -nt "$_fzf_cache" ]]; then
+    mkdir -p "${_fzf_cache:h}"
+    fzf --zsh > "$_fzf_cache"
+  fi
+  source "$_fzf_cache"
+fi
+
 [ -f "$HOMEBREW_PREFIX/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh" ] && . "$HOMEBREW_PREFIX/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
 
 [ -f "$ZDOTDIR/.p10k.zsh" ] && . "$ZDOTDIR/.p10k.zsh"
-
-# brew completions (compinit already handled by oh-my-zsh; must run before carapace)
-if [[ -d "$HOMEBREW_PREFIX/share/zsh/site-functions" ]]; then
-  FPATH="$HOMEBREW_PREFIX/share/zsh/site-functions:${FPATH}"
-fi
 
 # Case-insensitive completion (including first char). Also allow partial-word
 # matching on separators and left/right partial matches.
@@ -43,7 +49,7 @@ if command -v carapace &>/dev/null; then
   export CARAPACE_BRIDGES='zsh,fish,bash,inshellisense'
   export CARAPACE_MATCH=CASE_INSENSITIVE
   local _carapace_cache="$XDG_CACHE_HOME/carapace/init.zsh"
-  if [[ ! -f "$_carapace_cache" || "$(command -v carapace)" -nt "$_carapace_cache" ]]; then
+  if [[ ! -f "$_carapace_cache" || "${commands[carapace]}" -nt "$_carapace_cache" ]]; then
     mkdir -p "${_carapace_cache:h}"
     carapace _carapace zsh > "$_carapace_cache"
   fi
@@ -57,9 +63,24 @@ fi
 # for trash wins.
 command -v trash &>/dev/null && compdef _files trash
 
-eval "$(zoxide init zsh)"
+if command -v zoxide &>/dev/null; then
+  local _zoxide_cache="$XDG_CACHE_HOME/zoxide/init.zsh"
+  if [[ ! -f "$_zoxide_cache" || "${commands[zoxide]}" -nt "$_zoxide_cache" ]]; then
+    mkdir -p "${_zoxide_cache:h}"
+    zoxide init zsh > "$_zoxide_cache"
+  fi
+  source "$_zoxide_cache"
+fi
 
-eval "$(atuin init zsh --disable-ctrl-r --disable-up-arrow)"
+if command -v atuin &>/dev/null; then
+  local _atuin_cache="$XDG_CACHE_HOME/atuin/init.zsh"
+  if [[ ! -f "$_atuin_cache" || "${commands[atuin]}" -nt "$_atuin_cache" ]]; then
+    mkdir -p "${_atuin_cache:h}"
+    atuin init zsh --disable-ctrl-r --disable-up-arrow > "$_atuin_cache"
+  fi
+  source "$_atuin_cache"
+  ZSH_AUTOSUGGEST_STRATEGY=(history)
+fi
 
 # Generated for envman. Do not edit.
 [ -s "$HOME/.config/envman/load.sh" ] && . "$HOME/.config/envman/load.sh"
@@ -68,10 +89,18 @@ eval "$(atuin init zsh --disable-ctrl-r --disable-up-arrow)"
 
 if [[ "$OSTYPE" == darwin* && -n "${KITTY_WINDOW_ID:-}" && -z "${TMUX:-}" ]]; then
   __kitty_git_status_precmd() {
-    local json
+    setopt local_options no_monitor no_notify
+    local pwd_path="$PWD" tty_path="$TTY" json encoded=""
     printf '\033]1337;SetUserVar=IS_NVIM\007'
-    json="$(command gitmux -dbg -timeout 500ms "$PWD" 2>/dev/null)" || json=""
-    printf '\033]1337;SetUserVar=git_status=%s\007' "$(printf %s "$json" | base64 | tr -d '\n')"
+    [[ -n "$tty_path" && -w "$tty_path" ]] || return 0
+    (
+      json="$(command gitmux -dbg -timeout 500ms "$pwd_path" 2>/dev/null)" || json=""
+      if [[ -n "$json" ]]; then
+        encoded="$(printf %s "$json" | /usr/bin/base64)"
+        encoded="${encoded//$'\n'/}"
+      fi
+      [[ -w "$tty_path" ]] && printf '\033]1337;SetUserVar=git_status=%s\007' "$encoded" > "$tty_path"
+    ) >/dev/null 2>&1 &!
   }
   autoload -Uz add-zsh-hook
   add-zsh-hook precmd __kitty_git_status_precmd

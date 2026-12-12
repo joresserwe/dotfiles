@@ -2,7 +2,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 from kittens.tui.handler import result_handler
@@ -12,13 +11,16 @@ from kitty.constants import cache_dir, config_dir
 def picker_binary():
     source = Path(config_dir) / "workspace_picker.swift"
     binary = Path(cache_dir()) / "workspace-picker"
-    if binary.is_file() and binary.stat().st_mtime_ns >= source.stat().st_mtime_ns:
+    newest = max(source.stat().st_mtime, Path(__file__).stat().st_mtime)
+    if binary.is_file() and binary.stat().st_mtime >= newest:
         return binary
     binary.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=binary.parent) as stage:
-        output = Path(stage) / binary.name
-        subprocess.run(["/usr/bin/swiftc", str(source), "-o", str(output)], stderr=subprocess.PIPE, check=True)
+    output = binary.with_name(f"{binary.name}.{os.getpid()}.tmp")
+    try:
+        subprocess.run(["/usr/bin/swiftc", "-O", str(source), "-o", str(output)], stderr=subprocess.PIPE, check=True)
         os.replace(output, binary)
+    finally:
+        output.unlink(missing_ok=True)
     return binary
 
 

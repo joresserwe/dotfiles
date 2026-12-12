@@ -4,7 +4,7 @@ import os
 import subprocess
 import zlib
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 
 from kittens.tui.handler import result_handler
 from kitty.config import atomic_save
@@ -45,13 +45,14 @@ def claude_command(argv, session):
 def resume_command(window):
     if window.at_prompt:
         return None
-    for process in window.child.foreground_processes:
+    processes = window.child.foreground_processes
+    for process in processes:
         argv = process.get("cmdline") or []
         names = [Path(arg).name for arg in argv[:2]]
         if "claude" in names:
             session = window.user_vars.get("cc_session")
             return claude_command(argv[names.index("claude"):], session) if session else None
-    for process in window.child.foreground_processes:
+    for process in processes:
         argv = process.get("cmdline") or []
         if argv and Path(argv[0]).name in RESTARTABLE:
             return argv
@@ -182,11 +183,15 @@ def on_load(boss, data):
     add_timer(lambda _: restore_open_sessions(boss), 0, False)
     add_timer(lambda _: save_open_sessions(boss), 300, True)
 
+    def schedule_refresh():
+        add_timer(refresh, 60 - (time() % 60) + 0.05, False)
+
     def refresh(_):
         for manager in boss.all_tab_managers:
             manager.mark_tab_bar_dirty()
+        schedule_refresh()
 
-    add_timer(refresh, 30, True)
+    schedule_refresh()
 
 
 def on_quit(boss, window, data):
@@ -211,16 +216,29 @@ def choose(items, prompt, *options):
     return selected.stdout.rstrip("\n") if selected.returncode == 0 else ""
 
 
-def folder_candidates(cwd):
+_zoxide_cache = (None, [])
+
+
+def zoxide_folders():
+    global _zoxide_cache
+    now = monotonic()
+    if _zoxide_cache[0] is not None and now - _zoxide_cache[0] < 15:
+        return list(_zoxide_cache[1])
     from kitty.utils import which
 
     paths = []
     if zoxide := which("zoxide"):
         try:
             listed = subprocess.run([zoxide, "query", "--list"], capture_output=True, text=True, timeout=1)
-            paths += listed.stdout.splitlines()[:60]
+            paths = listed.stdout.splitlines()[:60]
         except (OSError, subprocess.SubprocessError):
             pass
+    _zoxide_cache = (now, paths)
+    return list(paths)
+
+
+def folder_candidates(cwd):
+    paths = zoxide_folders()
     try:
         with os.scandir(cwd or str(Path.home())) as entries:
             paths += sorted(e.path for e in entries if e.is_dir() and not e.name.startswith("."))[:60]
@@ -370,7 +388,7 @@ def apply_choice(verb, value, target_window_id, boss, source=None, folder=None):
         if valid_name(value) and value not in set(boss.all_loaded_session_names):
             (sessions_dir() / (value + ".kitty-session")).unlink(missing_ok=True)
         return
-    if verb != "rename":
+    if verb not in ("rename", "switch", "previous", "next"):
         save_session(boss, current)
     if verb == "save":
         return

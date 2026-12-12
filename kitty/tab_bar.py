@@ -30,11 +30,19 @@ def badge(accent, icon, content):
     return [(accent, BASE, ""), (BODY, accent, icon + " "), *content, (BODY, BASE, " ")]
 
 
-def git_badge(raw, short=False, branch_only=False):
+def parse_git_state(raw):
+    if not raw:
+        return None
     try:
         state = json.loads(raw)
     except (ValueError, TypeError):
-        return []
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def git_badge(state, short=False, branch_only=False):
+    if isinstance(state, str):
+        state = parse_git_state(state)
     if not isinstance(state, dict):
         return []
     branch = state.get("HEAD") if state.get("IsDetached") else state.get("LocalBranch")
@@ -61,12 +69,13 @@ def git_badge(raw, short=False, branch_only=False):
 def right_status(window, available):
     cwd = path_from_osc7_url(window.screen.last_reported_cwd) if window.screen.last_reported_cwd else ""
     directory = badge(PINK, "", [(TEXT, BODY, " " + (Path(cwd).name or cwd))]) if cwd else []
-    raw = window.user_vars.get("git_status", "")
-    clock = badge(BLUE, "󰃰", [(TEXT, BODY, datetime.now().strftime(" %y-%m-%d %H:%M"))])
-    git = git_badge(raw)
-    compact_git = git_badge(raw, branch_only=True)
-    compact_clock = badge(BLUE, "󰃰", [(TEXT, BODY, datetime.now().strftime(" %H:%M"))])
-    for segments in (directory + git + clock, directory + git_badge(raw, short=True) + clock,
+    state = parse_git_state(window.user_vars.get("git_status", ""))
+    stamp = datetime.now().strftime("%y-%m-%d %H:%M")
+    clock = badge(BLUE, "󰃰", [(TEXT, BODY, " " + stamp)])
+    git = git_badge(state)
+    compact_git = git_badge(state, branch_only=True)
+    compact_clock = badge(BLUE, "󰃰", [(TEXT, BODY, " " + stamp[-5:])])
+    for segments in (directory + git + clock, directory + (git_badge(state, short=True) if git else []) + clock,
                      directory + compact_git + compact_clock, compact_git + compact_clock, directory + compact_clock, compact_git, compact_clock):
         if segments and width(segments) <= available:
             return segments

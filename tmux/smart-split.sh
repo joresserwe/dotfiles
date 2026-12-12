@@ -17,11 +17,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 TARGET="${PANE_ID:+-t $PANE_ID}"
-WIDTH=$(tmux display -p ${TARGET:+$TARGET} '#{pane_width}')
-HEIGHT=$(tmux display -p ${TARGET:+$TARGET} '#{pane_height}')
+read -r width height < <(tmux display -p ${TARGET:+$TARGET} '#{pane_width} #{pane_height}')
 
 # 22/10: a terminal cell renders ~2.2x taller than wide
-if [ "$WIDTH" -gt "$(( HEIGHT * 22 / 10 ))" ]; then
+if [ "$width" -gt "$(( height * 22 / 10 ))" ]; then
   DIR="-h"
 else
   DIR="-v"

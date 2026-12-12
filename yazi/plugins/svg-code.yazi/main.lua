@@ -16,7 +16,10 @@ function M:peek(job)
 
 	local rendered
 	if cache then
-		local ok, err = require("svg"):preload(no_skip(job))
+		local ok, err = true, nil
+		if not fs.cha(cache) then
+			ok, err = require("svg"):preload(no_skip(job))
+		end
 		if ok and not err then
 			ya.sleep(math.max(0, rt.preview.image_delay / 1000 + start - os.clock()))
 			rendered = ya.image_show(

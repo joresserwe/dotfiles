@@ -40,9 +40,10 @@ func folded(_ text: String) -> String {
     text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
 }
 
-func fuzzyMatch(_ needle: String, _ haystack: String) -> Bool {
+func fuzzyMatch(_ foldedNeedle: String, _ haystack: String) -> Bool {
+    guard !foldedNeedle.isEmpty else { return true }
     var chars = folded(haystack).makeIterator()
-    return folded(needle).allSatisfy { wanted in
+    return foldedNeedle.allSatisfy { wanted in
         while let next = chars.next() { if next == wanted { return true } }
         return false
     }
@@ -108,12 +109,12 @@ final class Picker: ObservableObject {
         return value
     }
 
-    var folderItems: [Item] {
-        guard !query.isEmpty else { return [] }
+    func folderItems(_ foldedQuery: String) -> [Item] {
+        guard !foldedQuery.isEmpty else { return [] }
         let folders = snapshot.folders ?? []
-        let byName = folders.filter { fuzzyMatch(query, ($0.path as NSString).lastPathComponent) }
+        let byName = folders.filter { fuzzyMatch(foldedQuery, ($0.path as NSString).lastPathComponent) }
         let byPath = folders.filter { folder in
-            !byName.contains { $0.path == folder.path } && fuzzyMatch(query, folder.display)
+            !byName.contains { $0.path == folder.path } && fuzzyMatch(foldedQuery, folder.display)
         }
         return (byName + byPath).prefix(20).map { folder in
             let name = (folder.path as NSString).lastPathComponent
@@ -144,14 +145,15 @@ final class Picker: ObservableObject {
                             workspace: tab.workspace, tab: tab)
             }
         }
-        let matches = all.filter { fuzzyMatch(query, [$0.title, $0.subtitle, $0.badge].joined(separator: " ")) }
+        let foldedQuery = folded(query)
+        let matches = all.filter { fuzzyMatch(foldedQuery, [$0.title, $0.subtitle, $0.badge].joined(separator: " ")) }
         guard page == .workspaces else { return matches }
         var create: [Item] = []
         if let name = validNewName {
             create = [Item(id: "create", title: "New session “\(name)”", subtitle: "Start in the current folder",
                            badge: "new", symbol: "plus", workspace: name, tab: nil, create: true)]
         }
-        return matches + folderItems + create
+        return matches + folderItems(foldedQuery) + create
     }
 
     var previewLines: [String] {
@@ -520,8 +522,11 @@ let keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
 let deactivate = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
                                                        object: app, queue: .main) { _ in picker.finish() }
 let parent = getppid()
-let parentWatch = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-    if getppid() != parent { picker.finish() }
+let parentWatch = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .main)
+parentWatch.setEventHandler { picker.finish() }
+parentWatch.resume()
+if parent <= 1 || getppid() != parent {
+    DispatchQueue.main.async { picker.finish() }
 }
 app.activate(ignoringOtherApps: true)
 panel.makeKeyAndOrderFront(nil)

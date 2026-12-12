@@ -73,9 +73,14 @@ function M:scan(done)
 
 	self.scans[key] = "running"
 	ya.async(function()
-		local real = resolve(path)
-		local windows = to_windows(real)
-		local output, from = windows and gdu("gdu.exe", windows), real
+		local output, from
+		if ya.target_os() == "linux" then
+			local real = resolve(path)
+			local windows = to_windows(real)
+			if windows then
+				output, from = gdu("gdu.exe", windows), real
+			end
+		end
 		if not output then
 			output, from = gdu("gdu-go", path), path
 		end

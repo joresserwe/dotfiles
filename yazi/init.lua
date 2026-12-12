@@ -74,11 +74,13 @@ require("yamb"):setup({
 	cli = "fzf",
 })
 
+local CURRENT_YEAR = os.date("%Y")
+
 function Linemode:size_and_mtime()
 	local time = math.floor(self._file.cha.mtime or 0)
 	if time == 0 then
 		time = ""
-	elseif os.date("%Y", time) == os.date("%Y") then
+	elseif os.date("%Y", time) == CURRENT_YEAR then
 		time = os.date("%b %d %H:%M", time)
 	else
 		time = os.date("%b %d  %Y", time)
