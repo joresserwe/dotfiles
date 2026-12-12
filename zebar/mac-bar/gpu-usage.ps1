@@ -1,5 +1,56 @@
 $ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @'
+
+function Import-CachedType([string]$Name, [string]$TypeName, [string]$Source, [string[]]$References) {
+    if ($TypeName -as [type]) { return }
+    foreach ($asm in $References) {
+        if ($asm -notin @('System', 'System.Core')) {
+            Add-Type -AssemblyName $asm
+        }
+    }
+    $cacheDir = Join-Path $env:LOCALAPPDATA 'zebar-cache'
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Source))
+    } finally {
+        $sha.Dispose()
+    }
+    $hash = ([BitConverter]::ToString($bytes).Replace('-', '').Substring(0, 12)).ToLowerInvariant()
+    $dll = Join-Path $cacheDir "$Name-$hash.dll"
+    if (Test-Path -LiteralPath $dll) {
+        try {
+            [void][Reflection.Assembly]::LoadFrom($dll)
+            if ($TypeName -as [type]) { return }
+        } catch {}
+    }
+    try {
+        if (!(Test-Path -LiteralPath $cacheDir)) {
+            New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+        }
+        Get-ChildItem -LiteralPath $cacheDir -Filter "$Name-*.dll" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -ne $dll } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+        $tmp = "$dll.tmp.$PID.dll"
+        try {
+            Add-Type -TypeDefinition $Source -ReferencedAssemblies $References -OutputAssembly $tmp
+            try {
+                Move-Item -LiteralPath $tmp -Destination $dll -Force -ErrorAction Stop
+            } catch {
+                if (!(Test-Path -LiteralPath $dll)) { throw }
+            }
+        } finally {
+            if (Test-Path -LiteralPath $tmp) {
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            }
+        }
+        [void][Reflection.Assembly]::LoadFrom($dll)
+    } catch {
+        if (!($TypeName -as [type])) {
+            Add-Type -TypeDefinition $Source -ReferencedAssemblies $References
+        }
+    }
+}
+
+$gpuSource = @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -71,6 +122,8 @@ public sealed class GpuUsageSampler {
     }
 }
 '@
+
+Import-CachedType 'gpu-usage' 'GpuUsageSampler' $gpuSource @('System')
 
 $excluded = @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\DirectX' -ErrorAction SilentlyContinue | Get-ItemProperty |
     Where-Object { $_.VendorId -eq 0x1414 -and $_.DeviceId -eq 0x8C } |

@@ -5,7 +5,7 @@
   font-weight: 45 920;
   font-style: normal;
   font-display: swap;
-  src: url('./pretendard.woff2') format('woff2-variations');
+  src: local('Pretendard Variable'), url('./pretendard.woff2') format('woff2-variations');
 }
 
 :root {
@@ -55,15 +55,11 @@ body {
 
 #root .app {
   background: var(--bg);
-  backdrop-filter: blur(18px) saturate(1.4);
-  -webkit-backdrop-filter: blur(18px) saturate(1.4);
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   transition: background-color 600ms;
 }
 
 .soft-render #root .app {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
   background: rgb(var(--bg-rgb) / 0.88);
 }
 
@@ -246,7 +242,7 @@ i {
   vertical-align: middle;
   margin-right: -2px;
 }
-.runner-trigger { display: inline-flex; align-items: center; height: 24px; padding: 0 2px; border-radius: 4px; }
+.runner-trigger { display: inline-flex; align-items: center; height: 24px; padding: 0 2px; border-radius: 4px; contain: layout paint; }
 .runner-trigger:hover, .runner-trigger[aria-expanded='true'] { background: rgb(255 255 255 / 6%); }
 .runner-img { height: 22px; width: auto; max-width: 64px; object-fit: contain; vertical-align: middle; }
 .mk-panel.runner-panel { width: 420px; }
@@ -450,6 +446,7 @@ i {
   gap: 1.5px;
   height: 11px;
   width: 11px;
+  contain: layout paint;
 }
 .viz span {
   flex: 1;
@@ -457,6 +454,17 @@ i {
   transform-origin: bottom;
   background: var(--tint-media);
   border-radius: 1px;
+  animation: viz-bounce 1s ease-in-out infinite;
+}
+.viz span:nth-child(1) { transform: scaleY(0.4); }
+.viz span:nth-child(2) { transform: scaleY(0.8); animation-delay: -0.25s; }
+.viz span:nth-child(3) { transform: scaleY(0.55); animation-delay: -0.5s; }
+.soft-render .viz span { animation: none; }
+@keyframes viz-bounce {
+  0%, 100% { transform: scaleY(0.4); }
+  25% { transform: scaleY(0.8); }
+  50% { transform: scaleY(0.55); }
+  75% { transform: scaleY(1); }
 }
 
 
@@ -1363,7 +1371,8 @@ svg .base { stroke: rgba(255, 255, 255, 0.28); stroke-dasharray: 2 2; }
   background: rgba(96, 165, 250, 0.2);
   color: #93c5fd;
 }
-.ai-icon-btn.spin svg {
+html:not(.soft-render) .mk-panel.open .ai-icon-btn.spin svg,
+html:not(.soft-render) .pinned-root .ai-icon-btn.spin svg {
   animation: ai-spin 0.9s linear infinite;
 }
 @keyframes ai-spin {

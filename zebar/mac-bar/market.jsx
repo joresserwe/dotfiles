@@ -458,15 +458,27 @@ window.createMarketKit = function createMarketKit(React) {
 
   const MoodChart = React.memo(function MoodChart({ index }) {
     const [range, setRange] = useStored('mood-range', keysOf(MOOD_RANGES), '6m');
-    const size = sizeOf(MOOD_RANGES, range);
-    const span = size > 252 ? 10 : size > 126 ? 5 : 1;
-    const fear = thin(rolling(index.fearHist, span).slice(-size));
-    const crowd = thin(rolling(index.crowdHist, span).slice(-size));
-    const dates = thin(index.histDates.slice(-size));
-    const [at, scrub] = useScrub(fear.length);
-    const shown = Math.min(at ?? fear.length - 1, fear.length - 1);
     const h = 122;
     const y = v => h - v / 100 * h;
+    const { span, fear, crowd, dates, fearArea, crowdLine, fearLine } = useMemo(() => {
+      const size = sizeOf(MOOD_RANGES, range);
+      const s = size > 252 ? 10 : size > 126 ? 5 : 1;
+      const f = thin(rolling(index.fearHist, s).slice(-size));
+      const c = thin(rolling(index.crowdHist, s).slice(-size));
+      const d = thin(index.histDates.slice(-size));
+      const fLine = chartPath(f, y);
+      return {
+        span: s,
+        fear: f,
+        crowd: c,
+        dates: d,
+        fearLine: fLine,
+        fearArea: `${fLine} L${CHART_W},${h} L0,${h} Z`,
+        crowdLine: chartPath(c, y),
+      };
+    }, [index, range]);
+    const [at, scrub] = useScrub(fear.length);
+    const shown = Math.min(at ?? fear.length - 1, fear.length - 1);
     return (
       <div className="mk-chart">
         <div className="mk-read">
@@ -476,9 +488,9 @@ window.createMarketKit = function createMarketKit(React) {
         <div className="mk-plot">
           <svg viewBox={`0 -2 ${CHART_W} ${h + 4}`} height={h + 4} preserveAspectRatio="none" aria-hidden="true" {...scrub}>
             {[20, 50, 80].map(v => <line key={v} className={v === 50 ? 'far' : 'guide'} x1="0" x2={CHART_W} y1={y(v)} y2={y(v)} />)}
-            <path className="area fear" d={`${chartPath(fear, y)} L${CHART_W},${h} L0,${h} Z`} />
-            <path className="crowd" d={chartPath(crowd, y)} />
-            <path className="fear" d={chartPath(fear, y)} />
+            <path className="area fear" d={fearArea} />
+            <path className="crowd" d={crowdLine} />
+            <path className="fear" d={fearLine} />
             {at != null && <line className="cross" x1={chartX(shown, fear.length)} x2={chartX(shown, fear.length)} y1="0" y2={h} />}
           </svg>
           <div className="mk-guides" aria-hidden="true">
@@ -552,41 +564,68 @@ window.createMarketKit = function createMarketKit(React) {
     const [range, setRange] = useStored('orbit-range', keysOf(ORBIT_RANGES), '5y');
     const [picked, setView] = useStored('orbit-view', keysOf(ORBIT_VIEWS), 'dev');
     const { trend } = index;
-    const view = picked === 'then' && !trend.weekThen?.length ? 'dev' : picked;
-    const lines = ORBIT_LINES;
-    const total = (view === 'then' ? trend.weekThen : trend.weekDev).length;
-    const size = Math.min(sizeOf(ORBIT_RANGES, range), total);
-    const cut = values => thin(values.slice(-size));
-    const dev = cut(trend.weekDev);
-    const past = view === 'then' ? cut(trend.weekThen) : [];
-    const price = cut(trend.weekPx);
+    const h = 194;
     const allDates = useMemo(() => weekDates(trend, index.asof), [index]);
-    const dates = cut(allDates);
-    const rival = cut(other.trend.weekDev);
+    const {
+      view, dev, past, price, dates, rival, isPrice, fair,
+      zoneRects, areaPath, levelLines, bandPaths, fairPath, zeroY, extraPath, line, placed,
+    } = useMemo(() => {
+      const vMode = picked === 'then' && !trend.weekThen?.length ? 'dev' : picked;
+      const lines = ORBIT_LINES;
+      const total = (vMode === 'then' ? trend.weekThen : trend.weekDev).length;
+      const size = Math.min(sizeOf(ORBIT_RANGES, range), total);
+      const cut = values => thin(values.slice(-size));
+      const dv = cut(trend.weekDev);
+      const ps = vMode === 'then' ? cut(trend.weekThen) : [];
+      const px = cut(trend.weekPx);
+      const dt = cut(allDates);
+      const rv = cut(other.trend.weekDev);
+      const pxMode = vMode === 'price';
+      const log = v => Math.log1p(v / 100);
+      const fr = px.map((v, i) => Math.log(v) - log(dv[i]));
+      const main = pxMode ? px.map(Math.log) : dv.map(log);
+      const extra = (vMode === 'both' ? rv : ps).map(log);
+      const bounds = pxMode
+        ? [...main, ...fr, fr.at(-1) + log(lines[0])]
+        : [...main, ...extra, log(lines[0]) + 0.04, log(lines[3]) - 0.04];
+      const top = Math.max(...bounds);
+      const bottom = Math.min(...bounds);
+      const y = v => (top - v) / (top - bottom) * h;
+      const base = pxMode ? fr.at(-1) : 0;
+      const edges = [top, ...lines.map(log), bottom].map(v => Math.max(bottom, Math.min(top, v)));
+      const mainLine = chartPath(main, y);
+      const labels = [[base, '추세선'], ...[1, 2, 0, 3].map(n => [base + log(lines[n]), signed(lines[n]), lineTone(n)])];
+      const pl = [];
+      for (const [v, text, tone] of labels) {
+        if (v > top || v < bottom || pl.some(o => Math.abs(o.at - y(v)) < 10.5)) continue;
+        pl.push({ at: y(v), text, tone });
+      }
+      return {
+        view: vMode,
+        dev: dv,
+        past: ps,
+        price: px,
+        dates: dt,
+        rival: rv,
+        isPrice: pxMode,
+        fair: fr,
+        zoneRects: !pxMode ? ORBIT_ZONES.map((name, k) => (edges[k] > edges[k + 1]
+          ? { name, cls: `z${k}`, y: y(edges[k]), height: y(edges[k + 1]) - y(edges[k]) }
+          : null)).filter(Boolean) : [],
+        areaPath: vMode === 'dev' ? `${mainLine} L${CHART_W},${y(0)} L0,${y(0)} Z` : '',
+        levelLines: !pxMode ? lines.map((v, n) => (log(v) <= top && log(v) >= bottom
+          ? { v, cls: `level ${lineTone(n)}`, y: y(log(v)) }
+          : null)).filter(Boolean) : [],
+        bandPaths: pxMode ? lines.map((v, n) => ({ v, cls: `band ${lineTone(n)}`, d: chartPath(fr.map(f => f + log(v)), y) })) : [],
+        fairPath: pxMode ? chartPath(fr, y) : '',
+        zeroY: y(0),
+        extraPath: extra.length > 0 ? chartPath(extra, y) : '',
+        line: mainLine,
+        placed: pl,
+      };
+    }, [trend, other, allDates, range, picked]);
     const [at, scrub] = useScrub(dev.length);
     const shown = Math.min(at ?? dev.length - 1, dev.length - 1);
-
-    const h = 194;
-    const isPrice = view === 'price';
-    const log = v => Math.log1p(v / 100);
-    const fair = price.map((v, i) => Math.log(v) - log(dev[i]));
-    const main = isPrice ? price.map(Math.log) : dev.map(log);
-    const extra = (view === 'both' ? rival : past).map(log);
-    const bounds = isPrice
-      ? [...main, ...fair, fair.at(-1) + log(lines[0])]
-      : [...main, ...extra, log(lines[0]) + 0.04, log(lines[3]) - 0.04];
-    const top = Math.max(...bounds);
-    const bottom = Math.min(...bounds);
-    const y = v => (top - v) / (top - bottom) * h;
-    const base = isPrice ? fair.at(-1) : 0;
-    const edges = [top, ...lines.map(log), bottom].map(v => Math.max(bottom, Math.min(top, v)));
-    const line = chartPath(main, y);
-    const labels = [[base, '추세선'], ...[1, 2, 0, 3].map(n => [base + log(lines[n]), signed(lines[n]), lineTone(n)])];
-    const placed = [];
-    for (const [v, text, tone] of labels) {
-      if (v > top || v < bottom || placed.some(o => Math.abs(o.at - y(v)) < 10.5)) continue;
-      placed.push({ at: y(v), text, tone });
-    }
 
     return (
       <div className="mk-chart orbit">
@@ -613,16 +652,16 @@ window.createMarketKit = function createMarketKit(React) {
         </div>
         <div className="mk-plot">
           <svg viewBox={`0 -2 ${CHART_W} ${h + 4}`} height={h + 4} preserveAspectRatio="none" aria-hidden="true" {...scrub}>
-            {!isPrice && ORBIT_ZONES.map((name, k) => edges[k] > edges[k + 1] && (
-              <rect key={name} className={`z${k}`} x="0" width={CHART_W} y={y(edges[k])} height={y(edges[k + 1]) - y(edges[k])} />
+            {zoneRects.map(r => (
+              <rect key={r.name} className={r.cls} x="0" width={CHART_W} y={r.y} height={r.height} />
             ))}
-            {view === 'dev' && <path className="area" d={`${line} L${CHART_W},${y(0)} L0,${y(0)} Z`} />}
-            {!isPrice && lines.map((v, n) => log(v) <= top && log(v) >= bottom && (
-              <line key={v} className={`level ${lineTone(n)}`} x1="0" x2={CHART_W} y1={y(log(v))} y2={y(log(v))} />
+            {areaPath && <path className="area" d={areaPath} />}
+            {levelLines.map(l => (
+              <line key={l.v} className={l.cls} x1="0" x2={CHART_W} y1={l.y} y2={l.y} />
             ))}
-            {isPrice && lines.map((v, n) => <path key={v} className={`band ${lineTone(n)}`} d={chartPath(fair.map(f => f + log(v)), y)} />)}
-            {isPrice ? <path className="fair" d={chartPath(fair, y)} /> : <line className="zero" x1="0" x2={CHART_W} y1={y(0)} y2={y(0)} />}
-            {extra.length > 0 && <path className="rival" d={chartPath(extra, y)} />}
+            {bandPaths.map(b => <path key={b.v} className={b.cls} d={b.d} />)}
+            {isPrice ? <path className="fair" d={fairPath} /> : <line className="zero" x1="0" x2={CHART_W} y1={zeroY} y2={zeroY} />}
+            {extraPath && <path className="rival" d={extraPath} />}
             <path className="orbit" d={line} />
             {at != null && <line className="cross" x1={chartX(shown, dev.length)} x2={chartX(shown, dev.length)} y1="0" y2={h} />}
           </svg>
@@ -774,54 +813,79 @@ window.createMarketKit = function createMarketKit(React) {
     };
   }
 
-  function BigChart({ quote }) {
+  const BigChart = React.memo(function BigChart({ quote }) {
     const [range, setRange] = useStored('big-range', keysOf(QUOTE_RANGES), '1y');
-    const size = sizeOf(QUOTE_RANGES, range);
     const { unit, digits } = quote;
-    const hasDay = quote.day?.length > 1;
-    const ranges = hasDay ? QUOTE_RANGES : QUOTE_RANGES.slice(1);
-    const isDay = hasDay && range === '1d';
-    const from = isDay ? 0 : startIndex(quote.days, size || 365);
-    const hist = isDay ? quote.day : quote.hist.slice(from);
-    const days = isDay ? quote.dayT.map(clockOf) : quote.days.slice(from);
-    const base = isDay ? quote.prev : hist[0];
-    const slots = isDay && quote.full ? Math.max(quote.full, hist.length) : hist.length;
+    const {
+      ranges, isDay, hist, days, base, slots, averages, maPaths,
+      low, high, line, fillPath, yTicks, xTicks, stats, chartTone,
+    } = useMemo(() => {
+      const size = sizeOf(QUOTE_RANGES, range);
+      const hasDay = quote.day?.length > 1;
+      const rngs = hasDay ? QUOTE_RANGES : QUOTE_RANGES.slice(1);
+      const dayMode = hasDay && range === '1d';
+      const from = dayMode ? 0 : startIndex(quote.days, size || 365);
+      const hst = dayMode ? quote.day : quote.hist.slice(from);
+      const dys = dayMode ? quote.dayT.map(clockOf) : quote.days.slice(from);
+      const bs = dayMode ? quote.prev : hst[0];
+      const sl = dayMode && quote.full ? Math.max(quote.full, hst.length) : hst.length;
+      const ma200Full = average(quote.hist, 200);
+      const avgs = dayMode ? [] : LINES
+        .map(([key, n]) => [key, (n === 200 ? ma200Full : average(quote.hist, n)).slice(from)])
+        .filter(([, values]) => size > 31 && values.some(v => v != null));
+      const all = [...hst, bs, ...avgs.flatMap(([, values]) => values.filter(v => v != null))];
+      const pad = (Math.max(...all) - Math.min(...all)) * 0.04 || 1;
+      const lo = Math.min(...all) - pad;
+      const hi = Math.max(...all) + pad;
+      const xFn = i => i / (sl - 1) * BIG_W;
+      const yFn = v => (hi - v) / (hi - lo) * BIG_H;
+      const trace = values => {
+        let pen = false;
+        return values.map((v, i) => {
+          if (v == null) { pen = false; return ''; }
+          const cmd = pen ? 'L' : 'M';
+          pen = true;
+          return `${cmd}${xFn(i).toFixed(1)},${yFn(v).toFixed(1)}`;
+        }).join(' ');
+      };
+      const ln = trace(hst);
+      const year = quote.hist.slice(startIndex(quote.days, 365));
+      const top = Math.max(...year);
+      const bottom = Math.min(...year);
+      const last = quote.hist.at(-1);
+      const ma200 = ma200Full.at(-1);
+      const ago = span => formatDelta(moved(quote.hist[startIndex(quote.days, span)], last, unit), unit);
+      return {
+        ranges: rngs,
+        isDay: dayMode,
+        hist: hst,
+        days: dys,
+        base: bs,
+        slots: sl,
+        averages: avgs,
+        maPaths: avgs.map(([key, values]) => [key, trace(values)]),
+        low: lo,
+        high: hi,
+        line: ln,
+        fillPath: `${ln} L${xFn(hst.length - 1)},${BIG_H} L0,${BIG_H} Z`,
+        yTicks: niceTicks(lo, hi, 6),
+        xTicks: dateTicks(dys, 6, dayMode),
+        stats: [
+          ['1개월', ago(31)], ['3개월', ago(92)], ['1년', ago(365)],
+          ['52주 최고', formatPrice(top, digits)], ['최고 대비', formatDelta(moved(top, last, unit), unit)],
+          ['52주 최저', formatPrice(bottom, digits)],
+          ['200일선 대비', ma200 == null ? '–' : formatDelta(moved(ma200, last, unit), unit)],
+        ],
+        chartTone: toneOf(moved(bs, hst.at(-1), unit)),
+      };
+    }, [quote, range, unit, digits]);
     const [at, scrub] = useScrub(hist.length);
     const shown = Math.min(at ?? hist.length - 1, hist.length - 1);
-    const averages = isDay ? [] : LINES
-      .map(([key, n]) => [key, average(quote.hist, n).slice(from)])
-      .filter(([, values]) => size > 31 && values.some(v => v != null));
-    const all = [...hist, base, ...averages.flatMap(([, values]) => values.filter(v => v != null))];
-    const pad = (Math.max(...all) - Math.min(...all)) * 0.04 || 1;
-    const low = Math.min(...all) - pad;
-    const high = Math.max(...all) + pad;
     const x = i => i / (slots - 1) * BIG_W;
     const y = v => (high - v) / (high - low) * BIG_H;
-    const trace = values => {
-      let pen = false;
-      return values.map((v, i) => {
-        if (v == null) { pen = false; return ''; }
-        const cmd = pen ? 'L' : 'M';
-        pen = true;
-        return `${cmd}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
-      }).join(' ');
-    };
-    const line = trace(hist);
     const total = moved(base, hist[shown], unit);
-    const year = quote.hist.slice(startIndex(quote.days, 365));
-    const top = Math.max(...year);
-    const bottom = Math.min(...year);
-    const last = quote.hist.at(-1);
-    const ma200 = average(quote.hist, 200).at(-1);
-    const ago = span => formatDelta(moved(quote.hist[startIndex(quote.days, span)], last, unit), unit);
-    const stats = [
-      ['1개월', ago(31)], ['3개월', ago(92)], ['1년', ago(365)],
-      ['52주 최고', formatPrice(top, digits)], ['최고 대비', formatDelta(moved(top, last, unit), unit)],
-      ['52주 최저', formatPrice(bottom, digits)],
-      ['200일선 대비', ma200 == null ? '–' : formatDelta(moved(ma200, last, unit), unit)],
-    ];
     return (
-      <div className={`mk-big mk-chart ${toneOf(moved(base, hist.at(-1), unit))}`}>
+      <div className={`mk-big mk-chart ${chartTone}`}>
         <div className="mk-big-head">
           <span className="mk-big-name">{quote.name}{QUOTE_HELP[quote.key] && <Help id={`quote:${quote.key}`} />}</span>
           <b>{formatPrice(quote.price, digits)}</b>
@@ -839,27 +903,27 @@ window.createMarketKit = function createMarketKit(React) {
         </div>
         <div className="mk-plot wide">
           <svg viewBox={`0 0 ${BIG_W} ${BIG_H}`} height={BIG_H} preserveAspectRatio="none" aria-hidden="true" {...scrub}>
-            {niceTicks(low, high, 6).map(v => <line key={v} x1="0" x2={BIG_W} y1={y(v)} y2={y(v)} />)}
+            {yTicks.map(v => <line key={v} x1="0" x2={BIG_W} y1={y(v)} y2={y(v)} />)}
             <line className="zero" x1="0" x2={BIG_W} y1={y(base)} y2={y(base)} />
-            <path className="fill" d={`${line} L${x(hist.length - 1)},${BIG_H} L0,${BIG_H} Z`} />
-            {averages.map(([key, values]) => <path key={key} className={`ma${key}`} d={trace(values)} />)}
+            <path className="fill" d={fillPath} />
+            {maPaths.map(([key, d]) => <path key={key} className={`ma${key}`} d={d} />)}
             <path className="line" d={line} />
             {at != null && <line className="cross" x1={x(shown)} x2={x(shown)} y1="0" y2={BIG_H} />}
             {at != null && <line className="cross" x1="0" x2={BIG_W} y1={y(hist[shown])} y2={y(hist[shown])} />}
           </svg>
           <div className="mk-guides" aria-hidden="true">
-            {niceTicks(low, high, 6).map(v => <span key={v} style={{ top: y(v) }}>{formatPrice(v, Math.min(digits, 2))}</span>)}
+            {yTicks.map(v => <span key={v} style={{ top: y(v) }}>{formatPrice(v, Math.min(digits, 2))}</span>)}
           </div>
         </div>
         <div className="mk-big-dates" aria-hidden="true">
-          {dateTicks(days, 6, isDay).map(t => <span key={t.i} style={{ left: `${t.i / (slots - 1) * 100}%` }}>{t.text}</span>)}
+          {xTicks.map(t => <span key={t.i} style={{ left: `${t.i / (slots - 1) * 100}%` }}>{t.text}</span>)}
         </div>
         <dl className="mk-big-stats">
           {stats.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}
         </dl>
       </div>
     );
-  }
+  });
 
   function QuoteRow({ quote, view, open, onToggle }) {
     const { price, chg, unit, digits, m3 } = quote;
@@ -1334,7 +1398,15 @@ window.createMarketKit = function createMarketKit(React) {
   const MarketPanel = React.memo(function MarketPanel({ market, quotes, items, onToggleItem, visible, warm, left, panelRef, onEnter, onLeave, pinned, onPin, onDrag, onSettled }) {
     const [mounted, setMounted] = useState(() => Boolean(visible || pinned || warm));
     const ready = mounted || Boolean(visible || pinned || warm);
-    useEffect(() => { if (visible || pinned || warm) setMounted(true); }, [visible, pinned, warm]);
+    useEffect(() => {
+      if (visible || pinned || warm) {
+        setMounted(true);
+        return;
+      }
+      if (!mounted) return;
+      const id = setTimeout(() => setMounted(false), 20000);
+      return () => clearTimeout(id);
+    }, [visible, pinned, warm, mounted]);
     const [selected, setSelected] = useStored('index', market.indices.map(i => i.key), market.indices[0].key);
     const index = market.indices.find(i => i.key === selected) ?? market.indices[0];
     const [detail, setDetail] = useState(null);

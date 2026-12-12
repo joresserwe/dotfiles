@@ -250,6 +250,9 @@ function Stop-WslProcess($proc) {
 }
 
 function Get-RunningWslDistro {
+    if (!(Get-Process vmmemWSL, vmmem -ErrorAction SilentlyContinue)) {
+        return $null
+    }
     $pauseFile = Join-Path $env:TEMP 'wsl-keepalive.pause'
     if (Test-Path -LiteralPath $pauseFile) {
         try {
@@ -303,14 +306,29 @@ function Get-RunningWslDistro {
     @{ name = $chosen; id = $distroIds[$chosen] }
 }
 
+$hostById = @{}
+$didLiveFetch = $false
+foreach ($spec in $specs) {
+    if ($spec.id -notin $enabledIds) { continue }
+    $prev = $prevById[$spec.id]
+    $hostItem = if ($spec.id -eq 'claude') { Get-HostClaudeUsage $spec $prev }
+                elseif ($spec.id -eq 'codex') { Get-HostCodexUsage $spec $prev }
+                else { $null }
+    if ($hostItem) {
+        $hostById[$spec.id] = $hostItem
+        $didLiveFetch = $true
+    }
+}
+
+$wslNeededIds = @($enabledIds | Where-Object { !$hostById.ContainsKey($_) })
 $wslById = @{}
 $wslRefreshAt = $null
 $wslOk = $false
-$distro = if ($enabledIds.Count -gt 0) { Get-RunningWslDistro } else { $null }
+$distro = if ($wslNeededIds.Count -gt 0) { Get-RunningWslDistro } else { $null }
 
 if ($distro -and !$distro.name.Contains('"')) {
     $target = if ($distro.name -match '^[a-zA-Z0-9_.-]+$') { '--distribution ' + $distro.name } else { '--distribution-id ' + $distro.id }
-    $providersArg = $enabledIds -join ','
+    $providersArg = $wslNeededIds -join ','
     $child = $null
     try {
         # Keep stdin open until stdout replies; closing `wsl.exe` stdin early stalls the interop relay.
@@ -328,7 +346,10 @@ if ($distro -and !$distro.name.Contains('"')) {
                 foreach ($p in $wslPayload.providers) {
                     if ($p -and $p.id) { $wslById[[string]$p.id] = $p }
                 }
-                if ($wslById.Count -gt 0) { $wslOk = $true }
+                if ($wslById.Count -gt 0) {
+                    $wslOk = $true
+                    $didLiveFetch = $true
+                }
             }
         }
     } catch {
@@ -338,7 +359,6 @@ if ($distro -and !$distro.name.Contains('"')) {
 }
 
 $outProviders = [Collections.Generic.List[object]]::new()
-$didLiveFetch = $wslOk
 
 foreach ($spec in $specs) {
     $prev = $prevById[$spec.id]
@@ -356,29 +376,15 @@ foreach ($spec in $specs) {
         })
         continue
     }
-    $cur = $wslById[$spec.id]
 
-    if ($wslOk -and $cur) {
-        $item = Normalize-Provider $spec $cur
-        if ($item.error -and $null -eq $item.h5 -and $null -eq $item.d7) {
-            $hostFallback = if ($spec.id -eq 'claude') { Get-HostClaudeUsage $spec $prev }
-                            elseif ($spec.id -eq 'codex') { Get-HostCodexUsage $spec $prev }
-                            else { $null }
-            if ($hostFallback) {
-                $item = $hostFallback
-                $didLiveFetch = $true
-            }
-        }
-        $outProviders.Add($item)
+    if ($hostById.ContainsKey($spec.id)) {
+        $outProviders.Add($hostById[$spec.id])
         continue
     }
 
-    $hostItem = if ($spec.id -eq 'claude') { Get-HostClaudeUsage $spec $prev }
-                elseif ($spec.id -eq 'codex') { Get-HostCodexUsage $spec $prev }
-                else { $null }
-    if ($hostItem) {
-        $outProviders.Add($hostItem)
-        $didLiveFetch = $true
+    $cur = $wslById[$spec.id]
+    if ($wslOk -and $cur) {
+        $outProviders.Add((Normalize-Provider $spec $cur))
         continue
     }
 

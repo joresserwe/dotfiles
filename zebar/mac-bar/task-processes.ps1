@@ -1,13 +1,65 @@
 $ErrorActionPreference = 'Stop'
 $utf8 = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = $utf8
-Add-Type -Path (Join-Path $PSScriptRoot 'task-windows.cs') -ReferencedAssemblies System,System.Core,System.Drawing,System.Management,System.Web.Extensions
-$os = Get-CimInstance Win32_OperatingSystem -Property TotalVisibleMemorySize
+
+function Import-CachedType([string]$Name, [string]$TypeName, [string]$Source, [string[]]$References) {
+    if ($TypeName -as [type]) { return }
+    foreach ($asm in $References) {
+        if ($asm -notin @('System', 'System.Core')) {
+            Add-Type -AssemblyName $asm
+        }
+    }
+    $cacheDir = Join-Path $env:LOCALAPPDATA 'zebar-cache'
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Source))
+    } finally {
+        $sha.Dispose()
+    }
+    $hash = ([BitConverter]::ToString($bytes).Replace('-', '').Substring(0, 12)).ToLowerInvariant()
+    $dll = Join-Path $cacheDir "$Name-$hash.dll"
+    if (Test-Path -LiteralPath $dll) {
+        try {
+            [void][Reflection.Assembly]::LoadFrom($dll)
+            if ($TypeName -as [type]) { return }
+        } catch {}
+    }
+    try {
+        if (!(Test-Path -LiteralPath $cacheDir)) {
+            New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+        }
+        Get-ChildItem -LiteralPath $cacheDir -Filter "$Name-*.dll" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -ne $dll } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+        $tmp = "$dll.tmp.$PID.dll"
+        try {
+            Add-Type -TypeDefinition $Source -ReferencedAssemblies $References -OutputAssembly $tmp
+            try {
+                Move-Item -LiteralPath $tmp -Destination $dll -Force -ErrorAction Stop
+            } catch {
+                if (!(Test-Path -LiteralPath $dll)) { throw }
+            }
+        } finally {
+            if (Test-Path -LiteralPath $tmp) {
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            }
+        }
+        [void][Reflection.Assembly]::LoadFrom($dll)
+    } catch {
+        if (!($TypeName -as [type])) {
+            Add-Type -TypeDefinition $Source -ReferencedAssemblies $References
+        }
+    }
+}
+
+$csPath = Join-Path $PSScriptRoot 'task-windows.cs'
+Import-CachedType 'task-windows' 'TaskWindows' ([IO.File]::ReadAllText($csPath, $utf8)) @('System', 'System.Core', 'System.Drawing', 'System.Web.Extensions')
+
 $excluded = @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\DirectX' -ErrorAction SilentlyContinue | Get-ItemProperty |
     Where-Object { $_.VendorId -eq 0x1414 -and $_.DeviceId -eq 0x8C } | ForEach-Object {
         'luid_0x{0:X8}_0x{1:X8}' -f ($_.AdapterLuid -shr 32), ($_.AdapterLuid -band 0xFFFFFFFFL)
     })
-$windows = [TaskWindows]::new(([long]$os.TotalVisibleMemorySize * 1024), [string[]]$excluded)
+$windows = [TaskWindows]::new([string[]]$excluded)
 $serializer = [Web.Script.Serialization.JavaScriptSerializer]::new()
 $serializer.MaxJsonLength = 16777216
 $readers = @{}
@@ -18,7 +70,12 @@ $running = @()
 $limit = ''
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $discoverAt = -1
+$wslGraceUntil = 0.0
 $codexIcon = $null
+$lastWpKey = ''
+$wpJob = $null
+$wpCheckAt = -1
+$transcodedWp = Join-Path $env:APPDATA 'Microsoft\Windows\Themes\TranscodedWallpaper'
 
 function New-WslProcess([string]$arguments) {
     $start = [Diagnostics.ProcessStartInfo]::new('wsl.exe', $arguments)
@@ -39,19 +96,70 @@ function Stop-Reader($name) {
         $readers.Remove($name)
     }
 }
+function Stop-WallpaperJob {
+    if ($script:wpJob) {
+        try { if (!$script:wpJob.proc.HasExited) { $script:wpJob.proc.Kill() } } catch {}
+        try { $script:wpJob.proc.Dispose() } catch {}
+        $script:wpJob = $null
+    }
+}
+function Harvest-WallpaperJob {
+    if ($script:wpJob -and $script:wpJob.proc.HasExited) {
+        try {
+            if ($script:wpJob.proc.ExitCode -eq 0) {
+                $wpOut = $script:wpJob.read.Result.Trim()
+                if ($wpOut.StartsWith('{"screens":')) {
+                    $script:lastWpKey = $script:wpJob.key
+                    [Console]::WriteLine('{"kind":"palette","data":' + $wpOut + '}')
+                }
+            }
+        } catch {} finally {
+            try { $script:wpJob.proc.Dispose() } catch {}
+            $script:wpJob = $null
+        }
+    }
+}
+function Check-Wallpaper([bool]$force) {
+    Harvest-WallpaperJob
+    if ($script:wpJob) { return }
+    $nowSec = $clock.Elapsed.TotalSeconds
+    if (!$force -and $nowSec -lt $script:wpCheckAt) { return }
+    $script:wpCheckAt = $nowSec + 6
+    try {
+        $desk = Get-ItemProperty 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue
+        $wpPath = if ($desk -and $desk.WallPaper) { [string]$desk.WallPaper } else { '' }
+        $wpStyle = if ($desk -and $desk.WallpaperStyle) { [string]$desk.WallpaperStyle } else { '' }
+        $t1 = if ($wpPath -and [IO.File]::Exists($wpPath)) { [IO.File]::GetLastWriteTimeUtc($wpPath).Ticks } else { 0L }
+        $t2 = if ([IO.File]::Exists($transcodedWp)) { [IO.File]::GetLastWriteTimeUtc($transcodedWp).Ticks } else { 0L }
+        $latestTicks = [Math]::Max($t1, $t2)
+        $key = "$wpPath|$wpStyle|$t1|$t2|$([TaskWindows]::ScreenSignature())"
+        if (($force -or $key -ne $script:lastWpKey) -and ($latestTicks -eq 0L -or ([DateTime]::UtcNow.Ticks - $latestTicks) -gt 10000000L)) {
+            $scriptPath = Join-Path $PSScriptRoot 'wallpaper-palette.ps1'
+            $psi = [Diagnostics.ProcessStartInfo]::new('powershell.exe', ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Once' -f $scriptPath))
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.StandardOutputEncoding = $utf8
+            $proc = [Diagnostics.Process]::Start($psi)
+            $script:wpJob = @{ proc = $proc; read = $proc.StandardOutput.ReadToEndAsync(); key = $key }
+        }
+    } catch {}
+}
 function Update-Distros {
     $script:registered = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue |
         Get-ItemProperty | Where-Object { $_.DistributionName } | ForEach-Object { $distroIds[$_.DistributionName]=$_.PSChildName; $_.DistributionName })
     $script:running = @()
     if ($registered.Count) {
-        $lister = New-WslProcess '--list --running --quiet'
-        try {
-            $out = $lister.StandardOutput.ReadToEndAsync()
-            if ($lister.WaitForExit(2000) -and $lister.ExitCode -eq 0) {
-                $script:running = @(($out.Result.Replace([string][char]0,'')) -split '\r?\n' |
-                    ForEach-Object { $_.Trim().Trim([char]0xfeff) } | Where-Object { $_ -in $registered })
-            } elseif (!$lister.HasExited) { $lister.Kill() }
-        } finally { $lister.Dispose() }
+        if (Get-Process vmmemWSL, vmmem -ErrorAction SilentlyContinue) {
+            $lister = New-WslProcess '--list --running --quiet'
+            try {
+                $out = $lister.StandardOutput.ReadToEndAsync()
+                if ($lister.WaitForExit(2000) -and $lister.ExitCode -eq 0) {
+                    $script:running = @(($out.Result.Replace([string][char]0,'')) -split '\r?\n' |
+                        ForEach-Object { $_.Trim().Trim([char]0xfeff) } | Where-Object { $_ -in $registered })
+                } elseif (!$lister.HasExited) { $lister.Kill() }
+            } finally { $lister.Dispose() }
+        }
         $config = Get-Content -LiteralPath (Join-Path $env:USERPROFILE '.wslconfig') -ErrorAction SilentlyContinue
         $section = ''
         $script:limit = ''
@@ -85,9 +193,22 @@ function Receive-Guest($name, $waitMs) {
     if ($message.ContainsKey('error')) { throw $message['error'] }
     if ($message.ContainsKey('request')) { return $message }
 }
+function Expire-IdleGuests {
+    if ($readers.Count -eq 0) { return }
+    if ($clock.Elapsed.TotalSeconds -ge $script:wslGraceUntil) {
+        foreach ($name in @($readers.Keys)) { Stop-Reader $name }
+        $guestData.Clear()
+        return
+    }
+    foreach ($name in @($readers.Keys)) {
+        try { $null = Receive-Guest $name 0 } catch { Stop-Reader $name; $guestData.Remove($name) }
+    }
+}
 function Refresh-Guests {
+    $discovered = $false
     if ($clock.Elapsed.TotalSeconds -gt $discoverAt -or ($running.Count -and !$readers.Count)) {
-        $script:discoverAt=$clock.Elapsed.TotalSeconds+12
+        $discovered = $true
+        $script:discoverAt = $clock.Elapsed.TotalSeconds + $(if ($readers.Count -gt 0) { 60 } else { 12 })
         try { Update-Distros } catch {}
     }
     foreach ($name in $running) {
@@ -101,7 +222,10 @@ function Refresh-Guests {
                 $r.read=$r.child.StandardOutput.ReadLineAsync()
                 $r.sent=$clock.Elapsed.TotalSeconds
             }
-        } catch { Stop-Reader $name; $guestData.Remove($name); $script:discoverAt=0 }
+        } catch { Stop-Reader $name; $guestData.Remove($name); $script:discoverAt=0; $discovered=$false }
+    }
+    if ($discovered -and $readers.Count -gt 0) {
+        $script:discoverAt = $clock.Elapsed.TotalSeconds + 60
     }
 }
 function Control-Guest($cmd) {
@@ -131,6 +255,7 @@ try {
     while ($true) {
         $pending=$inputReader.ReadLineAsync()
         if (!$pending.Wait(35000) -or !$pending.Result) { break }
+        $cmd = $null
         try {
             $cmd=$serializer.DeserializeObject($pending.Result)
             if ($cmd.ContainsKey('action')) {
@@ -138,11 +263,24 @@ try {
                 [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{request=$cmd['request'];ok=$true;count=[int]$count}))
                 continue
             }
+            if ($cmd.ContainsKey('gpu')) {
+                Harvest-WallpaperJob
+                Expire-IdleGuests
+                [Console]::WriteLine($windows.SampleGpuOnly())
+                continue
+            }
+            if ($cmd.ContainsKey('palette')) {
+                Check-Wallpaper $true
+                [Console]::WriteLine('{"kind":"ack"}')
+                continue
+            }
             $full=[bool]$cmd['full']
-            if ($full) { Refresh-Guests }
-            else {
-                foreach ($name in @($readers.Keys)) { Stop-Reader $name }
-                $guestData.Clear()
+            Check-Wallpaper $false
+            if ($full) {
+                $script:wslGraceUntil = $clock.Elapsed.TotalSeconds + 20
+                Refresh-Guests
+            } else {
+                Expire-IdleGuests
             }
             $icon=$null
             if ($null -eq $codexIcon -and $full) {
@@ -153,12 +291,14 @@ try {
                 } catch {}
             }
             $state=ConvertTo-Json -Compress -InputObject @{installed=$registered;running=$running;limit=$limit;codexIcon=$icon}
-            [Console]::WriteLine('{"windows":'+$windows.Sample($full)+',"wsl":'+$state+',"guests":['+($guestData.Values -join ',')+']}')
+            $guestsOut = if ($full) { $guestData.Values -join ',' } else { '' }
+            [Console]::WriteLine('{"windows":'+$windows.Sample($full)+',"wsl":'+$state+',"guests":['+$guestsOut+']}')
         } catch {
             $id=if($cmd -and $cmd.ContainsKey('request')){$cmd['request']}else{$null}
             [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{request=$id;error=$_.Exception.GetBaseException().Message}))
         }
     }
 } finally {
+    Stop-WallpaperJob
     foreach ($name in @($readers.Keys)) { Stop-Reader $name }
 }

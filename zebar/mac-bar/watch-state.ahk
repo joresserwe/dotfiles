@@ -2,9 +2,12 @@
 #SingleInstance Off
 #NoTrayIcon
 
-if A_Args.Length != 1
+if A_Args.Length < 1
     ExitApp(1)
-target := A_ScriptDir "\" A_Args[1]
+multi := A_Args.Length > 1
+targets := []
+for name in A_Args
+    targets.Push({ name: name, path: A_ScriptDir "\" name, previous: "" })
 
 changes := DllCall("FindFirstChangeNotificationW", "Str", A_ScriptDir, "Int", false,
     "UInt", 0x11, "Ptr") ; FILE_NAME | LAST_WRITE
@@ -16,22 +19,24 @@ count := 0
 if !DllCall("ReadFile", "Ptr", stdin, "Ptr", buf, "UInt", 1, "UInt*", &count, "Ptr", 0) || !count
     ExitApp()
 lastBeat := A_TickCount
-previous := ""
 loop {
-    ; A rename can signal before the writer releases its handle.
-    loop 3 {
-        try {
-            state := Trim(FileRead(target, "UTF-8"), " `t`r`n")
-            if (state != "" && !InStr(state, "`n")) {
-                if state != previous {
-                    FileAppend(state "`n", "*", "UTF-8-RAW")
-                    previous := state
+    for target in targets {
+        ; A rename can signal before the writer releases its handle.
+        loop 3 {
+            try {
+                state := Trim(FileRead(target.path, "UTF-8"), " `t`r`n")
+                if (state != "" && !InStr(state, "`n")) {
+                    if state != target.previous {
+                        out := multi ? (target.name "`t" state "`n") : (state "`n")
+                        FileAppend(out, "*", "UTF-8-RAW")
+                        target.previous := state
+                    }
+                    break
                 }
-                break
             }
+            if A_Index < 3
+                Sleep(10)
         }
-        if A_Index < 3
-            Sleep(10)
     }
     loop {
         result := DllCall("WaitForSingleObject", "Ptr", changes, "UInt", 10000)

@@ -6,7 +6,6 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Management;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -18,6 +17,24 @@ public sealed class TaskWindows {
         public long created;
         public string birth, group, path, project;
         public bool sessionZero;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MEMORYSTATUSEX {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UNICODE_STRING {
+        public ushort Length;
+        public ushort MaximumLength;
+        public IntPtr Buffer;
     }
     private readonly PerformanceCounterCategory mem = new PerformanceCounterCategory("Memory");
     private readonly PerformanceCounterCategory processor = new PerformanceCounterCategory("Processor");
@@ -42,6 +59,10 @@ public sealed class TaskWindows {
         public string name;
     }
     private readonly Queue<Snapshot> history = new Queue<Snapshot>();
+    private Dictionary<string,CounterSample> lastGpuSamples;
+    private double? lastGpuPercent;
+    private double lastGpuAt = -10;
+    private bool noHardwareGpu;
     private IntPtr processBuffer = IntPtr.Zero;
     private int processBufferSize;
     private readonly Dictionary<string,CounterSample> prev = new Dictionary<string,CounterSample>();
@@ -57,15 +78,29 @@ public sealed class TaskWindows {
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd,StringBuilder text,int size);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd,out int pid);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("kernel32.dll")] private static extern bool IsProcessCritical(IntPtr handle,out bool critical);
     [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll",SetLastError=true)] private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX buffer);
     [DllImport("iphlpapi.dll")] private static extern uint GetExtendedTcpTable(IntPtr table,ref int size,bool order,int family,int tableClass,uint reserved);
     [DllImport("ntdll.dll")] private static extern int NtQuerySystemInformation(int infoClass,IntPtr buffer,int length,out int needed);
+    [DllImport("ntdll.dll")] private static extern int NtQueryInformationProcess(IntPtr handle,int infoClass,IntPtr info,int length,out int needed);
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr h,int flags,StringBuilder path,ref int size);
     private readonly Dictionary<string,Tuple<int,string>> gpuInstances = new Dictionary<string,Tuple<int,string>>();
     private readonly Regex gpuName = new Regex(@"^pid_(\d+)_((luid_\w+?)_phys_\d+_eng_\d+)_",RegexOptions.Compiled|RegexOptions.IgnoreCase);
-    public TaskWindows(long bytes,string[] ignored) {totalMemory=bytes;excludedGpu=new HashSet<string>(ignored,StringComparer.OrdinalIgnoreCase);}
+    private static long PhysicalMemoryBytes() {
+        var status = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX)) };
+        return GlobalMemoryStatusEx(ref status) ? (long)status.ullTotalPhys : 0L;
+    }
+    public static string ScreenSignature() {
+        return GetSystemMetrics(80) + ":" + GetSystemMetrics(76) + "," + GetSystemMetrics(77) + "," + GetSystemMetrics(78) + "," + GetSystemMetrics(79);
+    }
+    public TaskWindows(string[] ignored) : this(0, ignored) {}
+    public TaskWindows(long bytes,string[] ignored) {
+        totalMemory = bytes > 0 ? bytes : PhysicalMemoryBytes();
+        excludedGpu = new HashSet<string>(ignored ?? new string[0], StringComparer.OrdinalIgnoreCase);
+    }
     private static double? Delta(CounterSample a,CounterSample b) {
         if(b.TimeStamp100nSec<=a.TimeStamp100nSec)return null;
         return Math.Max(0,CounterSample.Calculate(a,b));
@@ -170,6 +205,32 @@ public sealed class TaskWindows {
         }
         return list;
     }
+    private static string ReadCommandLine(int pid) {
+        var h = OpenProcess(0x1000, false, pid);
+        if (h == IntPtr.Zero) return "";
+        int cap = 2048;
+        var buf = IntPtr.Zero;
+        try {
+            buf = Marshal.AllocHGlobal(cap);
+            int needed;
+            int status = NtQueryInformationProcess(h, 60, buf, cap, out needed);
+            if ((status == unchecked((int)0xC0000004) || status == unchecked((int)0xC0000023) || status == unchecked((int)0x80000005)) && needed > cap) {
+                Marshal.FreeHGlobal(buf);
+                cap = needed + 256;
+                buf = Marshal.AllocHGlobal(cap);
+                status = NtQueryInformationProcess(h, 60, buf, cap, out needed);
+            }
+            if (status != 0) return "";
+            var us = (UNICODE_STRING)Marshal.PtrToStructure(buf, typeof(UNICODE_STRING));
+            if (us.Buffer == IntPtr.Zero || us.Length == 0) return "";
+            return Marshal.PtrToStringUni(us.Buffer, us.Length / 2) ?? "";
+        } catch {
+            return "";
+        } finally {
+            if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+            CloseHandle(h);
+        }
+    }
     private Meta NewMeta(int id,long created,string name,bool sessionZero,List<int> needProject) {
         var m=new Meta{created=created,birth=created.ToString(CultureInfo.InvariantCulture),group=name+"#"+id,path="",project="",sessionZero=sessionZero};
         var h=OpenProcess(0x1000,false,id);
@@ -182,17 +243,16 @@ public sealed class TaskWindows {
         return m;
     }
     private void ResolveProjects(List<int> pids) {
-        for(int i=0;i<pids.Count;i+=64){
-            var chunk=pids.Skip(i).Take(64);
-            try {using(var q=new ManagementObjectSearcher("SELECT ProcessId, CommandLine FROM Win32_Process WHERE ProcessId IN ("+String.Join(",",chunk)+")"))
-                using(var list=q.Get()){foreach(ManagementObject item in list){using(item){
-                    int id=Convert.ToInt32(item["ProcessId"]);
-                    Meta m;if(!meta.TryGetValue(id,out m))continue;
-                    var cmd=Convert.ToString(item["CommandLine"]);
-                    m.project=ProjectLabel(cmd);
-                    if(m.project.Length==0){var jar=Regex.Match(cmd,@"(?i)-jar\s+""?([^""]+?\.jar)\b");if(jar.Success)m.project=Path.GetFileName(jar.Groups[1].Value);}
-                }}}
-            }catch{}
+        foreach (int id in pids) {
+            Meta m;
+            if (!meta.TryGetValue(id, out m)) continue;
+            string cmd = ReadCommandLine(id);
+            if (cmd.Length == 0) continue;
+            m.project = ProjectLabel(cmd);
+            if (m.project.Length == 0) {
+                var jar = Regex.Match(cmd, @"(?i)-jar\s+""?([^""]+?\.jar)\b");
+                if (jar.Success) m.project = Path.GetFileName(jar.Groups[1].Value);
+            }
         }
     }
     private void IconFor(string path){
@@ -216,41 +276,108 @@ public sealed class TaskWindows {
             else throw new ArgumentException("Unknown action");
         }return "ok";
     }
+    private double? ReadGpu(bool full, Snapshot older, double now, out Dictionary<string,CounterSample> graphics, out Dictionary<int,double> byPid, out bool gpuOk) {
+        graphics = new Dictionary<string,CounterSample>();
+        byPid = full ? new Dictionary<int,double>() : null;
+        gpuOk = false;
+        if (noHardwareGpu) return null;
+        var prevSamples = lastGpuSamples;
+        bool hadBaseline = prevSamples != null;
+        bool sawHardware = false;
+        var byEngine = new Dictionary<string,double>();
+        try {
+            var col = gpu.ReadCategory()["Utilization Percentage"];
+            if (col != null) {
+                if (gpuInstances.Count > 8192) gpuInstances.Clear();
+                foreach (InstanceData inst in col.Values) {
+                    Tuple<int,string> engine;
+                    if (!gpuInstances.TryGetValue(inst.InstanceName, out engine)) {
+                        var match = gpuName.Match(inst.InstanceName);
+                        engine = match.Success && !excludedGpu.Contains(match.Groups[3].Value)
+                            ? Tuple.Create(Int32.Parse(match.Groups[1].Value), match.Groups[2].Value)
+                            : null;
+                        gpuInstances[inst.InstanceName] = engine;
+                    }
+                    if (engine == null) continue;
+                    sawHardware = true;
+                    graphics[inst.InstanceName] = inst.Sample;
+                    CounterSample old;
+                    if (full) {
+                        int id = engine.Item1;
+                        if ((older != null && older.gpu != null && older.gpu.TryGetValue(inst.InstanceName, out old))
+                            || (prevSamples != null && prevSamples.TryGetValue(inst.InstanceName, out old))) {
+                            double v = Delta(old, inst.Sample) ?? 0;
+                            double former;
+                            byPid.TryGetValue(id, out former);
+                            byPid[id] = Math.Max(former, v);
+                        }
+                    }
+                    if (prevSamples != null && prevSamples.TryGetValue(inst.InstanceName, out old)) {
+                        double? d = Delta(old, inst.Sample);
+                        if (d.HasValue) {
+                            var k = engine.Item2;
+                            double sum;
+                            byEngine.TryGetValue(k, out sum);
+                            byEngine[k] = sum + d.Value;
+                            gpuOk = true;
+                        }
+                    }
+                }
+            }
+        } catch {}
+        if (!sawHardware) {
+            noHardwareGpu = true;
+            lastGpuPercent = null;
+            return null;
+        }
+        lastGpuSamples = graphics;
+        lastGpuAt = now;
+        double? pct = null;
+        if (gpuOk) {
+            pct = Math.Min(100.0, byEngine.Values.Max());
+            lastGpuPercent = pct;
+        } else if (hadBaseline) {
+            pct = 0.0;
+            gpuOk = true;
+            lastGpuPercent = pct;
+        }
+        return pct;
+    }
+    public string SampleGpuOnly() {
+        if (noHardwareGpu) return "{\"kind\":\"gpu\",\"gpu\":null,\"noGpu\":true}";
+        var now = clock.Elapsed.TotalSeconds;
+        double? pct;
+        if (lastGpuSamples != null && now - lastGpuAt < 0.4) {
+            pct = lastGpuPercent;
+        } else {
+            Dictionary<string,CounterSample> graphics;
+            Dictionary<int,double> byPid;
+            bool gpuOk;
+            pct = ReadGpu(false, null, now, out graphics, out byPid, out gpuOk);
+            if (noHardwareGpu) return "{\"kind\":\"gpu\",\"gpu\":null,\"noGpu\":true}";
+        }
+        return "{\"kind\":\"gpu\",\"gpu\":" + (pct.HasValue ? Math.Round(pct.Value, 1).ToString(CultureInfo.InvariantCulture) : "null") + "}";
+    }
     public string Sample(bool full){
         var now=clock.Elapsed.TotalSeconds;
         if(full && now-lastTitles>2){ReadTitles();lastTitles=now;}
         if(full && now-lastPorts>2){try{ReadPorts();}catch{}lastPorts=now;}
         var processesNow=ReadProcesses();var ticks=clock.Elapsed.Ticks;
-        var current=new Dictionary<string,long>(processesNow.Count);var graphics=new Dictionary<string,CounterSample>();
-        var byPid=full?new Dictionary<int,double>():null;var byEngine=new Dictionary<string,double>();
-        var gpuPrev=history.Count==0?null:history.Last().gpu;
+        var current=new Dictionary<string,long>(processesNow.Count);
         while(history.Count>1 && now-history.ElementAt(1).at>=5)history.Dequeue();
         var older=history.Count==0?null:history.Peek();
-        bool gpuOk=false;
-        try{
-            var g=gpu.ReadCategory()["Utilization Percentage"];
-            if(gpuInstances.Count>8192)gpuInstances.Clear();
-            foreach(InstanceData inst in g.Values){
-                Tuple<int,string> engine;
-                if(!gpuInstances.TryGetValue(inst.InstanceName,out engine)){
-                    var match=gpuName.Match(inst.InstanceName);
-                    engine=match.Success&&!excludedGpu.Contains(match.Groups[3].Value)?Tuple.Create(Int32.Parse(match.Groups[1].Value),match.Groups[2].Value):null;
-                    gpuInstances[inst.InstanceName]=engine;
-                }
-                if(engine==null)continue;
-                graphics[inst.InstanceName]=inst.Sample;
-                CounterSample old;
-                if(full){
-                    int id=engine.Item1;
-                    if(older!=null && older.gpu.TryGetValue(inst.InstanceName,out old) || gpuPrev!=null && gpuPrev.TryGetValue(inst.InstanceName,out old)){
-                        double v=Delta(old,inst.Sample)??0;double former;byPid.TryGetValue(id,out former);byPid[id]=Math.Max(former,v);
-                    }
-                }
-                if(gpuPrev!=null && gpuPrev.TryGetValue(inst.InstanceName,out old)){
-                    var k=engine.Item2;double sum;byEngine.TryGetValue(k,out sum);byEngine[k]=sum+(Delta(old,inst.Sample)??0);gpuOk=true;
-                }
-            }
-        }catch{}
+        Dictionary<string,CounterSample> graphics;
+        Dictionary<int,double> byPid;
+        bool gpuOk;
+        double? gpuSystem;
+        if (!full && lastGpuSamples != null && now - lastGpuAt < 0.75) {
+            graphics = lastGpuSamples;
+            byPid = null;
+            gpuSystem = lastGpuPercent;
+            gpuOk = gpuSystem.HasValue;
+        } else {
+            gpuSystem = ReadGpu(full, older, now, out graphics, out byPid, out gpuOk);
+        }
         List<object[]> rows=full?new List<object[]>(processesNow.Count):null;
         List<int> needProject=full?new List<int>():null;
         var alive=new HashSet<int>();
@@ -294,7 +421,7 @@ public sealed class TaskWindows {
                 networkTime=now;rx=stats.BytesReceived;tx=stats.BytesSent;}
         }catch{}
         var packet=json.Serialize(new {rows=rows,icons=freshIcons,memory=new[]{Math.Max(0,totalMemory-standby-mod-free)/GiB,mod/GiB,standby/GiB,free/GiB},
-            sample=new double?[]{cpuSystem,gpuOk?(double?)Math.Min(100,byEngine.Values.Max()):null,received,sent,read,write}});
+            sample=new double?[]{cpuSystem,gpuSystem,received,sent,read,write}});
         freshIcons.Clear();return packet;
     }
 }

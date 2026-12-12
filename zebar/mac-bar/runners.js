@@ -89,10 +89,26 @@ window.barRunners = (() => {
   }
 
   const get = id => byId[id] ?? byId.cat;
+  function revokeList(urls) {
+    if (!Array.isArray(urls)) return;
+    for (const url of urls) {
+      if (typeof url === 'string' && url.startsWith('blob:')) URL.revokeObjectURL(url);
+    }
+  }
   return {
     list,
     get,
     frames: id => get(id).frames ?? [get(id).anim],
+    releaseUnused(keepId) {
+      for (const r of list) {
+        if (r.id === keepId || !r.anim) continue;
+        if (r.frames) {
+          revokeList(r.frames);
+          delete r.frames;
+        }
+        loading.delete(r.id);
+      }
+    },
     load(id) {
       const runner = get(id);
       if (runner.frames) {
@@ -102,10 +118,17 @@ window.barRunners = (() => {
         return Promise.resolve(runner.frames);
       }
       if (!loading.has(runner.id)) {
-        loading.set(runner.id, decode(runner.anim).then(frames => (runner.frames = frames), () => {
+        const task = decode(runner.anim).then(frames => {
+          if (loading.get(runner.id) !== task) {
+            revokeList(frames);
+            return [runner.anim];
+          }
+          return (runner.frames = frames);
+        }, () => {
           loading.delete(runner.id);
           return [runner.anim];
-        }));
+        });
+        loading.set(runner.id, task);
       }
       return loading.get(runner.id);
     },

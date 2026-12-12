@@ -1,5 +1,61 @@
+param(
+    [switch]$Once
+)
+
 $ErrorActionPreference = 'Stop'
-Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+
+function Import-CachedType([string]$Name, [string]$TypeName, [string]$Source, [string[]]$References) {
+    if ($TypeName -as [type]) { return }
+    foreach ($asm in $References) {
+        if ($asm -notin @('System', 'System.Core')) {
+            Add-Type -AssemblyName $asm
+        }
+    }
+    $cacheDir = Join-Path $env:LOCALAPPDATA 'zebar-cache'
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Source))
+    } finally {
+        $sha.Dispose()
+    }
+    $hash = ([BitConverter]::ToString($bytes).Replace('-', '').Substring(0, 12)).ToLowerInvariant()
+    $dll = Join-Path $cacheDir "$Name-$hash.dll"
+    if (Test-Path -LiteralPath $dll) {
+        try {
+            [void][Reflection.Assembly]::LoadFrom($dll)
+            if ($TypeName -as [type]) { return }
+        } catch {}
+    }
+    try {
+        if (!(Test-Path -LiteralPath $cacheDir)) {
+            New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+        }
+        Get-ChildItem -LiteralPath $cacheDir -Filter "$Name-*.dll" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -ne $dll } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+        $tmp = "$dll.tmp.$PID.dll"
+        try {
+            Add-Type -TypeDefinition $Source -ReferencedAssemblies $References -OutputAssembly $tmp
+            try {
+                Move-Item -LiteralPath $tmp -Destination $dll -Force -ErrorAction Stop
+            } catch {
+                if (!(Test-Path -LiteralPath $dll)) { throw }
+            }
+        } finally {
+            if (Test-Path -LiteralPath $tmp) {
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            }
+        }
+        [void][Reflection.Assembly]::LoadFrom($dll)
+    } catch {
+        if (!($TypeName -as [type])) {
+            Add-Type -TypeDefinition $Source -ReferencedAssemblies $References
+        }
+    }
+}
+
+$wpSource = @'
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -15,8 +71,33 @@ public static class WallpaperPalette {
     delegate bool MonitorEnumProc(IntPtr monitor, IntPtr dc, ref RECT rect, IntPtr data);
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorEnumProc callback, IntPtr data);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int RegOpenKeyEx(IntPtr hKey, string subKey, uint options, int samDesired, out IntPtr result);
+    [DllImport("advapi32.dll")] static extern int RegNotifyChangeKeyValue(IntPtr hKey, bool watchSubtree, uint notifyFilter, IntPtr hEvent, bool asynchronous);
+    [DllImport("advapi32.dll")] static extern int RegCloseKey(IntPtr hKey);
+    [DllImport("kernel32.dll")] static extern IntPtr CreateEvent(IntPtr attrs, bool manualReset, bool initialState, string name);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
 
     public static void Init() { SetProcessDpiAwarenessContext(new IntPtr(-4)); }
+
+    public static void WaitForDesktopChange(int timeoutMs) {
+        IntPtr key;
+        if (RegOpenKeyEx(new IntPtr(unchecked((int)0x80000001)), @"Control Panel\Desktop", 0, 0x0010, out key) != 0) {
+            System.Threading.Thread.Sleep(timeoutMs);
+            return;
+        }
+        IntPtr evt = CreateEvent(IntPtr.Zero, true, false, null);
+        try {
+            if (evt != IntPtr.Zero && RegNotifyChangeKeyValue(key, false, 0x00000004u, evt, true) == 0) {
+                WaitForSingleObject(evt, (uint)timeoutMs);
+            } else {
+                System.Threading.Thread.Sleep(timeoutMs);
+            }
+        } finally {
+            if (evt != IntPtr.Zero) CloseHandle(evt);
+            RegCloseKey(key);
+        }
+    }
 
     public static List<Rectangle> Monitors() {
         var list = new List<Rectangle>();
@@ -149,7 +230,18 @@ public static class WallpaperPalette {
     }
 }
 '@
+
+Import-CachedType 'wallpaper-palette' 'WallpaperPalette' $wpSource @('System', 'System.Drawing')
 [WallpaperPalette]::Init()
+
+if ($Once) {
+    $desktop = Get-ItemProperty 'HKCU:\Control Panel\Desktop'
+    $path = $desktop.WallPaper
+    $span = $desktop.WallpaperStyle -eq '22'
+    $screens = if ($path -and (Test-Path -LiteralPath $path)) { [WallpaperPalette]::Compute($path, $span) } else { '[]' }
+    [Console]::WriteLine("{`"screens`":$screens}")
+    exit 0
+}
 
 $stdin = [Console]::OpenStandardInput()
 $request = [byte[]]::new(1)
@@ -162,7 +254,7 @@ while ($true) {
         if ($read.IsFaulted -or $read.Result -eq 0) { break }
         $beat = [DateTime]::UtcNow
         $read = $stdin.ReadAsync($request, 0, 1)
-    } elseif (([DateTime]::UtcNow - $beat).TotalSeconds -gt 20) { break }
+    } elseif (([DateTime]::UtcNow - $beat).TotalSeconds -gt 75) { break }
 
     try {
         $desktop = Get-ItemProperty 'HKCU:\Control Panel\Desktop'
@@ -176,5 +268,5 @@ while ($true) {
             $last = $key
         }
     } catch {}
-    Start-Sleep -Seconds 4
+    [WallpaperPalette]::WaitForDesktopChange(30000)
 }

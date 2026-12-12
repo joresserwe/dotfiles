@@ -260,7 +260,7 @@ def control(req):
 
 
 if __name__ == "__main__":
-    while select.select([sys.stdin], [], [], 14)[0]:
+    while select.select([sys.stdin], [], [], 30)[0]:
         line=sys.stdin.readline()
         if not line:
             break

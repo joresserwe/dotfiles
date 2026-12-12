@@ -6,15 +6,25 @@ const { useState, useEffect, useRef, useCallback, useMemo } = React;
 // burns a core. gl.RENDERER is masked ("WebKit WebGL") — the real string
 // is only exposed through WEBGL_debug_renderer_info.
 const SOFT_RENDER = (() => {
-  if (window.DOTFILES_PROFILE === 'light') return true;
+  const profile = window.DOTFILES_PROFILE ?? 'auto';
+  if (profile === 'light') return true;
+  const cacheKey = `mac-bar.soft-render:${profile}`;
+  try {
+    const cached = localStorage.getItem(cacheKey);
+    if (cached === '1' || cached === '0') return cached === '1';
+  } catch {}
+  let soft = true;
   try {
     const gl = document.createElement('canvas').getContext('webgl');
-    if (!gl) return true;
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const renderer = ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return !renderer || /swiftshader|software|llvmpipe|basic render driver|warp/i.test(renderer);
-  } catch { return true; }
+    if (gl) {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const renderer = ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      soft = !renderer || /swiftshader|software|llvmpipe|basic render driver|warp/i.test(renderer);
+    }
+  } catch {}
+  try { localStorage.setItem(cacheKey, soft ? '1' : '0'); } catch {}
+  return soft;
 })();
 if (SOFT_RENDER) document.documentElement.classList.add('soft-render');
 
@@ -31,7 +41,7 @@ const providers = PINNED ? null : zebar.createProviderGroup({
   media: { type: 'media' },
   audio: { type: 'audio' },
   systray: { type: 'systray' },
-  date: { type: 'date', formatting: 'yyyy년 M월 d일 (EEE) HH:mm', locale: 'ko' },
+  date: { type: 'date', formatting: 'yyyy년 M월 d일 (EEE) HH:mm', locale: 'ko', refreshInterval: 15000 },
 });
 
 const { MARKET_POLL_MS, QUOTES_POLL_MS, useJson, MarketBoundary, MarketStat, MarketPanel, useBarItems } = window.createMarketKit(React);
@@ -172,17 +182,42 @@ function isBlockedTrayIcon(tooltip) {
 // zebar drops a tray icon only on NIM_DELETE, so an app that dies without
 // one leaves a ghost and a restart adds a duplicate (glzr-io/zebar#288).
 const TRAY_DEAD_ERROR = 'Unable to send event to icon.';
-const TRAY_PROBE_MS = 15000;
+const TRAY_PROBE_MS = 60000;
 const TRAY_CLICK_QUIET_MS = 30000;
+const TRAY_LOCK = 'dotfiles.mac-bar.dead-tray';
 let lastTrayClick = 0;
 
 function useDeadTrayIcons(idsKey) {
   const [dead, setDead] = useState(() => new Set());
+  const wakeRef = useRef(null);
+  const channelRef = useRef(null);
+
   useEffect(() => {
+    const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(TRAY_LOCK) : null;
+    channelRef.current = channel;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const stopped = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
     let alive = true;
-    const probe = async () => {
+    let isLeader = false;
+    let timer = null;
+    let lastIds = [];
+    let pendingProbe = true;
+    let lastProbedAt = 0;
+
+    function applyIds(next) {
+      if (!alive || !Array.isArray(next)) return;
+      lastIds = next;
+      setDead(prev =>
+        next.length === prev.size && next.every(id => prev.has(id)) ? prev : new Set(next),
+      );
+    }
+
+    async function probeOnce() {
+      if (!alive || document.hidden) return;
       const tray = providers.outputMap.systray;
       if (!tray || Date.now() - lastTrayClick < TRAY_CLICK_QUIET_MS) return;
+      lastProbedAt = Date.now();
       const found = await Promise.all(
         tray.icons.filter(i => !isBlockedTrayIcon(i.tooltip)).map(i =>
           tray.onHoverLeave(i.id).then(
@@ -193,14 +228,112 @@ function useDeadTrayIcons(idsKey) {
       );
       if (!alive) return;
       const next = found.filter(Boolean);
-      setDead(prev =>
-        next.length === prev.size && next.every(id => prev.has(id)) ? prev : new Set(next),
-      );
-    };
-    probe();
-    const id = setInterval(probe, TRAY_PROBE_MS);
-    return () => { alive = false; clearInterval(id); };
+      applyIds(next);
+      channel?.postMessage({ kind: 'dead', ids: next });
+    }
+
+    if (channel) {
+      channel.onmessage = ({ data: msg }) => {
+        if (!msg || !alive) return;
+        if (msg.kind === 'dead') applyIds(msg.ids);
+        else if (msg.kind === 'hello' && isLeader) channel.postMessage({ kind: 'dead', ids: lastIds });
+        else if (msg.kind === 'probe' && isLeader) {
+          pendingProbe = true;
+          wakeRef.current?.();
+        }
+      };
+    }
+
+    const waitVisible = () => new Promise(resolve => {
+      if (!document.hidden || signal.aborted) { resolve(); return; }
+      const onVis = () => {
+        if (!document.hidden || signal.aborted) {
+          document.removeEventListener('visibilitychange', onVis);
+          resolve();
+        }
+      };
+      document.addEventListener('visibilitychange', onVis);
+      signal.addEventListener('abort', () => {
+        document.removeEventListener('visibilitychange', onVis);
+        resolve();
+      }, { once: true });
+    });
+
+    const waitInterval = ms => new Promise(resolve => {
+      const finish = () => {
+        document.removeEventListener('visibilitychange', onHide);
+        clearTimeout(timer);
+        wakeRef.current = null;
+        resolve();
+      };
+      const onHide = () => { if (document.hidden) finish(); };
+      wakeRef.current = () => { pendingProbe = true; finish(); };
+      document.addEventListener('visibilitychange', onHide);
+      signal.addEventListener('abort', finish, { once: true });
+      timer = setTimeout(finish, ms);
+    });
+
+    async function leaderSession() {
+      isLeader = true;
+      try {
+        while (alive && !signal.aborted) {
+          if (document.hidden) break;
+          const elapsed = Date.now() - lastProbedAt;
+          if (!pendingProbe && lastProbedAt > 0 && elapsed < TRAY_PROBE_MS) {
+            await Promise.race([stopped, waitInterval(TRAY_PROBE_MS - elapsed)]);
+            if (!alive || signal.aborted || document.hidden) break;
+          }
+          pendingProbe = false;
+          await probeOnce();
+          if (pendingProbe || !alive || signal.aborted || document.hidden) continue;
+          await Promise.race([stopped, waitInterval(TRAY_PROBE_MS)]);
+        }
+      } finally {
+        isLeader = false;
+        wakeRef.current = null;
+      }
+    }
+
+    if (navigator.locks && channel) {
+      (async () => {
+        while (alive && !signal.aborted) {
+          if (document.hidden) {
+            await waitVisible();
+            if (!alive || signal.aborted) break;
+          }
+          await navigator.locks.request(TRAY_LOCK, { signal }, leaderSession).catch(() => {});
+        }
+      })();
+      channel.postMessage({ kind: 'hello' });
+    } else {
+      (async () => {
+        while (alive && !signal.aborted) {
+          if (document.hidden) {
+            await waitVisible();
+            if (!alive || signal.aborted) break;
+          }
+          await leaderSession().catch(() => {});
+        }
+      })();
+    }
+
+    function stop() {
+      if (!alive) return;
+      alive = false;
+      clearTimeout(timer);
+      controller.abort();
+      channel?.close();
+      channelRef.current = null;
+    }
+    window.addEventListener('pagehide', stop);
+    return () => { window.removeEventListener('pagehide', stop); stop(); };
+  }, []);
+
+  useEffect(() => {
+    if (wakeRef.current) wakeRef.current();
+    else channelRef.current?.postMessage({ kind: 'probe' });
   }, [idsKey]);
+
   return dead;
 }
 
@@ -280,163 +413,181 @@ const UsageStat = React.memo(function UsageStat({ name, reading, children, tick 
   );
 });
 
-function useGpu() {
+const outerPosTracker = (() => {
+  let pos = null;
+  let pending = null;
+  let started = false;
+  const subs = new Set();
+
+  function notify(next, resized) {
+    if (!next) return;
+    const moved = !pos || pos.x !== next.x || pos.y !== next.y;
+    pos = { x: next.x, y: next.y };
+    if (moved || resized) {
+      for (const fn of subs) fn(pos, resized);
+    }
+  }
+
+  function refresh(resized = false) {
+    if (pending) return pending;
+    pending = zebar.currentWidget().window.tauri.outerPosition()
+      .then(at => { notify(at, resized); return pos; }, () => pos)
+      .finally(() => { pending = null; });
+    return pending;
+  }
+
+  function ensureStarted() {
+    if (started) return;
+    started = true;
+    refresh(false);
+    const onResize = () => refresh(true);
+    const onMove = () => refresh(false);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('move', onMove);
+    const tauriWin = zebar.currentWidget().window.tauri;
+    let unlisten = null;
+    if (typeof tauriWin.onMoved === 'function') {
+      tauriWin.onMoved(({ payload }) => {
+        if (payload && Number.isFinite(payload.x) && Number.isFinite(payload.y)) notify(payload, false);
+        else refresh(false);
+      }).then(fn => { unlisten = fn; }, () => {});
+    }
+    window.addEventListener('pagehide', () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('move', onMove);
+      if (typeof unlisten === 'function') unlisten();
+    }, { once: true });
+  }
+
+  return {
+    get: () => pos,
+    fetch: () => (pos ? Promise.resolve(pos) : refresh(false)),
+    subscribe(fn) {
+      ensureStarted();
+      subs.add(fn);
+      if (pos) fn(pos, false);
+      return () => subs.delete(fn);
+    },
+  };
+})();
+
+function useGpu(host) {
   const [gpu, setGpu] = useState(null);
-  useEffect(() => {
-    const topic = 'dotfiles.mac-bar.gpu';
-    const channel = new BroadcastChannel(topic);
-    const controller = new AbortController();
-    const { signal } = controller;
-    const stopped = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
-
-    function display(usage) {
-      if (usage === null || (Number.isFinite(usage) && usage >= 0 && usage <= 100)) {
-        setGpu(prev => (usage === null ? (prev === null ? prev : null) : (prev && prev.usage === usage ? prev : { usage })));
-      }
-    }
-    channel.onmessage = event => display(event.data);
-    function publish(usage) {
-      if (signal.aborted) return;
-      display(usage);
-      channel.postMessage(usage);
-    }
-
-    async function collect() {
-      const cwd = zebar.currentWidget().htmlPath.replace(/[^\\/]+$/, '');
-      let sampler;
-      let sampled = false;
-      let paceTimer = null;
-      const extraDelay = Math.max(0, statsInterval - 1000);
-      try {
-        sampler = await zebar.shellSpawn('powershell.exe',
-          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', '.\\gpu-usage.ps1'], { cwd });
-        if (signal.aborted) return false;
-        // Zebar 3.0.3 sends "processId" for write/kill; the 3.3.1 desktop commands require "pid".
-        const pid = sampler.processId;
-        const ended = new Promise(resolve => {
-          const next = () => invoke('shell_write', { pid, buffer: '\n' }).catch(resolve);
-          const scheduleNext = () => {
-            if (extraDelay > 0) paceTimer = setTimeout(next, extraDelay);
-            else next();
-          };
-          sampler.onExit(() => { sampler = null; resolve(); });
-          sampler.onStdout(line => {
-            if (signal.aborted || !line.trim()) return;
-            const usage = Number(line);
-            if (Number.isFinite(usage) && usage >= 0 && usage <= 100) {
-              sampled = true;
-              publish(usage);
-            }
-            scheduleNext();
-          });
-          next();
-        });
-        await Promise.race([ended, stopped]);
-      } finally {
-        clearTimeout(paceTimer);
-        if (sampler) await invoke('shell_kill', { pid: sampler.processId }).catch(() => {});
-      }
-      return sampled;
-    }
-
-    async function ownSampler() {
-      publish(null);
-      let sampled;
-      do {
-        sampled = await collect().catch(() => false);
-        publish(null);
-      } while (sampled && !signal.aborted);
-      // Hold the lock on GPU-less PCs so other monitors don't repeat the probe.
-      await stopped;
-    }
-    navigator.locks.request(topic, { signal }, ownSampler).catch(() => {});
-    function stop() {
-      controller.abort();
-      channel.close();
-    }
-    window.addEventListener('pagehide', stop);
-    return () => { window.removeEventListener('pagehide', stop); stop(); };
-  }, []);
+  useEffect(() => host.subscribeGpu(usage => {
+    setGpu(prev => (usage === null ? (prev === null ? prev : null) : (prev && prev.usage === usage ? prev : { usage })));
+  }), [host]);
   return gpu;
 }
 
-function useWallpaperPalette() {
-  useEffect(() => {
-    const topic = 'dotfiles.mac-bar.palette';
-    const channel = new BroadcastChannel(topic);
-    const controller = new AbortController();
-    const { signal } = controller;
-    const stopped = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
-    const rootStyle = document.documentElement.style;
+const PALETTE_TOPIC = 'dotfiles.mac-bar.palette';
 
-    async function apply(text) {
-      let screens;
-      try { screens = JSON.parse(text).screens; } catch { return; }
-      if (!Array.isArray(screens)) return;
-      const at = await zebar.currentWidget().window.tauri.outerPosition().catch(() => null);
-      if (signal.aborted || !at) return;
-      const own = screens.find(s => at.x >= s.x && at.x < s.x + s.w && at.y >= s.y && at.y < s.y + s.h);
-      for (const [prop, value] of [['--bg-rgb', own?.bg], ['--accent-rgb', own?.accent]]) {
-        if (value) rootStyle.setProperty(prop, value);
-        else rootStyle.removeProperty(prop);
-      }
-    }
-    channel.onmessage = event => apply(event.data);
-    try {
-      const saved = localStorage.getItem(topic);
-      if (saved) apply(saved);
-    } catch {}
-
-    function publish(text) {
-      if (signal.aborted) return;
-      try { localStorage.setItem(topic, text); } catch {}
-      channel.postMessage(text);
-      apply(text);
-    }
-
-    async function sample() {
-      const cwd = zebar.currentWidget().htmlPath.replace(/[^\\/]+$/, '');
-      let sampler;
-      let heartbeat;
-      try {
-        sampler = await zebar.shellSpawn('powershell.exe',
-          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', '.\\wallpaper-palette.ps1'], { cwd });
-        if (signal.aborted) return;
-        const pid = sampler.processId;
-        const ended = new Promise(resolve => {
-          sampler.onExit(() => { sampler = null; resolve(); });
-          heartbeat = setInterval(() => invoke('shell_write', { pid, buffer: '\n' }).catch(resolve), 5000);
-        });
-        sampler.onStdout(line => { if (line.trim()) publish(line.trim()); });
-        await Promise.race([ended, stopped]);
-      } finally {
-        clearInterval(heartbeat);
-        if (sampler) await invoke('shell_kill', { pid: sampler.processId }).catch(() => {});
-      }
-    }
-
-    async function ownSampler() {
-      while (!signal.aborted) {
-        const started = Date.now();
-        await sample().catch(() => {});
-        const backoff = Date.now() - started < 30000 ? 60000 : 5000;
-        await Promise.race([stopped, new Promise(resolve => setTimeout(resolve, backoff))]);
-      }
-    }
-    navigator.locks.request(topic, { signal }, ownSampler).catch(() => {});
-    function stop() {
-      controller.abort();
-      channel.close();
-    }
-    window.addEventListener('pagehide', stop);
-    return () => { window.removeEventListener('pagehide', stop); stop(); };
-  }, []);
+function applyPaletteColors(bg, accent) {
+  const rootStyle = document.documentElement.style;
+  for (const [prop, value] of [['--bg-rgb', bg], ['--accent-rgb', accent]]) {
+    if (value) rootStyle.setProperty(prop, value);
+    else rootStyle.removeProperty(prop);
+  }
 }
 
-function useWatchedFile(name, parse) {
-  const [value, setValue] = useState(null);
+function applyInitialCachedPalette() {
+  try {
+    const winRaw = localStorage.getItem(`${PALETTE_TOPIC}.win@${window.screenX},${window.screenY}`);
+    if (winRaw) {
+      const own = JSON.parse(winRaw);
+      if (own && (own.bg || own.accent)) {
+        applyPaletteColors(own.bg, own.accent);
+        return;
+      }
+    }
+    const saved = localStorage.getItem(PALETTE_TOPIC);
+    if (saved) {
+      const screens = JSON.parse(saved).screens;
+      if (Array.isArray(screens) && screens.length === 1) {
+        applyPaletteColors(screens[0].bg, screens[0].accent);
+      }
+    }
+  } catch {}
+}
+
+if (!PINNED) applyInitialCachedPalette();
+
+function useWallpaperPalette(host) {
   useEffect(() => {
-    const topic = `dotfiles.mac-bar.watch:${name}`;
+    let screens = null;
+    try {
+      const saved = localStorage.getItem(PALETTE_TOPIC);
+      if (saved) {
+        const parsed = JSON.parse(saved).screens;
+        if (Array.isArray(parsed)) screens = parsed;
+      }
+    } catch {}
+
+    function applyAt(at) {
+      if (!at) return;
+      if (Array.isArray(screens) && screens.length) {
+        const own = screens.find(s => at.x >= s.x && at.x < s.x + s.w && at.y >= s.y && at.y < s.y + s.h);
+        if (own) {
+          applyPaletteColors(own.bg, own.accent);
+          const entry = JSON.stringify({ bg: own.bg ?? null, accent: own.accent ?? null });
+          try {
+            localStorage.setItem(`${PALETTE_TOPIC}@${at.x},${at.y}`, entry);
+            localStorage.setItem(`${PALETTE_TOPIC}.win@${window.screenX},${window.screenY}`, entry);
+          } catch {}
+          return;
+        }
+      }
+      try {
+        const monRaw = localStorage.getItem(`${PALETTE_TOPIC}@${at.x},${at.y}`);
+        if (monRaw) {
+          const cached = JSON.parse(monRaw);
+          applyPaletteColors(cached?.bg, cached?.accent);
+        }
+      } catch {}
+    }
+
+    const unsubPos = outerPosTracker.subscribe((at, resized) => {
+      applyAt(at);
+      if (resized) host.refreshPalette();
+    });
+
+    const unsubPalette = host.subscribePalette(text => {
+      let next;
+      try { next = JSON.parse(text).screens; } catch { return; }
+      if (!Array.isArray(next)) return;
+      screens = next;
+      try { localStorage.setItem(PALETTE_TOPIC, text); } catch {}
+      const at = outerPosTracker.get();
+      if (at) applyAt(at);
+      else outerPosTracker.fetch().then(applyAt);
+    });
+
+    return () => {
+      unsubPos();
+      unsubPalette();
+    };
+  }, [host]);
+}
+
+const WATCH_FILES = ['ime-state.txt', 'session-state.txt'];
+
+const sharedFileWatcher = (() => {
+  const topic = 'dotfiles.mac-bar.watch';
+  const listeners = new Map();
+  const latestRaw = Object.create(null);
+  let activeCount = 0;
+  let teardown = null;
+
+  function emit(name, raw) {
+    const trimmed = raw.trim();
+    if (!trimmed || latestRaw[name] === trimmed) return false;
+    latestRaw[name] = trimmed;
+    const set = listeners.get(name);
+    if (set) for (const fn of set) fn(trimmed);
+    return true;
+  }
+
+  function start() {
+    if (teardown) return;
     const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(topic) : null;
     const controller = new AbortController();
     const { signal } = controller;
@@ -446,71 +597,72 @@ function useWatchedFile(name, parse) {
     let timer = null;
     let heartbeat = null;
     let polling = false;
-    let latestRaw = '';
 
-    function applyRaw(raw) {
+    function publish(name, raw) {
       const trimmed = raw.trim();
-      if (!trimmed) return false;
-      const v = parse(trimmed);
-      if (!closed && v !== undefined) {
-        if (trimmed !== latestRaw) {
-          latestRaw = trimmed;
-          setValue(v);
-        }
-        return true;
+      if (emit(name, trimmed)) {
+        channel?.postMessage({ kind: 'state', name, raw: trimmed });
       }
-      return false;
-    }
-
-    function publishRaw(raw) {
-      const trimmed = raw.trim();
-      const prevRaw = latestRaw;
-      if (applyRaw(trimmed) && trimmed !== prevRaw) {
-        channel?.postMessage({ kind: 'state', raw: trimmed });
-      }
-      return parse(trimmed) !== undefined;
     }
 
     if (channel) {
       channel.onmessage = ({ data: msg }) => {
         if (!msg || closed) return;
-        if (msg.kind === 'state' && typeof msg.raw === 'string') applyRaw(msg.raw);
-        else if (msg.kind === 'hello' && latestRaw) channel.postMessage({ kind: 'state', raw: latestRaw });
+        if (msg.kind === 'state' && typeof msg.name === 'string' && typeof msg.raw === 'string') {
+          emit(msg.name, msg.raw);
+        } else if (msg.kind === 'sync' && msg.states && typeof msg.states === 'object') {
+          for (const [k, v] of Object.entries(msg.states)) {
+            if (typeof v === 'string') emit(k, v);
+          }
+        } else if (msg.kind === 'hello' && Object.keys(latestRaw).length) {
+          channel.postMessage({ kind: 'sync', states: latestRaw });
+        }
       };
     }
 
     async function poll() {
-      try {
-        const r = await fetch(`./${name}`, { cache: 'no-store' });
-        if (r.ok) publishRaw(await r.text());
-      } catch { /* AHK may still be starting. */ }
-      if (!closed) timer = setTimeout(poll, 400);
+      if (!document.hidden) {
+        await Promise.all(WATCH_FILES.map(async name => {
+          try {
+            const r = await fetch(`./${name}`, { cache: 'no-store' });
+            if (r.ok) publish(name, await r.text());
+          } catch {}
+        }));
+      }
+      if (!closed) timer = setTimeout(poll, document.hidden ? 2000 : 400);
     }
-    function fallback() {
-      if (closed || polling) return;
-      polling = true;
-      clearTimeout(timer);
-      clearInterval(heartbeat);
-      if (watcher) invoke('shell_kill', { pid: watcher.processId }).catch(() => {});
-      watcher = null;
-      poll();
-    }
+
     function killWatcher() {
       clearTimeout(timer);
       clearInterval(heartbeat);
       if (watcher) invoke('shell_kill', { pid: watcher.processId }).catch(() => {});
       watcher = null;
     }
+
+    function fallback() {
+      if (closed || polling) return;
+      polling = true;
+      killWatcher();
+      poll();
+    }
+
     async function connect() {
       const cwd = zebar.currentWidget().htmlPath.replace(/[^\\/]+$/, '');
       const child = await zebar.shellSpawn('C:\\Program Files\\AutoHotkey\\v2\\AutoHotkey64.exe',
-        ['/ErrorStdOut', '.\\watch-state.ahk', name], { cwd });
+        ['/ErrorStdOut', '.\\watch-state.ahk', ...WATCH_FILES], { cwd });
       watcher = child;
       if (closed) { killWatcher(); return; }
       let received = false;
       const pid = child.processId;
       child.onStdout(line => {
-        if (publishRaw(line)) received = true;
+        const tab = line.indexOf('\t');
+        if (tab <= 0) return;
+        const name = line.slice(0, tab).trim();
+        const raw = line.slice(tab + 1).trim();
+        if (raw) {
+          received = true;
+          publish(name, raw);
+        }
       });
       child.onExit(() => {
         clearInterval(heartbeat);
@@ -520,8 +672,9 @@ function useWatchedFile(name, parse) {
         else fallback();
       });
       await invoke('shell_write', { pid, buffer: '\n' });
-      heartbeat = setInterval(() => invoke('shell_write', { pid, buffer: '\n' }).catch(() => {}), 10000);
+      heartbeat = setInterval(() => invoke('shell_write', { pid, buffer: '\n' }).catch(() => {}), 15000);
     }
+
     function startLeader() {
       connect().catch(fallback);
     }
@@ -540,13 +693,44 @@ function useWatchedFile(name, parse) {
     function stop() {
       if (closed) return;
       closed = true;
+      teardown = null;
       killWatcher();
       controller.abort();
       channel?.close();
     }
-    window.addEventListener('pagehide', stop);
-    return () => { window.removeEventListener('pagehide', stop); stop(); };
-  }, [name, parse]);
+    window.addEventListener('pagehide', stop, { once: true });
+    teardown = () => {
+      window.removeEventListener('pagehide', stop);
+      stop();
+    };
+  }
+
+  return {
+    subscribe(name, fn) {
+      let set = listeners.get(name);
+      if (!set) {
+        set = new Set();
+        listeners.set(name, set);
+      }
+      set.add(fn);
+      activeCount++;
+      start();
+      if (latestRaw[name]) fn(latestRaw[name]);
+      return () => {
+        set.delete(fn);
+        activeCount--;
+        if (activeCount <= 0 && teardown) teardown();
+      };
+    },
+  };
+})();
+
+function useWatchedFile(name, parse) {
+  const [value, setValue] = useState(null);
+  useEffect(() => sharedFileWatcher.subscribe(name, raw => {
+    const v = parse(raw);
+    if (v !== undefined) setValue(v);
+  }), [name, parse]);
   return value;
 }
 
@@ -589,7 +773,8 @@ const SessionStrip = React.memo(function SessionStrip() {
 });
 
 const CAT_MIN_FPS = 4;
-const CAT_MAX_FPS = SOFT_RENDER ? 6 : 30;
+const CAT_MAX_FPS = SOFT_RENDER ? 6 : 15;
+const INTERVAL_MIN = 67;
 const CAT_HUE_DEG_PER_MS = 0.12;
 
 const RUNNER_KEY = 'mac-bar.runner';
@@ -602,16 +787,11 @@ function useRunner() {
     } catch { return 'cat'; }
   };
   const [runner, setRunner] = useState(() => read(null));
-  useEffect(() => {
-    let live = true;
-    zebar.currentWidget().window.tauri.outerPosition().then(at => {
-      if (!live) return;
-      const key = `${RUNNER_KEY}@${at.x},${at.y}`;
-      setOwnKey(key);
-      setRunner(read(key));
-    }, () => {});
-    return () => { live = false; };
-  }, []);
+  useEffect(() => outerPosTracker.subscribe(at => {
+    const key = `${RUNNER_KEY}@${at.x},${at.y}`;
+    setOwnKey(key);
+    setRunner(read(key));
+  }), []);
   useEffect(() => {
     const sync = e => { if (e.key === RUNNER_KEY || (ownKey && e.key === ownKey)) setRunner(read(ownKey)); };
     window.addEventListener('storage', sync);
@@ -654,10 +834,15 @@ function RunnerSprite({ id, frame }) {
 const RunnerPanel = React.memo(function RunnerPanel({ panelRef, open, left, runner, onChoose, onEnter, onLeave }) {
   const [frame, setFrame] = useState(0);
   useEffect(() => {
-    if (!open) return;
-    const id = setInterval(() => setFrame(f => f + 1), SOFT_RENDER ? 160 : 90);
+    if (!open) {
+      window.barRunners.releaseUnused(runner);
+      return;
+    }
+    const id = setInterval(() => {
+      if (!document.hidden) setFrame(f => f + 1);
+    }, SOFT_RENDER ? 160 : 90);
     return () => clearInterval(id);
-  }, [open]);
+  }, [open, runner]);
   return (
     <section id="runner-panel" ref={panelRef} aria-label="러너" aria-hidden={!open}
       className={`mk-panel runner-panel ${open ? 'open' : ''}`} style={{ left }}
@@ -679,15 +864,23 @@ const RunCat = React.memo(function RunCat({ cpuUsage, runner, triggerRef, open, 
   const [tick, setTick] = useState(0);
   const frameMs = useRef(0);
   const load = Math.min(100, Math.max(0, cpuUsage ?? 0)) / 100;
-  frameMs.current = 1000 / (CAT_MIN_FPS + (CAT_MAX_FPS - CAT_MIN_FPS) * load);
+  frameMs.current = Math.max(INTERVAL_MIN, 1000 / (CAT_MIN_FPS + (CAT_MAX_FPS - CAT_MIN_FPS) * load));
   useEffect(() => {
-    let id;
+    let id = 0;
+    const stop = () => { if (id) { clearTimeout(id); id = 0; } };
     const step = () => {
-      if (!document.hidden) setTick(t => t + 1);
+      id = 0;
+      if (document.hidden) return;
+      setTick(t => t + 1);
       id = setTimeout(step, frameMs.current);
     };
-    id = setTimeout(step, frameMs.current);
-    return () => clearTimeout(id);
+    const sync = () => {
+      if (document.hidden) stop();
+      else if (!id) id = setTimeout(step, frameMs.current);
+    };
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => { stop(); document.removeEventListener('visibilitychange', sync); };
   }, []);
   return (
     <button ref={triggerRef} className="runner-trigger" aria-label="러너 바꾸기" aria-expanded={open}
@@ -730,9 +923,11 @@ function saveSpot(spec, spot) {
   try { localStorage.setItem(spec.spot, JSON.stringify(spot)); } catch {}
 }
 
-function useHoverPanel() {
+function useHoverPanel(onConfirmOpen) {
   const [active, setActive] = useState(null);
   const [left, setLeft] = useState(0);
+  const confirmRef = useRef(onConfirmOpen);
+  confirmRef.current = onConfirmOpen;
   const trigger = useRef(null);
   const panel = useRef(null);
   const aiTrigger = useRef(null);
@@ -798,6 +993,7 @@ function useHoverPanel() {
     if (holding.current) return;
     clearTimeout(timer.current);
     timer.current = setTimeout(() => {
+      if (open) confirmRef.current?.(open);
       wanted.current = open;
       queue.current = queue.current.then(apply).catch(() => {
         wanted.current = null;
@@ -825,7 +1021,7 @@ function useHoverPanel() {
     const el = targets[kind][1].current;
     if (!el) return;
     const box = el.getBoundingClientRect();
-    const at = await zebar.currentWidget().window.tauri.outerPosition();
+    const at = outerPosTracker.get() || await outerPosTracker.fetch() || await zebar.currentWidget().window.tauri.outerPosition();
     const scale = window.devicePixelRatio;
     saveSpot(spec, { right: Math.round(at.x + box.right * scale), y: Math.round(at.y + box.top * scale) });
     const channel = new BroadcastChannel(spec.lock);
@@ -893,10 +1089,23 @@ function usePinnedWindow(kind, initialReady = true) {
   const [shown, setShown] = useState(false);
   const root = useRef(null);
   const spot = useRef(undefined);
+  const releaseWarm = useRef(null);
+  const closeTimer = useRef(null);
+  const closing = useRef(false);
   if (spot.current === undefined) spot.current = readSpot(spec);
 
   useEffect(() => {
-    navigator.locks.request(spec.warm, () => new Promise(() => {})).catch(() => {});
+    let active = true;
+    navigator.locks.request(spec.warm, () => new Promise(resolve => {
+      if (!active) resolve();
+      else releaseWarm.current = resolve;
+    })).catch(() => {});
+    return () => {
+      active = false;
+      clearTimeout(closeTimer.current);
+      releaseWarm.current?.();
+      releaseWarm.current = null;
+    };
   }, [spec]);
   useEffect(() => {
     if (hidden) return;
@@ -972,6 +1181,8 @@ function usePinnedWindow(kind, initialReady = true) {
   useEffect(() => {
     const channel = new BroadcastChannel(spec.show);
     channel.onmessage = async () => {
+      if (closing.current) return;
+      clearTimeout(closeTimer.current);
       spot.current = readSpot(spec);
       setHidden(false);
       await place().catch(() => {});
@@ -983,7 +1194,17 @@ function usePinnedWindow(kind, initialReady = true) {
 
   const unpin = useCallback(() => {
     const win = zebar.currentWidget().window.tauri;
-    win.hide().then(() => setHidden(true), () => win.close());
+    clearTimeout(closeTimer.current);
+    const closeNow = () => {
+      closing.current = true;
+      releaseWarm.current?.();
+      releaseWarm.current = null;
+      win.close().catch(() => {});
+    };
+    win.hide().then(() => {
+      setHidden(true);
+      closeTimer.current = setTimeout(closeNow, 15000);
+    }, closeNow);
   }, []);
 
   return { hidden, shown, setReady, root, drag, unpin };
@@ -1037,23 +1258,15 @@ function PinnedAi() {
   );
 }
 
-const BAR_LEVELS = [0.4, 0.8, 0.55, 1];
-
-function PlaybackBars() {
-  const [phase, setPhase] = useState(0);
-  useEffect(() => {
-    if (SOFT_RENDER) return;
-    const id = setInterval(() => setPhase(p => (p + 1) % BAR_LEVELS.length), 250);
-    return () => clearInterval(id);
-  }, []);
+const PlaybackBars = React.memo(function PlaybackBars() {
   return (
     <span className="viz" aria-hidden="true">
-      {[0, 1, 2].map(i => (
-        <span key={i} style={{ transform: `scaleY(${BAR_LEVELS[(phase + i) % BAR_LEVELS.length]})` }} />
-      ))}
+      <span />
+      <span />
+      <span />
     </span>
   );
-}
+});
 
 function TaskView({ host, open, close, enter, leave }) {
   const iframe = useRef(null);
@@ -1097,16 +1310,249 @@ const GPU_ICON = (
   </svg>
 );
 
+function glazeStructureKey(g) {
+  if (!g) return '';
+  let s = g.isPaused ? '1|' : '0|';
+  for (const m of g.bindingModes || []) s += (m.displayName ?? m.name) + ',';
+  s += '|';
+  for (const ws of g.currentWorkspaces || []) {
+    s += ws.name + ':' + (ws.displayName ?? '') + (ws.hasFocus ? 'F' : '') + (ws.isDisplayed ? 'D' : '') + ',';
+  }
+  const dw = g.displayedWorkspace;
+  s += '|' + (dw ? dw.name + (dw.hasFocus ? 'F' : '') : '') + '|';
+  if (dw) {
+    const walk = c => {
+      if (c.type === 'window') {
+        s += c.id + ':' + c.handle + ':' + c.processName + (c.hasFocus ? 'F' : '') + ':' + (c.state?.type ?? '') + ',';
+      }
+      for (const ch of c.children || []) walk(ch);
+    };
+    for (const ch of dw.children || []) walk(ch);
+  }
+  return s;
+}
+
+const LeftStrip = React.memo(function LeftStrip({ glazewm }) {
+  const displayedWorkspace = glazewm?.displayedWorkspace;
+  const displayedWindows = useMemo(() => workspaceWindows(displayedWorkspace), [displayedWorkspace]);
+  useEffect(() => writeJumpMap(glazewm), [glazewm]);
+  return (
+    <div className="left">
+      <i className="logo nf nf-fa-windows"></i>
+      {glazewm && (
+        <div className="workspaces">
+          {glazewm.currentWorkspaces.map(ws => (
+            <button
+              key={ws.name}
+              className={`ws ${ws.hasFocus ? 'focused' : ''} ${ws.isDisplayed ? 'displayed' : ''}`}
+              onClick={() => glazewm.runCommand(`focus --workspace ${ws.name}`)}
+            >
+              {ws.displayName ?? ws.name}
+            </button>
+          ))}
+        </div>
+      )}
+      <SessionStrip />
+      {glazewm?.isPaused && (
+        <button className="pill paused" onClick={() => glazewm.runCommand('wm-toggle-pause')}>
+          PAUSED
+        </button>
+      )}
+      {glazewm?.bindingModes.map(m => (
+        <button
+          key={m.name}
+          className="pill mode"
+          onClick={() => glazewm.runCommand(`wm-disable-binding-mode --name ${m.name}`)}
+        >
+          {m.displayName ?? m.name}
+        </button>
+      ))}
+      {displayedWorkspace && displayedWindows.length > 0 && (
+        <div className="windows">
+          {displayedWindows.map((win, i) => (
+            <button
+              key={win.id}
+              className={`win ${win.hasFocus ? 'focused' : ''} ${win.state?.type === 'minimized' ? 'minimized' : ''}`}
+              title={win.title || win.processName}
+              onClick={async () => {
+                if (win.state?.type === 'minimized')
+                  await glazewm.runCommand('toggle-minimized', win.id);
+                glazewm.runCommand(`focus --container-id ${win.id}`);
+              }}
+            >
+              {displayedWorkspace.hasFocus && i < JUMP_HINTS.length && (
+                <span className="hint">{JUMP_HINTS[i]}</span>
+              )}
+              {win.processName.replace(/\.exe$/i, '')}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const MediaStat = React.memo(function MediaStat({ media }) {
+  if (!media?.currentSession?.title) return null;
+  const session = media.currentSession;
+  return (
+    <button
+      className={`stat media ${session.isPlaying ? 'playing' : 'paused'}`}
+      onClick={() => media.togglePlayPause()}
+      title={`${session.title}${session.artist ? ' — ' + session.artist : ''}`}
+    >
+      {session.isPlaying ? (
+        <PlaybackBars />
+      ) : (
+        <i className="nf nf-md-pause"></i>
+      )}
+      <span className="media-title">{session.title}</span>
+    </button>
+  );
+});
+
+const NetworkStat = React.memo(function NetworkStat({ network }) {
+  if (!network) return null;
+  return (
+    <span className="stat network">
+      <i className={networkIcon(network)}></i>
+      {network.traffic && (
+        <span className="traffic">
+          <span className="traffic-row up">
+            <span className="traffic-label">U</span>{formatRate(network.traffic.transmitted)}
+          </span>
+          <span className="traffic-row down">
+            <span className="traffic-label">D</span>{formatRate(network.traffic.received)}
+          </span>
+        </span>
+      )}
+    </span>
+  );
+});
+
+const SystrayStrip = React.memo(function SystrayStrip({ systray }) {
+  const idsKey = (systray?.icons || []).map(i => i.id).join(',');
+  const deadTray = useDeadTrayIcons(idsKey);
+  const visibleIcons = (systray?.icons || []).filter(
+    i => !isBlockedTrayIcon(i.tooltip) && !deadTray.has(i.id),
+  );
+  if (!visibleIcons.length) return null;
+  return (
+    <span className="systray">
+      {visibleIcons.map(icon => (
+        <button
+          key={icon.id}
+          className="tray-icon"
+          title={icon.tooltip}
+          onClick={() => { lastTrayClick = Date.now(); systray.onLeftClick(icon.id); }}
+          onContextMenu={e => {
+            e.preventDefault();
+            lastTrayClick = Date.now();
+            systray.onRightClick(icon.id);
+          }}
+        >
+          <img src={icon.iconUrl} alt="" />
+        </button>
+      ))}
+    </span>
+  );
+});
+
+const RightStrip = React.memo(function RightStrip({
+  media, cpu, memory, gpu, usageTick, network, audio, battery, systray, dateFormatted,
+  runner, runnerTrigger, runnerVisible, enterRunner, showRunner,
+  aiProviders, aiSettings, aiTrigger, aiVisible, enterAi, showAi,
+  market, quotes, items, marketTrigger, marketVisible, enterMarket, showMarket,
+  taskTrigger, tasksVisible, enterTasks, showTasks, leave,
+}) {
+  const playback = audio?.defaultPlaybackDevice;
+  return (
+    <div className="right">
+      <MediaStat media={media} />
+      {cpu && <RunCat cpuUsage={cpu.usage} runner={runner} triggerRef={runnerTrigger} open={runnerVisible}
+        onEnter={enterRunner} onLeave={leave} onClick={showRunner} />}
+      {AI_BAR_ENABLED && (
+        <AiBoundary>
+          <AiStat
+            providers={aiProviders}
+            settings={aiSettings}
+            triggerRef={aiTrigger}
+            open={aiVisible}
+            onEnter={enterAi}
+            onLeave={leave}
+            onClick={showAi}
+          />
+        </AiBoundary>
+      )}
+      {market && <MarketBoundary key={market.generated}><MarketStat market={market} quotes={quotes} items={items} triggerRef={marketTrigger} open={marketVisible} onEnter={enterMarket} onLeave={leave} onClick={showMarket} /></MarketBoundary>}
+      <ImeBadge />
+      {(cpu || memory || gpu) && (
+        <button ref={taskTrigger} className="usage-group divider-left" aria-label="작업 관리자"
+          aria-expanded={tasksVisible} aria-controls="task-panel" onPointerEnter={enterTasks}
+          onPointerLeave={leave} onClick={showTasks}>
+          <UsageStat tick={usageTick} name="CPU" reading={cpu}>{CPU_ICON}</UsageStat>
+          <UsageStat tick={usageTick} name="Memory" reading={memory}>{MEM_ICON}</UsageStat>
+          <UsageStat tick={usageTick} name="GPU" reading={gpu}>{GPU_ICON}</UsageStat>
+        </button>
+      )}
+      <NetworkStat network={network} />
+      {playback && (
+        <span className={`stat compact audio divider-left ${playback.isMuted ? 'muted' : ''}`}>
+          <i className={volumeIcon(playback)}></i>
+          <span className="metric">{Math.round(playback.volume)}%</span>
+        </span>
+      )}
+      {battery && (
+        <span className={`stat compact battery ${battery.isCharging ? 'charging' : ''}`}>
+          <BatteryIcon percent={battery.chargePercent} charging={battery.isCharging} />
+          <span className="metric">{Math.round(battery.chargePercent)}%</span>
+        </span>
+      )}
+      <SystrayStrip systray={systray} />
+      {dateFormatted && <span className="clock">{dateFormatted}</span>}
+    </div>
+  );
+});
+
 function App() {
   const [out, setOut] = useState(providers.outputMap);
   useEffect(() => {
     if (!SOFT_RENDER) {
       let raf = 0;
+      let titleTimer = 0;
+      let committed = providers.outputMap;
+      let committedKey = glazeStructureKey(committed.glazewm);
+      const flush = () => {
+        if (raf) { cancelAnimationFrame(raf); raf = 0; }
+        if (titleTimer) { clearTimeout(titleTimer); titleTimer = 0; }
+        committed = providers.outputMap;
+        committedKey = glazeStructureKey(committed.glazewm);
+        setOut(committed);
+      };
       const unsub = providers.onOutput(() => {
-        if (raf) return;
-        raf = requestAnimationFrame(() => { raf = 0; setOut(providers.outputMap); });
+        const next = providers.outputMap;
+        const immediate = !committed
+          || next.network !== committed.network
+          || next.cpu !== committed.cpu
+          || next.memory !== committed.memory
+          || next.battery !== committed.battery
+          || next.media !== committed.media
+          || next.audio !== committed.audio
+          || next.systray !== committed.systray
+          || next.date !== committed.date
+          || glazeStructureKey(next.glazewm) !== committedKey;
+        if (immediate) {
+          if (titleTimer) { clearTimeout(titleTimer); titleTimer = 0; }
+          if (!raf) raf = requestAnimationFrame(flush);
+        } else if (!raf && !titleTimer) {
+          titleTimer = setTimeout(flush, 250);
+        }
       });
-      return () => { if (raf) cancelAnimationFrame(raf); if (typeof unsub === 'function') unsub(); };
+      return () => {
+        if (raf) cancelAnimationFrame(raf);
+        if (titleTimer) clearTimeout(titleTimer);
+        if (typeof unsub === 'function') unsub();
+      };
     }
     // glazewm emits an event per window-title change — a busy terminal
     // fires several per second, and every repaint is a CPU rasterize on
@@ -1118,9 +1564,10 @@ function App() {
     });
     return () => { clearTimeout(id); if (typeof unsub === 'function') unsub(); };
   }, []);
-  const gpu = useGpu();
+  const host = useMemo(() => window.taskMonitorHost ||= startTaskHost(zebar, invoke, SOFT_RENDER), []);
+  const gpu = useGpu(host);
   const usageTick = Math.floor(performance.now() / statsInterval);
-  useWallpaperPalette();
+  useWallpaperPalette(host);
   const quotes = useJson('./quotes.json', QUOTES_POLL_MS);
   const market = useJson('./market.json', MARKET_POLL_MS, quotes?.market);
   const [aiSettings, updateAiSettings] = useAiSettings();
@@ -1131,185 +1578,94 @@ function App() {
     refresh: aiRefresh,
     refreshIfStale: aiRefreshIfStale,
   } = useAiUsage({ leader: AI_BAR_ENABLED, enabled: AI_BAR_ENABLED });
-  const hover = useHoverPanel();
+  const [tasksMounted, setTasksMounted] = useState(false);
+  const onConfirmOpen = useCallback(target => {
+    if (target === 'tasks') {
+      setTasksMounted(true);
+      host.warm();
+    } else if (target === 'ai') {
+      aiRefreshIfStale();
+    }
+  }, [host, aiRefreshIfStale]);
+  const hover = useHoverPanel(onConfirmOpen);
   const [marketWarm, setMarketWarm] = useState(false);
   const [aiWarm, setAiWarm] = useState(false);
+  useEffect(() => {
+    if (!marketWarm) return;
+    if (hover.visible) { setMarketWarm(false); return; }
+    const id = setTimeout(() => setMarketWarm(false), HOVER_OPEN_MS + 350);
+    return () => clearTimeout(id);
+  }, [hover.visible, marketWarm]);
+  useEffect(() => {
+    if (!aiWarm) return;
+    if (hover.aiVisible) { setAiWarm(false); return; }
+    const id = setTimeout(() => setAiWarm(false), HOVER_OPEN_MS + 350);
+    return () => clearTimeout(id);
+  }, [hover.aiVisible, aiWarm]);
+  useEffect(() => {
+    if (hover.tasksVisible) {
+      setTasksMounted(true);
+      return;
+    }
+    if (!tasksMounted) return;
+    const id = setTimeout(() => setTasksMounted(false), 20000);
+    return () => clearTimeout(id);
+  }, [hover.tasksVisible, tasksMounted]);
   const enterMarket = useCallback(() => { setMarketWarm(true); hover.enterMarket(); }, [hover.enterMarket]);
   const showMarket = useCallback(() => { setMarketWarm(true); hover.showMarket(); }, [hover.showMarket]);
-  const enterAi = useCallback(() => { setAiWarm(true); aiRefreshIfStale(); hover.enterAi(); }, [aiRefreshIfStale, hover.enterAi]);
+  const enterAi = useCallback(() => { setAiWarm(true); hover.enterAi(); }, [hover.enterAi]);
   const showAi = useCallback(() => { setAiWarm(true); aiRefreshIfStale(); hover.showAi(); }, [aiRefreshIfStale, hover.showAi]);
-  const host = useMemo(() => window.taskMonitorHost ||= startTaskHost(zebar, invoke), []);
-  const enterTasks = useCallback(() => { host.warm(); hover.enterTasks(); }, [host, hover.enterTasks]);
-  const showTasks = useCallback(() => { host.warm(); hover.showTasks(); }, [host, hover.showTasks]);
   const [runner, chooseRunner] = useRunner();
-  const tasksMounted = useRef(false);
-  if (hover.tasksVisible) tasksMounted.current = true;
   const held = useRef(null);
   if (hover.visible || !held.current) held.current = quotes;
   const [items, toggleItem] = useBarItems();
-  const displayedWorkspace = out.glazewm?.displayedWorkspace;
-  const displayedWindows = useMemo(() => workspaceWindows(displayedWorkspace), [displayedWorkspace]);
-  useEffect(() => writeJumpMap(out.glazewm), [out.glazewm]);
-  const deadTray = useDeadTrayIcons((out.systray?.icons || []).map(i => i.id).join(','));
 
   return (
     <>
     <div className="app">
-      <div className="left">
-        <i className="logo nf nf-fa-windows"></i>
-        {out.glazewm && (
-          <div className="workspaces">
-            {out.glazewm.currentWorkspaces.map(ws => (
-              <button
-                key={ws.name}
-                className={`ws ${ws.hasFocus ? 'focused' : ''} ${ws.isDisplayed ? 'displayed' : ''}`}
-                onClick={() => out.glazewm.runCommand(`focus --workspace ${ws.name}`)}
-              >
-                {ws.displayName ?? ws.name}
-              </button>
-            ))}
-          </div>
-        )}
-        <SessionStrip />
-        {out.glazewm?.isPaused && (
-          <button className="pill paused" onClick={() => out.glazewm.runCommand('wm-toggle-pause')}>
-            PAUSED
-          </button>
-        )}
-        {out.glazewm?.bindingModes.map(m => (
-          <button
-            key={m.name}
-            className="pill mode"
-            onClick={() => out.glazewm.runCommand(`wm-disable-binding-mode --name ${m.name}`)}
-          >
-            {m.displayName ?? m.name}
-          </button>
-        ))}
-        {displayedWorkspace && displayedWindows.length > 0 && (
-          <div className="windows">
-            {displayedWindows.map((win, i) => (
-              <button
-                key={win.id}
-                className={`win ${win.hasFocus ? 'focused' : ''} ${win.state?.type === 'minimized' ? 'minimized' : ''}`}
-                title={win.title || win.processName}
-                onClick={async () => {
-                  if (win.state?.type === 'minimized')
-                    await out.glazewm.runCommand('toggle-minimized', win.id);
-                  out.glazewm.runCommand(`focus --container-id ${win.id}`);
-                }}
-              >
-                {displayedWorkspace.hasFocus && i < JUMP_HINTS.length && (
-                  <span className="hint">{JUMP_HINTS[i]}</span>
-                )}
-                {win.processName.replace(/\.exe$/i, '')}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div className="right">
-        {out.media?.currentSession?.title && (
-          <button
-            className={`stat media ${out.media.currentSession.isPlaying ? 'playing' : 'paused'}`}
-            onClick={() => out.media.togglePlayPause()}
-            title={`${out.media.currentSession.title}${out.media.currentSession.artist ? ' — ' + out.media.currentSession.artist : ''}`}
-          >
-            {out.media.currentSession.isPlaying ? (
-              <PlaybackBars />
-            ) : (
-              <i className="nf nf-md-pause"></i>
-            )}
-            <span className="media-title">{out.media.currentSession.title}</span>
-          </button>
-        )}
-        {out.cpu && <RunCat cpuUsage={out.cpu.usage} runner={runner} triggerRef={hover.runnerTrigger} open={hover.runnerVisible}
-          onEnter={hover.enterRunner} onLeave={hover.leave} onClick={hover.showRunner} />}
-        {AI_BAR_ENABLED && (
-          <AiBoundary>
-            <AiStat
-              providers={aiProviders}
-              settings={aiSettings}
-              triggerRef={hover.aiTrigger}
-              open={hover.aiVisible}
-              onEnter={enterAi}
-              onLeave={hover.leave}
-              onClick={showAi}
-            />
-          </AiBoundary>
-        )}
-        {market && <MarketBoundary key={market.generated}><MarketStat market={market} quotes={quotes} items={items} triggerRef={hover.trigger} open={hover.visible} onEnter={enterMarket} onLeave={hover.leave} onClick={showMarket} /></MarketBoundary>}
-        <ImeBadge />
-        {(out.cpu || out.memory || gpu) && (
-          <button ref={hover.taskTrigger} className="usage-group divider-left" aria-label="작업 관리자"
-            aria-expanded={hover.tasksVisible} aria-controls="task-panel" onPointerEnter={enterTasks}
-            onPointerLeave={hover.leave} onClick={showTasks}>
-            <UsageStat tick={usageTick} name="CPU" reading={out.cpu}>{CPU_ICON}</UsageStat>
-            <UsageStat tick={usageTick} name="Memory" reading={out.memory}>{MEM_ICON}</UsageStat>
-            <UsageStat tick={usageTick} name="GPU" reading={gpu}>{GPU_ICON}</UsageStat>
-          </button>
-        )}
-        {out.network && (
-          <span className="stat network">
-            <i className={networkIcon(out.network)}></i>
-            {out.network.traffic && (
-              <span className="traffic">
-                <span className="traffic-row up">
-                  <span className="traffic-label">U</span>{formatRate(out.network.traffic.transmitted)}
-                </span>
-                <span className="traffic-row down">
-                  <span className="traffic-label">D</span>{formatRate(out.network.traffic.received)}
-                </span>
-              </span>
-            )}
-          </span>
-        )}
-        {out.audio?.defaultPlaybackDevice && (
-          <span className={`stat compact audio divider-left ${out.audio.defaultPlaybackDevice.isMuted ? 'muted' : ''}`}>
-            <i className={volumeIcon(out.audio.defaultPlaybackDevice)}></i>
-            <span className="metric">{Math.round(out.audio.defaultPlaybackDevice.volume)}%</span>
-          </span>
-        )}
-        {out.battery && (
-          <span className={`stat compact battery ${out.battery.isCharging ? 'charging' : ''}`}>
-            <BatteryIcon percent={out.battery.chargePercent} charging={out.battery.isCharging} />
-            <span className="metric">{Math.round(out.battery.chargePercent)}%</span>
-          </span>
-        )}
-        {(() => {
-          const visibleIcons = (out.systray?.icons || []).filter(
-            i => !isBlockedTrayIcon(i.tooltip) && !deadTray.has(i.id),
-          );
-          if (!visibleIcons.length) return null;
-          return (
-            <span className="systray">
-              {visibleIcons.map(icon => (
-                <button
-                  key={icon.id}
-                  className="tray-icon"
-                  title={icon.tooltip}
-                  onClick={() => { lastTrayClick = Date.now(); out.systray.onLeftClick(icon.id); }}
-                  onContextMenu={e => {
-                    e.preventDefault();
-                    lastTrayClick = Date.now();
-                    out.systray.onRightClick(icon.id);
-                  }}
-                >
-                  <img src={icon.iconUrl} alt="" />
-                </button>
-              ))}
-            </span>
-          );
-        })()}
-        {out.date && <span className="clock">{out.date.formatted}</span>}
-      </div>
+      <LeftStrip glazewm={out.glazewm} />
+      <RightStrip
+        media={out.media}
+        cpu={out.cpu}
+        memory={out.memory}
+        gpu={gpu}
+        usageTick={usageTick}
+        network={out.network}
+        audio={out.audio}
+        battery={out.battery}
+        systray={out.systray}
+        dateFormatted={out.date?.formatted}
+        runner={runner}
+        runnerTrigger={hover.runnerTrigger}
+        runnerVisible={hover.runnerVisible}
+        enterRunner={hover.enterRunner}
+        showRunner={hover.showRunner}
+        aiProviders={aiProviders}
+        aiSettings={aiSettings}
+        aiTrigger={hover.aiTrigger}
+        aiVisible={hover.aiVisible}
+        enterAi={enterAi}
+        showAi={showAi}
+        market={market}
+        quotes={quotes}
+        items={items}
+        marketTrigger={hover.trigger}
+        marketVisible={hover.visible}
+        enterMarket={enterMarket}
+        showMarket={showMarket}
+        taskTrigger={hover.taskTrigger}
+        tasksVisible={hover.tasksVisible}
+        enterTasks={hover.enterTasks}
+        showTasks={hover.showTasks}
+        leave={hover.leave}
+      />
     </div>
     <RunnerPanel panelRef={hover.runnerPanel} open={hover.runnerVisible} left={hover.left} runner={runner}
       onChoose={chooseRunner} onEnter={hover.showRunner} onLeave={hover.leave} />
     <section id="task-panel" ref={hover.taskPanel} aria-label="작업 관리자" aria-hidden={!hover.tasksVisible}
       className={`mk-panel task-panel ${hover.tasksVisible ? 'open' : ''}`} style={{ left: hover.left }}
       onPointerEnter={hover.enterTasks} onPointerLeave={hover.leave}>
-      {tasksMounted.current && <TaskView host={host} open={hover.tasksVisible} close={hover.close} enter={hover.showTasks} leave={hover.leave} />}
+      {tasksMounted && <TaskView host={host} open={hover.tasksVisible} close={hover.close} enter={hover.showTasks} leave={hover.leave} />}
     </section>
     {AI_BAR_ENABLED && (
       <AiBoundary>

@@ -248,7 +248,11 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
       let isLeader = false;
       let collecting = false;
       let wakeLeader = null;
+      let wakeHidden = null;
       let pendingWake = false;
+      let pendingForce = false;
+      let didInitial = false;
+      let gotLiveBroadcast = false;
       let timer = null;
 
       function applyState(next) {
@@ -264,23 +268,28 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
 
       function triggerWake(onlyIfStale) {
         if (onlyIfStale && !isStaleTimestamp(stateRef.current.lastRefreshAt)) return;
-        if (collecting) {
-          if (!onlyIfStale) pendingWake = true;
-          return;
-        }
-        if (wakeLeader) wakeLeader();
+        if (!onlyIfStale) pendingForce = true;
         else pendingWake = true;
+        if (collecting) return;
+        if (wakeLeader) wakeLeader();
+        if (!onlyIfStale && wakeHidden) wakeHidden();
       }
 
       actionsRef.current = {
         refresh: () => {
           if (isLeader) triggerWake(false);
-          else channel?.postMessage({ kind: 'refresh' });
+          else {
+            if (leader) triggerWake(false);
+            channel?.postMessage({ kind: 'refresh' });
+          }
         },
         refreshIfStale: () => {
           if (!isStaleTimestamp(stateRef.current.lastRefreshAt)) return;
           if (isLeader) triggerWake(true);
-          else channel?.postMessage({ kind: 'refresh-if-stale' });
+          else {
+            if (leader) triggerWake(true);
+            channel?.postMessage({ kind: 'refresh-if-stale' });
+          }
         },
       };
 
@@ -288,6 +297,7 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
         channel.onmessage = ({ data: msg }) => {
           if (!msg || !alive) return;
           if (msg.kind === 'state' && Array.isArray(msg.providers)) {
+            gotLiveBroadcast = true;
             applyState({
               providers: msg.providers,
               lastRefreshAt: msg.lastRefreshAt ?? null,
@@ -303,7 +313,7 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
               lastRefreshAt: cur.lastRefreshAt,
               refreshing: cur.refreshing,
             });
-          } else if (msg.kind === 'refresh' && isLeader) {
+          } else if (msg.kind === 'refresh' && (isLeader || (leader && document.hidden))) {
             triggerWake(false);
           } else if (msg.kind === 'refresh-if-stale' && isLeader) {
             triggerWake(true);
@@ -397,7 +407,39 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
         }
       }
 
-      async function runLeaderLoop() {
+      const waitVisible = () => new Promise(resolve => {
+        if (!document.hidden || pendingForce || signal.aborted) { resolve(); return; }
+        const onVis = () => {
+          if (!document.hidden || pendingForce || signal.aborted) done();
+        };
+        const done = () => {
+          document.removeEventListener('visibilitychange', onVis);
+          signal.removeEventListener('abort', done);
+          wakeHidden = null;
+          resolve();
+        };
+        wakeHidden = done;
+        document.addEventListener('visibilitychange', onVis);
+        signal.addEventListener('abort', done, { once: true });
+      });
+
+      const waitInterval = waitMs => new Promise(resolve => {
+        const onHide = () => {
+          if (document.hidden && !pendingForce) finish();
+        };
+        const finish = () => {
+          document.removeEventListener('visibilitychange', onHide);
+          signal.removeEventListener('abort', finish);
+          clearTimeout(timer);
+          resolve();
+        };
+        wakeLeader = finish;
+        document.addEventListener('visibilitychange', onHide);
+        signal.addEventListener('abort', finish, { once: true });
+        timer = setTimeout(finish, waitMs);
+      });
+
+      async function runLeaderSession() {
         isLeader = true;
         const cur = stateRef.current;
         if (cur.lastRefreshAt) {
@@ -408,25 +450,53 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
             refreshing: false,
           });
         }
-        while (!signal.aborted) {
-          pendingWake = false;
-          await collectOnce();
-          if (pendingWake || signal.aborted) continue;
-          await Promise.race([
-            stopped,
-            new Promise(resolve => {
-              wakeLeader = () => { clearTimeout(timer); resolve(); };
-              timer = setTimeout(resolve, AI_POLL_MS);
-            }),
-          ]);
-          wakeLeader = null;
+        try {
+          while (!signal.aborted) {
+            if (document.hidden && !pendingForce) break;
+            if ((didInitial || gotLiveBroadcast) && !pendingWake && !pendingForce) {
+              const ts = Date.parse(stateRef.current.lastRefreshAt || '');
+              const elapsed = Number.isFinite(ts) ? Date.now() - ts : Infinity;
+              if (elapsed >= 0 && elapsed < AI_POLL_MS - 1000) {
+                await Promise.race([stopped, waitInterval(AI_POLL_MS - elapsed)]);
+                wakeLeader = null;
+                if (signal.aborted) break;
+                if (document.hidden && !pendingForce) break;
+              }
+            }
+            pendingWake = false;
+            pendingForce = false;
+            didInitial = true;
+            await collectOnce();
+            if (pendingWake || pendingForce || signal.aborted) continue;
+            if (document.hidden) break;
+            await Promise.race([stopped, waitInterval(AI_POLL_MS)]);
+            wakeLeader = null;
+          }
+        } finally {
+          isLeader = false;
         }
       }
 
       if (leader && navigator.locks) {
-        navigator.locks.request(AI_LOCK, { signal }, runLeaderLoop).catch(() => {});
+        (async () => {
+          while (!signal.aborted) {
+            if (document.hidden && !pendingForce) {
+              await waitVisible();
+              if (signal.aborted) break;
+            }
+            await navigator.locks.request(AI_LOCK, { signal }, runLeaderSession).catch(() => {});
+          }
+        })();
       } else if (leader) {
-        runLeaderLoop().catch(() => {});
+        (async () => {
+          while (!signal.aborted) {
+            if (document.hidden && !pendingForce) {
+              await waitVisible();
+              if (signal.aborted) break;
+            }
+            await runLeaderSession().catch(() => {});
+          }
+        })();
       }
       channel?.postMessage({ kind: 'hello' });
 
@@ -785,7 +855,15 @@ window.createAiKit = function createAiKit(React, { zebar, invoke } = {}) {
   }) {
     const [mounted, setMounted] = useState(() => Boolean(visible || pinned || warm));
     const ready = mounted || Boolean(visible || pinned || warm);
-    useEffect(() => { if (visible || pinned || warm) setMounted(true); }, [visible, pinned, warm]);
+    useEffect(() => {
+      if (visible || pinned || warm) {
+        setMounted(true);
+        return;
+      }
+      if (!mounted) return;
+      const id = setTimeout(() => setMounted(false), 20000);
+      return () => clearTimeout(id);
+    }, [visible, pinned, warm, mounted]);
     useMinuteTick(Boolean(visible || (pinned && visible !== false)));
 
     return (

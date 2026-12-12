@@ -46,11 +46,16 @@
   const explanation = r => !r?.distro&&processHelp[r?.name.toLowerCase()];
   const labels = {pause:'일시정지',resume:'재개',terminate:'종료 요청',kill:'강제 종료',close:'창 닫기 요청'};
   let groups = [], records = new Map(), icons = {}, codexIcon = '';
-  let sort = 'cpu', descending = true, selected = '', confirming = null, busy = false;
-  const expanded = new Set(), nodes = new Map();
   const body = document.querySelector('tbody');
   const feedback = document.querySelector('.feedback');
   const host = parent.taskMonitorHost;
+  const savedUi = host?.uiState;
+  let sort = savedUi?.sort || 'cpu', descending = savedUi ? savedUi.descending : true, selected = savedUi?.selected || '', confirming = null, busy = false;
+  const expanded = new Set(savedUi?.expanded || []), nodes = new Map();
+  if (savedUi?.query) $('query').value = savedUi.query;
+  function syncUiState() {
+    if (host) host.uiState = { sort, descending, selected, query: $('query').value, expanded: [...expanded] };
+  }
   function maxKnown(values) { const known=values.filter(Number.isFinite);return known.length ? Math.max(...known) : null; }
   function sumKnown(values) { const known=values.filter(Number.isFinite);return known.length ? known.reduce((a,b)=>a+b,0) : null; }
   function role(p) {
@@ -85,32 +90,107 @@
         members:all.filter(p=>p.pid!==g.pid),run:g.run};
     }));
   }
-  function graph(history,indices,tones,ceiling) {
-    if(!history.length)return '';
-    const start=history[0].t,end=history.at(-1).t;
-    const max=ceiling || Math.max(1,...history.flatMap(p=>indices.map(i=>p.values[i]||0)));
-    const lines=indices.map((idx,j)=>{
-      let reset=true,d='';
-      for(const p of history){
-        const n=p.values[idx];if(n==null){reset=true;continue;}
-        const x=240*(p.t-start)/Math.max(1,end-start),y=35-32*Math.max(0,Math.min(1,n/max));
-        d+=(reset?'M':'L')+x.toFixed(1)+','+y.toFixed(1);reset=false;
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const timeEl = document.querySelector('.time');
+  function setUnitValue(el, numText, unitText) {
+    if (numText == null) {
+      if (el._num) { el._num = null; el._unit = null; }
+      if (el.textContent !== '—') el.textContent = '—';
+      return;
+    }
+    if (!el._num) {
+      el.textContent = '';
+      el._num = document.createTextNode('');
+      el._unit = document.createElement('small');
+      el._unit.textContent = unitText;
+      el.append(el._num, el._unit);
+    }
+    if (el._num.nodeValue !== numText) el._num.nodeValue = numText;
+  }
+  function updateGraph(container, history, indices, tones, ceiling, beforeNode) {
+    if (!history.length) {
+      if (container._svg) container._svg.style.display = 'none';
+      return;
+    }
+    if (!container._svg) {
+      const svg = document.createElementNS(SVG_NS, 'svg');
+      svg.setAttribute('class', 'spark');
+      svg.setAttribute('viewBox', '0 0 240 39');
+      svg.setAttribute('preserveAspectRatio', 'none');
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('aria-hidden', 'true');
+      const grid = document.createElementNS(SVG_NS, 'path');
+      grid.setAttribute('d', 'M0 19h240M0 36h240');
+      grid.setAttribute('stroke', '#ffffff12');
+      svg.appendChild(grid);
+      container._paths = tones.map(tone => {
+        const p = document.createElementNS(SVG_NS, 'path');
+        p.setAttribute('stroke', tone);
+        p.setAttribute('stroke-width', '1.45');
+        p.setAttribute('vector-effect', 'non-scaling-stroke');
+        svg.appendChild(p);
+        return p;
+      });
+      container._svg = svg;
+      container.insertBefore(svg, beforeNode || null);
+    } else if (container._svg.style.display) {
+      container._svg.style.display = '';
+    }
+    const start = history[0].t, end = history.at(-1).t, span = Math.max(1, end - start);
+    let max = ceiling || 1;
+    if (!ceiling) {
+      for (const p of history) {
+        for (const i of indices) {
+          const v = p.values[i] || 0;
+          if (v > max) max = v;
+        }
       }
-      return '<path d="'+d+'" stroke="'+tones[j]+'" stroke-width="1.45" vector-effect="non-scaling-stroke"/>';
+    }
+    indices.forEach((idx, j) => {
+      let reset = true, d = '';
+      for (const p of history) {
+        const n = p.values[idx];
+        if (n == null) { reset = true; continue; }
+        const x = 240 * (p.t - start) / span, y = 35 - 32 * Math.max(0, Math.min(1, n / max));
+        d += (reset ? 'M' : 'L') + x.toFixed(1) + ',' + y.toFixed(1);
+        reset = false;
+      }
+      const path = container._paths[j];
+      if (path._d !== d) {
+        path.setAttribute('d', d);
+        path._d = d;
+      }
     });
-    return '<svg class="spark" viewBox="0 0 240 39" preserveAspectRatio="none" fill="none" aria-hidden="true"><path d="M0 19h240M0 36h240" stroke="#ffffff12"/>'+lines.join('')+'</svg>';
   }
   function resources(data,history){
     const w=data.windows, vals=w.sample, mem=w.memory;
     const seconds=history.length?Math.round((history.at(-1).t-history[0].t)/1000):0;
-    document.querySelector('.time').textContent=seconds?'최근 '+seconds+'초':'현재';
+    timeEl.textContent=seconds?'최근 '+seconds+'초':'현재';
     for(const [i,name] of ['cpu','gpu'].entries()){
-      $(name+'Val').innerHTML=vals[i]==null?'—':Math.round(vals[i])+'<small>%</small>';
-      $(name+'chart').innerHTML=graph(history,[i],[colors[name]],100);
+      setUnitValue($(name+'Val'), vals[i]==null?null:String(Math.round(vals[i])), '%');
+      updateGraph($(name+'chart'), history, [i], [colors[name]], 100);
     }
-    $('ramVal').innerHTML=(mem[2]+mem[3]).toFixed(1)+'<small>GiB 사용 가능</small>';
-    $('winSeg').innerHTML=mem.map((v,i)=>'<i style="flex:'+v+';--tone:'+memColors[i]+'"></i>').join('');
-    $('mem').innerHTML=(w.memoryLabels||['사용 중','저장 대기','대기 캐시','빈 공간']).map((name,i)=>'<span><i class="swatch" style="--tone:'+memColors[i]+'"></i>'+name+'<b>'+mem[i].toFixed(1)+' GiB</b></span>').join('');
+    setUnitValue($('ramVal'), (mem[2]+mem[3]).toFixed(1), 'GiB 사용 가능');
+    const winSeg=$('winSeg');
+    if(!winSeg._bars){
+      winSeg.textContent='';
+      winSeg._bars=memColors.map(tone=>{const bar=document.createElement('i');bar.style.setProperty('--tone',tone);winSeg.appendChild(bar);return bar;});
+    }
+    mem.forEach((v,i)=>{winSeg._bars[i].style.flex=String(v);});
+    const memEl=$('mem'), memLabels=w.memoryLabels||['사용 중','저장 대기','대기 캐시','빈 공간'];
+    if(!memEl._items){
+      memEl.textContent='';
+      memEl._items=memColors.map((tone,i)=>{
+        const sp=document.createElement('span'), sw=document.createElement('i'), txt=document.createTextNode(memLabels[i]), b=document.createElement('b');
+        sw.className='swatch';sw.style.setProperty('--tone',tone);
+        sp.append(sw,txt,b);memEl.appendChild(sp);
+        return {txt,b};
+      });
+    }
+    memEl._items.forEach((it,i)=>{
+      if(it.txt.nodeValue!==memLabels[i])it.txt.nodeValue=memLabels[i];
+      it.b.textContent=mem[i].toFixed(1)+' GiB';
+    });
     $('wslMemory').hidden=$('wslRule').hidden=!data.wsl.installed?.length;
     const vm=w.rows.filter(r=>isVm(r[0]));
     $('wHostLine').hidden=!vm.length;
@@ -127,8 +207,28 @@
       $('wAvailable').textContent=gib(m.MemAvailable*1024);$('wTotal').textContent=gib(m.MemTotal*1024);
       $('wSwap').textContent=gib((m.SwapTotal-m.SwapFree)*1024)+' / '+gib(m.SwapTotal*1024);
     }else $('wUsage').textContent=data.wsl.running?.length?'측정 대기':'중지됨';
-    $('io').innerHTML=[['네트워크','받기','보내기',2,colors.net],['디스크','읽기','쓰기',4,colors.disk]].map(([name,a,b,i,tone])=>
-      '<article><h3>'+name+'</h3>'+graph(history,[i,i+1],[tone,colors.other])+[a,b].map((n,j)=>'<div class="kv"><span><i class="chip" style="--tone:'+(j?colors.other:tone)+'"></i>'+n+'</span><strong>'+rate(vals[i+j])+'</strong></div>').join('')+'</article>').join('');
+    const ioEl=$('io'), ioSpecs=[['네트워크','받기','보내기',2,colors.net],['디스크','읽기','쓰기',4,colors.disk]];
+    if(!ioEl._cards){
+      ioEl.textContent='';
+      ioEl._cards=ioSpecs.map(([name,a,b,,tone])=>{
+        const art=document.createElement('article'), h3=document.createElement('h3');
+        h3.textContent=name;art.appendChild(h3);
+        const valsEls=[a,b].map((n,j)=>{
+          const kv=document.createElement('div'), sp=document.createElement('span'), ch=document.createElement('i'), st=document.createElement('strong');
+          kv.className='kv';ch.className='chip';ch.style.setProperty('--tone',j?colors.other:tone);
+          sp.append(ch,document.createTextNode(n));kv.append(sp,st);art.appendChild(kv);
+          return {kv,st};
+        });
+        ioEl.appendChild(art);
+        return {art,firstKv:valsEls[0].kv,strongs:valsEls.map(x=>x.st)};
+      });
+    }
+    ioSpecs.forEach(([,,,i,tone],idx)=>{
+      const card=ioEl._cards[idx];
+      updateGraph(card.art,history,[i,i+1],[tone,colors.other],0,card.firstKv);
+      card.strongs[0].textContent=rate(vals[i]);
+      card.strongs[1].textContent=rate(vals[i+1]);
+    });
   }
   function compare(a,b){
     if(a[sort]==null||b[sort]==null)return Number(a[sort]==null)-Number(b[sort]==null);
@@ -233,6 +333,7 @@
     if(!desired.some(tr=>tr.dataset.key===selected))selected='';
     details();
     placeHelp();
+    syncUiState();
   }
   function update(data,history,nextIcons,nextCodex){
     icons=nextIcons;codexIcon=nextCodex;groups=windowsGroups(data.windows.rows).concat(guestGroups(data.guests));
