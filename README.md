@@ -151,12 +151,14 @@ A `watchlist.json` or `dividends.csv` in `$XDG_CONFIG_HOME/market-gauge` overrid
 WSLg is disabled here: its `weston` process crash-looped and filled the system drive with dumps. Images reach Kiro and `agy` through a headless X display instead:
 
 ```text
-Windows clipboard → PowerShell (STA) → PNG → xclip / Xvfb :99 → Kiro / agy
+Windows clipboard → AutoHotkey v2 (original PNG) → xclip / Xvfb :99 → Kiro / agy
 ```
 
 - Installed while the `kiro` or `antigravity` optional app is on. `kiro-clipboard-xvfb.service` owns an authenticated display on `:99`. The `kiro-cli` and `agy` wrappers scope `DISPLAY=:99` and its Xauthority cookie to those two programs; Claude and Codex never see it.
-- In a Kiro or agy pane, `Alt+V` publishes the clipboard image as `image/png` and sends the program's paste key, or does a bracketed text paste when the clipboard holds text. The selection owner exits 2 s later, so screenshots are not retained. Other panes get `Alt+V` unchanged.
+- In a Kiro or agy pane, `Alt+V` reads the original PNG directly. If AutoHotkey or the PNG is unavailable, Windows PowerShell (STA) converts a bitmap to PNG or sends text as a bracketed paste.
+- The bridge sends the paste key once X11 advertises `image/png`. It clears the selection 2 s later. Other panes get `Alt+V` unchanged.
 - Restart Kiro (`kiro`, `kirod`, `kiro-cli`) and `agy` through their wrappers after the first install; running processes keep their old environment.
+- Run `bash wsl/test_clipboard_paste.sh` for an isolated tmux and Xvfb test. Add `--live-png` to compare the pasted bytes with the current Windows clipboard PNG without replacing it.
 
 ```bash
 systemctl --user status kiro-clipboard-xvfb.service
