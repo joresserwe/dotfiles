@@ -24,6 +24,7 @@ local function resolve(path)
 end
 
 local function gdu(cmd, path)
+	local os_name = ya.target_os()
 	return Command(cmd)
 		:arg({
 			"--non-interactive",
@@ -34,7 +35,7 @@ local function gdu(cmd, path)
 			"--depth",
 			"2",
 		})
-		:arg(cmd == "gdu-go" and ya.target_os() == "linux" and { "--no-cross" } or {})
+		:arg(cmd == "gdu-go" and (os_name == "linux" or os_name == "macos") and { "--no-cross" } or {})
 		:arg(path)
 		:stdout(Command.PIPED)
 		:stderr(Command.NULL)

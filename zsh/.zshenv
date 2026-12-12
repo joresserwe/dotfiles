@@ -16,7 +16,7 @@ export DOTFILES_PATH="${DOTFILES_PATH:-$XDG_CONFIG_HOME/.dotfiles}"
 # Nested shells (tmux panes inherit ZDOTDIR) re-source this file via
 # $ZDOTDIR/.zshenv; -U dedupes the repeated PATH prepends. Guarded for shells
 # that do not provide zsh's typeset builtin.
-[ -n "${ZSH_VERSION:-}" ] && typeset -U path fpath
+[ -n "${ZSH_VERSION:-}" ] && typeset -U PATH path FPATH fpath
 
 export ZDOTDIR="$XDG_CONFIG_HOME/zsh"
 export ZSH="$ZDOTDIR/oh-my-zsh"
@@ -33,7 +33,7 @@ case "$OSTYPE" in
       export HOMEBREW_REPOSITORY="$HOMEBREW_PREFIX"
       if [ -n "${ZSH_VERSION:-}" ]; then
         fpath[1,0]="$HOMEBREW_PREFIX/share/zsh/site-functions"
-        export FPATH
+        typeset +x FPATH
       fi
       export PATH="$HOMEBREW_PREFIX/bin:$HOMEBREW_PREFIX/sbin${PATH+:$PATH}"
       [ -z "${MANPATH-}" ] || { export MANPATH="${MANPATH%"${MANPATH##*[!:]}"}"; export MANPATH=":${MANPATH#"${MANPATH%%[!:]*}"}"; }

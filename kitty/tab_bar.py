@@ -1,6 +1,7 @@
 import json
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 
 from kitty.fast_data_types import get_boss, wcswidth
 from kitty.tab_bar import as_rgb, truncate_line
@@ -10,6 +11,9 @@ BASE, BODY, TEXT = 0x000000, 0x313244, 0xcdd6f4
 GREEN, RED, CYAN, YELLOW = 0xa6e3a1, 0xf38ba8, 0x94e2d5, 0xf9e2af
 BLUE, PINK, FLAMINGO, MAUVE = 0x89b4fa, 0xf5c2e7, 0xf2cdcd, 0xcba6f7
 CLAUDE_MARKS = {"working": (0x1e66f5, ""), "done": (0x40a02b, ""), "attention": (0xd20f39, "!")}
+EXE_CACHE_TTL = 0.5
+_git_cache = (None, None)
+_exe_cache = {}
 
 
 def fit(text, limit):
@@ -31,13 +35,33 @@ def badge(accent, icon, content):
 
 
 def parse_git_state(raw):
+    global _git_cache
     if not raw:
         return None
+    if raw == _git_cache[0]:
+        return _git_cache[1]
     try:
         state = json.loads(raw)
     except (ValueError, TypeError):
-        return None
-    return state if isinstance(state, dict) else None
+        state = None
+    else:
+        if not isinstance(state, dict):
+            state = None
+    _git_cache = (raw, state)
+    return state
+
+
+def child_exe(window):
+    now = monotonic()
+    cached = _exe_cache.get(window.id)
+    if cached is not None and now - cached[0] < EXE_CACHE_TTL:
+        return cached[1]
+    if len(_exe_cache) > 64:
+        for wid in [wid for wid, (ts, _) in _exe_cache.items() if now - ts >= EXE_CACHE_TTL]:
+            _exe_cache.pop(wid, None)
+    exe = window.get_exe_of_child() or ""
+    _exe_cache[window.id] = (now, exe)
+    return exe
 
 
 def git_badge(state, short=False, branch_only=False):
@@ -67,16 +91,25 @@ def git_badge(state, short=False, branch_only=False):
 
 
 def right_status(window, available):
+    if available <= 0:
+        return []
     cwd = path_from_osc7_url(window.screen.last_reported_cwd) if window.screen.last_reported_cwd else ""
     directory = badge(PINK, "", [(TEXT, BODY, " " + (Path(cwd).name or cwd))]) if cwd else []
     state = parse_git_state(window.user_vars.get("git_status", ""))
     stamp = datetime.now().strftime("%y-%m-%d %H:%M")
     clock = badge(BLUE, "󰃰", [(TEXT, BODY, " " + stamp)])
     git = git_badge(state)
-    compact_git = git_badge(state, branch_only=True)
+    full = directory + git + clock
+    if width(full) <= available:
+        return full
+    if git:
+        short = directory + git_badge(state, short=True) + clock
+        if width(short) <= available:
+            return short
+    compact_git = git_badge(state, branch_only=True) if git else []
     compact_clock = badge(BLUE, "󰃰", [(TEXT, BODY, " " + stamp[-5:])])
-    for segments in (directory + git + clock, directory + (git_badge(state, short=True) if git else []) + clock,
-                     directory + compact_git + compact_clock, compact_git + compact_clock, directory + compact_clock, compact_git, compact_clock):
+    for segments in (directory + compact_git + compact_clock, compact_git + compact_clock,
+                     directory + compact_clock, compact_git, compact_clock):
         if segments and width(segments) <= available:
             return segments
     return []
@@ -100,7 +133,7 @@ def draw_tab(draw_data, screen, tab, before, max_tab_length, index, is_last, ext
     accent = MAUVE if tab.is_active else TEXT
     title = current.name if current else ""
     if not title and window:
-        title = Path(window.get_exe_of_child()).name.lstrip("-") or window.title
+        title = Path(child_exe(window)).name.lstrip("-") or window.title
     title = title or tab.title
     if tab.layout_name == "stack" and tab.num_window_groups > 1:
         title += "()"

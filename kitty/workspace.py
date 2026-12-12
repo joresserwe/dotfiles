@@ -17,6 +17,9 @@ from kitty.utils import resolved_shell
 
 RESTARTABLE = {"nvim", "vim", "vi", "htop", "btop", "top", "yazi", "lazygit", "tig", "man"}
 CLAUDE_STATES = ("attention", "working", "done")
+MAX_PERIODIC_SCROLLBACK = 524288
+_saved_signatures = {}
+_saved_state = None
 
 
 def sessions_dir():
@@ -78,16 +81,55 @@ def project_path(path):
     return ""
 
 
-def save_session(boss, name):
+def window_signature(window):
+    tab = window.tabref()
+    screen = window.screen
+    cy = min(max(0, screen.cursor.y), screen.lines - 1) if screen.lines else 0
+    return (
+        window.id,
+        tab.id if tab else 0,
+        tab.name if tab else "",
+        (tab.current_layout.name or "") if tab and tab.current_layout else "",
+        tab.active_window.id if tab and tab.active_window else 0,
+        window.geometry,
+        window.cwd_of_child or "",
+        window.title,
+        window.at_prompt,
+        window.last_cmd_output_start_time,
+        window.user_vars.get("cc_session", ""),
+        screen.historybuf.count,
+        screen.cursor.x,
+        screen.cursor.y,
+        str(screen.historybuf.line(0)) if screen.historybuf.count else "",
+        str(screen.line(cy)) if screen.lines else "",
+        str(screen.line(max(0, cy - 1))) if screen.lines else "",
+    )
+
+
+def session_signature(boss, windows):
+    window_ids = {w.id for w in windows}
+    active_tab = boss.active_tab
+    active_window = boss.active_window
+    return (
+        active_tab.id if active_tab and any(w.id in window_ids for w in active_tab) else 0,
+        active_window.id if active_window and active_window.id in window_ids else 0,
+        tuple(window_signature(w) for w in windows),
+    )
+
+
+def save_session(boss, name, periodic=False):
     path = sessions_dir() / (name + ".kitty-session")
     if not name or not (path.is_file() or name == "default"):
         return
-    from kitty.session import parse_save_as_options_spec_args
-
     windows = [w for w in boss.all_windows if w.created_in_session_name == name]
-    match = " or ".join(f"id:{w.id}" for w in windows)
     if not windows:
         return
+    sig = session_signature(boss, windows)
+    if periodic and path.is_file() and _saved_signatures.get(name) == sig:
+        return
+    from kitty.session import parse_save_as_options_spec_args
+
+    match = " or ".join(f"id:{w.id}" for w in windows)
     opts, _ = parse_save_as_options_spec_args(["--match", match])
     lines = list(boss.serialize_state_as_session(str(path), opts))
     if lines:
@@ -96,12 +138,17 @@ def save_session(boss, name):
             lines.insert(0, "# project " + project)
         for window in windows:
             output = scrollback_for_restore(window.screen)
+            if periodic and len(output) > MAX_PERIODIC_SCROLLBACK:
+                tail = output[-MAX_PERIODIC_SCROLLBACK:]
+                nl = tail.find(b"\n")
+                output = tail[nl + 1:] if 0 <= nl < len(tail) - 1 else tail
             if output:
                 encoded = base64.b64encode(zlib.compress(output, 1)).decode("ascii")
                 lines.append(f"# scrollback {window.id} {encoded}")
             if command := resume_command(window):
                 lines.append(f"# resume {window.id} {json.dumps(command)}")
         atomic_save(("\n".join(lines) + "\n").encode(), str(path))
+        _saved_signatures[name] = sig
 
 
 def open_session(boss, path):
@@ -139,16 +186,23 @@ def open_session(boss, path):
     switch_to_session(boss, path.stem)
 
 
-def save_open_sessions(boss):
+def save_open_sessions(boss, periodic=False):
+    global _saved_state
     assign_unnamed_windows(boss)
     names = recent_first(boss.all_loaded_session_names)
+    live = set(names)
+    for stale in set(_saved_signatures) - live:
+        _saved_signatures.pop(stale, None)
     for name in names:
-        save_session(boss, name)
+        save_session(boss, name, periodic=periodic)
     saved = [name for name in reversed(names) if (sessions_dir() / (name + ".kitty-session")).is_file()]
     window = boss.active_window
     active = window.created_in_session_name if window else ""
     state = {"open": saved, "active": active if active in saved else (saved[-1] if saved else "")}
-    atomic_save(json.dumps(state).encode(), str(state_path()))
+    encoded = json.dumps(state).encode()
+    if not periodic or encoded != _saved_state or not state_path().is_file():
+        atomic_save(encoded, str(state_path()))
+        _saved_state = encoded
 
 
 def is_startup_window(window):
@@ -181,7 +235,7 @@ def restore_open_sessions(boss):
 
 def on_load(boss, data):
     add_timer(lambda _: restore_open_sessions(boss), 0, False)
-    add_timer(lambda _: save_open_sessions(boss), 300, True)
+    add_timer(lambda _: save_open_sessions(boss, periodic=True), 300, True)
 
     def schedule_refresh():
         add_timer(refresh, 60 - (time() % 60) + 0.05, False)
@@ -382,10 +436,12 @@ def apply_choice(verb, value, target_window_id, boss, source=None, folder=None):
         return
     if verb == "close-workspace":
         save_session(boss, value)
+        _saved_signatures.pop(value, None)
         boss.close_session(value)
         return
     if verb == "delete":
         if valid_name(value) and value not in set(boss.all_loaded_session_names):
+            _saved_signatures.pop(value, None)
             (sessions_dir() / (value + ".kitty-session")).unlink(missing_ok=True)
         return
     if verb not in ("rename", "switch", "previous", "next"):
@@ -433,6 +489,7 @@ def apply_choice(verb, value, target_window_id, boss, source=None, folder=None):
                 item.created_in_session_name = value
         seen_session_paths.pop(source, None)
         seen_session_paths[value] = str(path)
+        _saved_signatures.pop(source, None)
         save_session(boss, value)
         for manager in boss.all_tab_managers:
             manager.mark_tab_bar_dirty()

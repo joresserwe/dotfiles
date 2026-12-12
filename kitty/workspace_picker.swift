@@ -40,9 +40,9 @@ func folded(_ text: String) -> String {
     text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
 }
 
-func fuzzyMatch(_ foldedNeedle: String, _ haystack: String) -> Bool {
+func fuzzyMatch(_ foldedNeedle: String, _ foldedHaystack: String) -> Bool {
     guard !foldedNeedle.isEmpty else { return true }
-    var chars = folded(haystack).makeIterator()
+    var chars = foldedHaystack.makeIterator()
     return foldedNeedle.allSatisfy { wanted in
         while let next = chars.next() { if next == wanted { return true } }
         return false
@@ -74,8 +74,24 @@ struct KeyCap: View {
     }
 }
 
+private struct SearchItem {
+    let item: Item
+    let search: String
+}
+
+private struct FolderCandidate {
+    let item: Item
+    let name: String
+    let display: String
+}
+
 final class Picker: ObservableObject {
     let snapshot: Snapshot
+    private let workspaceBaseItems: [SearchItem]
+    private let tabBaseItems: [SearchItem]
+    private let folderCandidates: [FolderCandidate]
+    private var itemsCache: (page: Page, query: String, items: [Item])?
+    private var previewCache: (page: Page, id: String, create: Bool, lines: [String])?
     @Published var page = Page.workspaces
     @Published var searching = false
     @Published var query = "" { didSet { index = 0 } }
@@ -97,6 +113,33 @@ final class Picker: ObservableObject {
 
     init(_ snapshot: Snapshot) {
         self.snapshot = snapshot
+        let openWorkspaces = snapshot.names.filter { $0 != snapshot.current }.map { ws in
+            let tabs = snapshot.tabs.filter { $0.workspace == ws }
+            let programs = tabs.map(\.appName).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+            return Item(id: ws, title: ws, subtitle: programs.joined(separator: "  ·  "),
+                        badge: "\(tabs.count) \(tabs.count == 1 ? "tab" : "tabs")", symbol: "square.stack.3d.up", workspace: ws, tab: nil)
+        }
+        let savedWorkspaces = snapshot.saved.map { ws in
+            Item(id: "saved:" + ws, title: ws, subtitle: "Saved, not open", badge: "saved",
+                 symbol: "clock.arrow.circlepath", workspace: ws, tab: nil, saved: true)
+        }
+        workspaceBaseItems = (openWorkspaces + savedWorkspaces).map {
+            SearchItem(item: $0, search: folded([$0.title, $0.subtitle, $0.badge].joined(separator: " ")))
+        }
+        tabBaseItems = snapshot.tabs.map { tab in
+            let folder = (tab.directory as NSString).lastPathComponent
+            let title = tab.title.isEmpty ? [tab.appName, folder].filter { !$0.isEmpty }.joined(separator: " · ") : tab.title
+            let item = Item(id: String(tab.id), title: title, subtitle: tab.directory, badge: tab.workspace,
+                            symbol: tab.program.contains("codex") || tab.program.contains("claude") ? "sparkle" : "terminal",
+                            workspace: tab.workspace, tab: tab)
+            return SearchItem(item: item, search: folded([item.title, item.subtitle, item.badge].joined(separator: " ")))
+        }
+        folderCandidates = (snapshot.folders ?? []).map { folder in
+            let name = (folder.path as NSString).lastPathComponent
+            let item = Item(id: "folder:" + folder.path, title: name, subtitle: folder.display, badge: "folder",
+                            symbol: "folder", workspace: name, tab: nil, path: folder.path)
+            return FolderCandidate(item: item, name: folded(name), display: folded(folder.display))
+        }
         page = Page(rawValue: snapshot.page ?? "") ?? .workspaces
         index = max(0, min(snapshot.index ?? 0, items.count - 1))
     }
@@ -111,69 +154,70 @@ final class Picker: ObservableObject {
 
     func folderItems(_ foldedQuery: String) -> [Item] {
         guard !foldedQuery.isEmpty else { return [] }
-        let folders = snapshot.folders ?? []
-        let byName = folders.filter { fuzzyMatch(foldedQuery, ($0.path as NSString).lastPathComponent) }
-        let byPath = folders.filter { folder in
-            !byName.contains { $0.path == folder.path } && fuzzyMatch(foldedQuery, folder.display)
+        var byName: [Item] = []
+        var byPath: [Item] = []
+        for candidate in folderCandidates {
+            if fuzzyMatch(foldedQuery, candidate.name) {
+                byName.append(candidate.item)
+            } else if fuzzyMatch(foldedQuery, candidate.display) {
+                byPath.append(candidate.item)
+            }
         }
-        return (byName + byPath).prefix(20).map { folder in
-            let name = (folder.path as NSString).lastPathComponent
-            return Item(id: "folder:" + folder.path, title: name, subtitle: folder.display, badge: "folder",
-                        symbol: "folder", workspace: name, tab: nil, path: folder.path)
-        }
+        return Array((byName + byPath).prefix(20))
     }
 
     var items: [Item] {
-        let all: [Item]
-        switch page {
-        case .workspaces:
-            all = snapshot.names.filter { $0 != snapshot.current }.map { ws in
-                let tabs = snapshot.tabs.filter { $0.workspace == ws }
-                let programs = tabs.map(\.appName).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
-                return Item(id: ws, title: ws, subtitle: programs.joined(separator: "  ·  "),
-                            badge: "\(tabs.count) \(tabs.count == 1 ? "tab" : "tabs")", symbol: "square.stack.3d.up", workspace: ws, tab: nil)
-            } + snapshot.saved.map { ws in
-                Item(id: "saved:" + ws, title: ws, subtitle: "Saved, not open", badge: "saved",
-                     symbol: "clock.arrow.circlepath", workspace: ws, tab: nil, saved: true)
-            }
-        case .tabs:
-            all = snapshot.tabs.map { tab in
-                let folder = (tab.directory as NSString).lastPathComponent
-                let title = tab.title.isEmpty ? [tab.appName, folder].filter { !$0.isEmpty }.joined(separator: " · ") : tab.title
-                return Item(id: String(tab.id), title: title, subtitle: tab.directory, badge: tab.workspace,
-                            symbol: tab.program.contains("codex") || tab.program.contains("claude") ? "sparkle" : "terminal",
-                            workspace: tab.workspace, tab: tab)
-            }
+        if let cached = itemsCache, cached.page == page, cached.query == query {
+            return cached.items
         }
+        let base = page == .workspaces ? workspaceBaseItems : tabBaseItems
         let foldedQuery = folded(query)
-        let matches = all.filter { fuzzyMatch(foldedQuery, [$0.title, $0.subtitle, $0.badge].joined(separator: " ")) }
-        guard page == .workspaces else { return matches }
-        var create: [Item] = []
-        if let name = validNewName {
-            create = [Item(id: "create", title: "New session “\(name)”", subtitle: "Start in the current folder",
-                           badge: "new", symbol: "plus", workspace: name, tab: nil, create: true)]
+        let matches = foldedQuery.isEmpty
+            ? base.map(\.item)
+            : base.compactMap { fuzzyMatch(foldedQuery, $0.search) ? $0.item : nil }
+        let result: [Item]
+        if page == .workspaces {
+            var create: [Item] = []
+            if let name = validNewName {
+                create = [Item(id: "create", title: "New session “\(name)”", subtitle: "Start in the current folder",
+                               badge: "new", symbol: "plus", workspace: name, tab: nil, create: true)]
+            }
+            result = matches + folderItems(foldedQuery) + create
+        } else {
+            result = matches
         }
-        return matches + folderItems(foldedQuery) + create
+        itemsCache = (page, query, result)
+        return result
     }
 
     var previewLines: [String] {
         guard let row = selected else { return [] }
-        if let tab = row.tab { return tab.preview }
-        if row.create { return [] }
-        if !row.path.isEmpty {
+        if let cached = previewCache, cached.page == page, cached.id == row.id, cached.create == row.create {
+            return cached.lines
+        }
+        let lines: [String]
+        if let tab = row.tab {
+            lines = tab.preview
+        } else if row.create {
+            lines = []
+        } else if !row.path.isEmpty {
             let entries = (try? FileManager.default.contentsOfDirectory(atPath: row.path)) ?? []
-            return entries.filter { !$0.hasPrefix(".") }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            lines = entries.filter { !$0.hasPrefix(".") }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
                 .prefix(80).map { entry in
                     var isDirectory: ObjCBool = false
                     FileManager.default.fileExists(atPath: (row.path as NSString).appendingPathComponent(entry), isDirectory: &isDirectory)
                     return isDirectory.boolValue ? entry + "/" : entry
                 }
+        } else if row.saved {
+            lines = ["Saved session, not open.", "↩ restores it."]
+        } else {
+            lines = snapshot.tabs.filter { $0.workspace == row.workspace }.flatMap { tab in
+                let title = tab.title.isEmpty ? tab.appName : tab.title
+                return ["▸ \(title)  ·  \(tab.directory)"] + tab.preview.suffix(4).map { "    " + $0 } + [""]
+            }
         }
-        if row.saved { return ["Saved session, not open.", "↩ restores it."] }
-        return snapshot.tabs.filter { $0.workspace == row.workspace }.flatMap { tab in
-            let title = tab.title.isEmpty ? tab.appName : tab.title
-            return ["▸ \(title)  ·  \(tab.directory)"] + tab.preview.suffix(4).map { "    " + $0 } + [""]
-        }
+        previewCache = (page, row.id, row.create, lines)
+        return lines
     }
 
     var lastPreviewTop: Int { max(0, previewLines.count - 12) }
@@ -348,7 +392,7 @@ struct PanelContent: View {
                                 }
                             }
                         }.padding(.horizontal, 8)
-                    }.onChange(of: picker.selected?.id) { id in if let id { scroll.scrollTo(id) } }
+                    }.onChange(of: picker.selected?.id) { _, id in if let id { scroll.scrollTo(id) } }
                 }.padding(.vertical, 6)
                 if picker.showPreview {
                     Divider()
@@ -361,8 +405,8 @@ struct PanelContent: View {
                             }.font(.system(size: 11, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading)
                         }.padding(10).frame(height: 180)
                         .onAppear { scroll.scrollTo(picker.previewTop, anchor: .top) }
-                        .onChange(of: picker.previewTop) { top in scroll.scrollTo(top, anchor: .top) }
-                        .onChange(of: picker.selected?.id) { _ in scroll.scrollTo(picker.previewTop, anchor: .top) }
+                        .onChange(of: picker.previewTop) { _, top in scroll.scrollTo(top, anchor: .top) }
+                        .onChange(of: picker.selected?.id) { scroll.scrollTo(picker.previewTop, anchor: .top) }
                     }
                 }
             }
@@ -399,8 +443,8 @@ struct PanelContent: View {
         .background(.regularMaterial)
         .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false) }
         .onAppear { inputFocused = true }
-        .onChange(of: picker.searching) { active in if active { inputFocused = true } }
-        .onChange(of: picker.editing != nil) { _ in
+        .onChange(of: picker.searching) { _, active in if active { inputFocused = true } }
+        .onChange(of: picker.editing != nil) {
             DispatchQueue.main.async {
                 inputFocused = true
                 if picker.editing != nil {

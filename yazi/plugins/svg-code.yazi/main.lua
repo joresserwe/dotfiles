@@ -10,6 +10,24 @@ local function no_skip(job)
 	return { file = job.file, skip = 0, area = job.area, args = job.args or {} }
 end
 
+local function truncate_utf8(s, max_bytes)
+	if #s <= max_bytes then
+		return s
+	end
+	local cut = max_bytes
+	local next_b = s:byte(max_bytes + 1)
+	if next_b and next_b >= 128 and next_b < 192 then
+		while cut > 0 do
+			local b = s:byte(cut)
+			cut = cut - 1
+			if b < 128 or b >= 192 then
+				break
+			end
+		end
+	end
+	return s:sub(1, cut) .. "…"
+end
+
 function M:peek(job)
 	local start = os.clock()
 	local cache = ya.file_cache(no_skip(job))
@@ -47,7 +65,12 @@ function M:peek(job)
 				break
 			end
 			if total > job.skip then
-				local text = line:gsub("\r$", ""):gsub("\t", string.rep(" ", rt.preview.tab_size))
+				if #line > 4096 and not (#line == 4097 and line:byte(4097) == 13) then
+					line = truncate_utf8(line, 4096)
+				else
+					line = line:gsub("\r$", "")
+				end
+				local text = line:gsub("\t", string.rep(" ", rt.preview.tab_size))
 				lines[#lines + 1] = ui.Line(text)
 			end
 		end

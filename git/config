@@ -56,5 +56,11 @@
 [credential "https://gist.github.com"]
 	helper =
 	helper = !gh auth git-credential
+[feature]
+	manyFiles = true
+[fetch]
+	writeCommitGraph = true
+[gc]
+	writeCommitGraph = true
 [include]
 	path = config.local

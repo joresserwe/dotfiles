@@ -94,7 +94,7 @@ rules = [
 micro_workers    = 10
 macro_workers    = 10
 bizarre_retry    = 3
-image_alloc      = 536870912  # 512MB
+image_alloc      = 268435456  # 256MB
 image_bound      = [ 0, 0 ]
 suppress_preload = false
 

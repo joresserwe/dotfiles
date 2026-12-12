@@ -48,12 +48,31 @@ zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}' 'r:|[._-]=* r:|=*' 'l:
 if command -v carapace &>/dev/null; then
   export CARAPACE_BRIDGES='zsh,fish,bash,inshellisense'
   export CARAPACE_MATCH=CASE_INSENSITIVE
-  local _carapace_cache="$XDG_CACHE_HOME/carapace/init.zsh"
-  if [[ ! -f "$_carapace_cache" || "${commands[carapace]}" -nt "$_carapace_cache" ]]; then
-    mkdir -p "${_carapace_cache:h}"
-    carapace _carapace zsh > "$_carapace_cache"
+  if [[ ${functions[_main_complete]-} != 'builtin autoload -X'* ]] && (( $+functions[_main_complete] )); then
+    functions[__carapace_orig_main_complete]=$functions[_main_complete]
   fi
-  source "$_carapace_cache"
+  _main_complete() {
+    if (( $+functions[__carapace_orig_main_complete] )); then
+      functions[_main_complete]=$functions[__carapace_orig_main_complete]
+      unfunction __carapace_orig_main_complete
+    else
+      unfunction _main_complete
+      autoload -Uz _main_complete
+    fi
+    local _carapace_cache="$XDG_CACHE_HOME/carapace/init.zsh"
+    if [[ ! -f "$_carapace_cache" || "${commands[carapace]}" -nt "$_carapace_cache" ]]; then
+      mkdir -p "${_carapace_cache:h}"
+      if carapace _carapace zsh >| "$_carapace_cache.tmp.$$" </dev/null 2>/dev/null; then
+        mv -f "$_carapace_cache.tmp.$$" "$_carapace_cache"
+      else
+        rm -f "$_carapace_cache.tmp.$$"
+      fi
+    fi
+    [[ -r "$_carapace_cache" ]] && source "$_carapace_cache"
+    (( $+commands[trash] )) && compdef _files trash
+    (( $+compstate )) || return 0
+    _main_complete "$@"
+  }
 fi
 
 # trash has no native carapace spec, so carapace bridges it: every Tab spawns
@@ -73,12 +92,38 @@ if command -v zoxide &>/dev/null; then
 fi
 
 if command -v atuin &>/dev/null; then
-  local _atuin_cache="$XDG_CACHE_HOME/atuin/init.zsh"
-  if [[ ! -f "$_atuin_cache" || "${commands[atuin]}" -nt "$_atuin_cache" ]]; then
-    mkdir -p "${_atuin_cache:h}"
-    atuin init zsh --disable-ctrl-r --disable-up-arrow > "$_atuin_cache"
-  fi
-  source "$_atuin_cache"
+  () {
+    setopt local_options pipe_fail
+    local cache="$XDG_CACHE_HOME/atuin/init.zsh" hdr=""
+    [[ -r "$cache" ]] && IFS= read -r hdr < "$cache"
+    if [[ "$hdr" != "# atuin-filtered-v1" || "${commands[atuin]}" -nt "$cache" ]]; then
+      mkdir -p "${cache:h}"
+      if {
+        print -r -- "# atuin-filtered-v1"
+        atuin init zsh --disable-ctrl-r --disable-up-arrow |
+          sed -e 's/.*ATUIN_SESSION=.*atuin uuid.*/:/' -e 's/.*prepare-search-index.*/:/'
+      } >| "$cache.tmp.$$"; then
+        mv -f "$cache.tmp.$$" "$cache"
+      else
+        rm -f "$cache.tmp.$$"
+      fi
+    fi
+    if [[ -z "${ATUIN_SESSION:-}" || "${ATUIN_SHLVL:-}" != "$SHLVL" ]]; then
+      zmodload zsh/datetime 2>/dev/null
+      local ts=${EPOCHREALTIME:-0.0} ts_s ts_f
+      ts_s=${ts%.*}
+      ts_f=${(r:9::0:)${ts#*.}[1,9]}
+      printf -v ATUIN_SESSION '%012x7%03x%04x%04x%04x%04x' \
+        "$(( ts_s * 1000 + 10#${ts_f[1,3]} ))" \
+        "$(( (RANDOM ^ 10#${ts_f[4,9]}) & 0xfff ))" \
+        "$(( 0x8000 | (((RANDOM << 1) ^ $$) & 0x3fff) ))" \
+        "$(( ((RANDOM << 1) ^ RANDOM) & 0xffff ))" \
+        "$(( ((RANDOM << 1) ^ RANDOM) & 0xffff ))" \
+        "$(( ((RANDOM << 1) ^ RANDOM) & 0xffff ))"
+      export ATUIN_SESSION ATUIN_SHLVL=$SHLVL
+    fi
+  }
+  [[ -r "$XDG_CACHE_HOME/atuin/init.zsh" ]] && source "$XDG_CACHE_HOME/atuin/init.zsh"
   ZSH_AUTOSUGGEST_STRATEGY=(history)
 fi
 
@@ -88,11 +133,23 @@ fi
 [ -f "$XDG_CONFIG_HOME/zsh/.aliases" ] && . "$XDG_CONFIG_HOME/zsh/.aliases"
 
 if [[ "$OSTYPE" == darwin* && -n "${KITTY_WINDOW_ID:-}" && -z "${TMUX:-}" ]]; then
+  typeset -gi __kitty_git_was_empty=0
   __kitty_git_status_precmd() {
     setopt local_options no_monitor no_notify
-    local pwd_path="$PWD" tty_path="$TTY" json encoded=""
+    local pwd_path="$PWD" tty_path="$TTY" d="$PWD" json encoded=""
     printf '\033]1337;SetUserVar=IS_NVIM\007'
     [[ -n "$tty_path" && -w "$tty_path" ]] || return 0
+    while [[ -n "$d" && ! -e "$d/.git" ]]; do
+      d="${d%/*}"
+    done
+    if [[ -z "${GIT_DIR:-}" && ! -e "${d:-/}/.git" ]]; then
+      if (( ! __kitty_git_was_empty )); then
+        __kitty_git_was_empty=1
+        printf '\033]1337;SetUserVar=git_status=\007' > "$tty_path"
+      fi
+      return 0
+    fi
+    __kitty_git_was_empty=0
     (
       json="$(command gitmux -dbg -timeout 500ms "$pwd_path" 2>/dev/null)" || json=""
       if [[ -n "$json" ]]; then
