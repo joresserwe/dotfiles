@@ -128,28 +128,71 @@ if ! mkdir "$LOCK" 2>/dev/null; then
     # A previous run crashed and left a stale lock; take it over.
 fi
 printf '%s' $$ >"$LOCK/pid"
-
-chooser=$(mktemp)
-trap 'rm -f "$chooser"; rm -rf "$LOCK"' EXIT
+trap 'rm -rf "$LOCK"' EXIT
 
 # Remember the app showing the dialog (the frontmost app) and the title of its
 # focused window (the dialog itself; reactivating the app after the picker may
 # hand key status to a different window, so the dialog must be re-raised).
-front_pid='' front='' front_win=''
+front_pid='' has_dialog=0 front='' front_win=''
 if [ -n "$HELPER" ]; then
     IFS=$'\t' read -r front_pid front front_win < <("$HELPER" frontmost 2>>"$LOG") || true
 fi
 if [ -z "$front_pid" ]; then
-    IFS=$'\t' read -r front_pid front front_win < <(osascript -e '
+    IFS=$'\t' read -r front_pid has_dialog front front_win < <(osascript -e '
         tell application "System Events"
             set p to first application process whose frontmost is true
             set wname to ""
+            set hasDialog to 0
             try
-                set wname to name of value of attribute "AXFocusedWindow" of p
+                set hostWindow to value of attribute "AXFocusedWindow" of p
+                try
+                    set wname to name of hostWindow
+                end try
+                try
+                    if exists sheet 1 of hostWindow then set hasDialog to 1
+                end try
+                if hasDialog is 0 then
+                    try
+                        if (value of attribute "AXRole" of hostWindow) is "AXSheet" then set hasDialog to 1
+                    end try
+                end if
+                if hasDialog is 0 then
+                    try
+                        if (value of attribute "AXIdentifier" of hostWindow) is in {"open-panel", "save-panel"} then set hasDialog to 1
+                    end try
+                end if
             end try
-            return (unix id of p as text) & tab & (name of p) & tab & wname
+            return (unix id of p as text) & tab & (hasDialog as text) & tab & (name of p) & tab & wname
         end tell') || exit 1
+else
+    has_dialog=$(osascript -e '
+        on run argv
+            tell application "System Events"
+                tell process (item 1 of argv)
+                    try
+                        set hostWindow to value of attribute "AXFocusedWindow"
+                        try
+                            if exists sheet 1 of hostWindow then return 1
+                        end try
+                        try
+                            if (value of attribute "AXRole" of hostWindow) is "AXSheet" then return 1
+                        end try
+                        try
+                            if (value of attribute "AXIdentifier" of hostWindow) is in {"open-panel", "save-panel"} then return 1
+                        end try
+                    end try
+                end tell
+            end tell
+            return 0
+        end run' "$front" 2>>"$LOG" || echo 0)
 fi
+
+if [ "$has_dialog" != 1 ]; then
+    exit 0
+fi
+
+chooser=$(mktemp)
+trap 'rm -f "$chooser"; rm -rf "$LOCK"' EXIT
 
 # Open yazi in a terminal window and wait until it closes.
 run_picker "$YAZI" "$start_dir" --chooser-file "$chooser"
