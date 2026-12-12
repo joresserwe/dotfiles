@@ -557,6 +557,7 @@ rm -f "$HOME/.local/bin/bw-type"
 create_link "$DOTFILES_PATH/bin/secret-type" "$HOME/.local/bin/secret-type"
 create_link "$DOTFILES_PATH/bin/agent-mail" "$HOME/.local/bin/agent-mail"
 create_link "$DOTFILES_PATH/bin/term-mcp" "$HOME/.local/bin/term-mcp"
+create_link "$DOTFILES_PATH/bin/hangul-pty" "$HOME/.local/bin/hangul-pty"
 if app_enabled codex; then
 	create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
 fi

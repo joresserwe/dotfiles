@@ -106,6 +106,42 @@ else
   unfunction agy 2>/dev/null || true
 fi
 
+_hangul_pty_run() {
+  local bin="$1"
+  shift
+  if [[ -t 0 && -t 1 && -z "${HANGUL_PTY_DISABLE:-}" ]] \
+    && whence -p hangul-pty >/dev/null 2>&1; then
+    local interactive=1 arg
+    for arg in "$@"; do
+      case "$arg" in
+        -h|--help|-v|-V|--version|-p|--print) interactive=0; break ;;
+      esac
+    done
+    case "${1:-}" in
+      exec|mcp|update|install|uninstall|doctor|auth|login|logout|cloud|apply|completion|features|debug|sandbox|app-server|mcp-server|responses-api-proxy)
+        interactive=0
+        ;;
+    esac
+    if (( interactive )); then
+      hangul-pty "$bin" "$@"
+      return $?
+    fi
+  fi
+  command "$bin" "$@"
+}
+
+if whence -p claude >/dev/null 2>&1; then
+  claude() { _hangul_pty_run claude "$@"; }
+else
+  unfunction claude 2>/dev/null || true
+fi
+
+if whence -p codex >/dev/null 2>&1; then
+  codex() { _hangul_pty_run codex "$@"; }
+else
+  unfunction codex 2>/dev/null || true
+fi
+
 # bottom — btm sees only WSL-side processes; btmw runs the Windows build
 # via interop to monitor Windows processes (Task Manager replacement)
 case "$OSTYPE" in

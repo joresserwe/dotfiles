@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""PTY input proxy that separates Backspace and composed UTF-8 bursts.
+
+Mobile remote clients (e.g. RustDesk) and iOS SSH apps send Hangul composition
+updates as Backspace (0x7f/0x08) immediately followed by UTF-8 bytes in the
+same read chunk or within a few milliseconds. Splitting those transitions with
+a short non-blocking gap prevents Claude Code from dropping the UTF-8 bytes
+bundled with 0x7f and prevents Codex's PasteBurst detector from reordering
+Backspace against buffered syllables.
+"""
+
+from __future__ import annotations
+
+import collections
+import errno
+import fcntl
+import os
+import pty
+import select
+import signal
+import sys
+import termios
+import time
+import tty
+
+PASTE_START = b"\x1b[200~"
+PASTE_END = b"\x1b[201~"
+DEFAULT_DELAY_MS = 20.0
+UTF8_FLUSH_TIMEOUT_S = 0.05
+
+
+def _utf8_char_len(first_byte: int) -> int:
+    if 0xC2 <= first_byte <= 0xDF:
+        return 2
+    if 0xE0 <= first_byte <= 0xEF:
+        return 3
+    if 0xF0 <= first_byte <= 0xF4:
+        return 4
+    return 0
+
+
+def _trailing_prefix_len(data: bytes, marker: bytes) -> int:
+    max_len = min(len(data), len(marker) - 1)
+    for size in range(max_len, 0, -1):
+        if data.endswith(marker[:size]):
+            return size
+    return 0
+
+
+def _scan_escape(buf: bytes, start: int) -> int:
+    n = len(buf)
+    if start + 1 >= n:
+        return n
+    nxt = buf[start + 1]
+    if nxt == ord("["):
+        j = start + 2
+        while j < n:
+            if 0x40 <= buf[j] <= 0x7E:
+                return j + 1
+            j += 1
+        return n
+    if nxt == ord("]"):
+        j = start + 2
+        while j < n:
+            if buf[j] == 0x07:
+                return j + 1
+            if buf[j] == 0x1B and j + 1 < n and buf[j + 1] == ord("\\"):
+                return j + 2
+            j += 1
+        return n
+    if nxt == ord("O"):
+        return min(start + 3, n)
+    if nxt >= 0x80:
+        ulen = _utf8_char_len(nxt)
+        if ulen and start + 1 + ulen <= n:
+            return start + 1 + ulen
+    return start + 2
+
+
+def tokenize_input(
+    data: bytes, pending: bytes, in_paste: bool
+) -> tuple[list[tuple[bytes, str]], bytes, bool]:
+    buf = pending + data
+    tokens: list[tuple[bytes, str]] = []
+    new_pending = b""
+    i = 0
+    n = len(buf)
+
+    while i < n:
+        if in_paste:
+            end_pos = buf.find(PASTE_END, i)
+            if end_pos != -1:
+                tokens.append((buf[i : end_pos + len(PASTE_END)], "paste"))
+                i = end_pos + len(PASTE_END)
+                in_paste = False
+                continue
+            keep = _trailing_prefix_len(buf[i:], PASTE_END)
+            if n - keep > i:
+                tokens.append((buf[i : n - keep], "paste"))
+            if keep:
+                new_pending = buf[n - keep :]
+            break
+
+        b = buf[i]
+        if b == 0x1B:
+            if buf.startswith(PASTE_START, i):
+                tokens.append((PASTE_START, "paste"))
+                i += len(PASTE_START)
+                in_paste = True
+                continue
+            if (
+                n - i >= 2
+                and i + len(PASTE_START) > n
+                and PASTE_START.startswith(buf[i:])
+            ):
+                new_pending = buf[i:]
+                break
+            end = _scan_escape(buf, i)
+            tokens.append((buf[i:end], "esc"))
+            i = end
+            continue
+
+        if b in (0x7F, 0x08):
+            tokens.append((buf[i : i + 1], "bs"))
+            i += 1
+            continue
+
+        if b >= 0x80:
+            ulen = _utf8_char_len(b)
+            if ulen == 0:
+                tokens.append((buf[i : i + 1], "other"))
+                i += 1
+                continue
+            if i + ulen > n:
+                new_pending = buf[i:]
+                break
+            chunk = buf[i : i + ulen]
+            if all((c & 0xC0) == 0x80 for c in chunk[1:]):
+                tokens.append((chunk, "non_ascii"))
+                i += ulen
+            else:
+                tokens.append((buf[i : i + 1], "other"))
+                i += 1
+            continue
+
+        j = i + 1
+        while j < n and buf[j] not in (0x1B, 0x7F, 0x08) and buf[j] < 0x80:
+            j += 1
+        tokens.append((buf[i:j], "ascii"))
+        i = j
+
+    return tokens, new_pending, in_paste
+
+
+class InputPacer:
+    def __init__(self, delay_s: float) -> None:
+        self.delay_s = max(0.0, delay_s)
+        self.queue: collections.deque[tuple[float, bytes]] = collections.deque()
+        self.last_due = 0.0
+        self.last_kind = ""
+        self.in_ime_burst = False
+
+    def enqueue(self, tokens: list[tuple[bytes, str]], now: float) -> None:
+        if self.delay_s > 0.0 and now - self.last_due > self.delay_s * 2.0:
+            self.in_ime_burst = False
+
+        for payload, kind in tokens:
+            need_gap = False
+            if self.delay_s > 0.0 and self.last_due > 0.0:
+                if (self.last_kind == "bs" and kind == "non_ascii") or (
+                    self.last_kind == "non_ascii" and kind == "bs"
+                ):
+                    need_gap = True
+                    self.in_ime_burst = True
+                elif (
+                    self.in_ime_burst
+                    and kind == "non_ascii"
+                    and self.last_kind == "non_ascii"
+                ):
+                    need_gap = True
+                elif kind not in ("bs", "non_ascii"):
+                    self.in_ime_burst = False
+            elif kind not in ("bs", "non_ascii"):
+                self.in_ime_burst = False
+
+            if need_gap:
+                due = max(now, self.last_due + self.delay_s)
+            elif self.queue:
+                due = max(now, self.last_due)
+            else:
+                due = now
+
+            self.queue.append((due, payload))
+            self.last_due = due
+            self.last_kind = kind
+
+    def pop_ready(self, now: float) -> list[bytes]:
+        ready: list[bytes] = []
+        while self.queue and self.queue[0][0] <= now:
+            _, payload = self.queue.popleft()
+            ready.append(payload)
+        return ready
+
+    def next_timeout(self, now: float) -> float | None:
+        if not self.queue:
+            return None
+        return max(0.0, self.queue[0][0] - now)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except InterruptedError:
+            continue
+        if written <= 0:
+            break
+        view = view[written:]
+
+
+def _copy_winsize(src_fd: int, dst_fd: int) -> None:
+    try:
+        winsize = fcntl.ioctl(src_fd, termios.TIOCGWINSZ, b"\x00" * 8)
+        fcntl.ioctl(dst_fd, termios.TIOCSWINSZ, winsize)
+    except OSError:
+        pass
+
+
+def _parse_delay_s() -> float:
+    raw = os.environ.get("HANGUL_PTY_DELAY_MS", "")
+    if not raw:
+        return DEFAULT_DELAY_MS / 1000.0
+    try:
+        return max(0.0, float(raw) / 1000.0)
+    except ValueError:
+        return DEFAULT_DELAY_MS / 1000.0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        sys.stderr.write("usage: hangul-pty <command> [args...]\n")
+        return 2
+
+    cmd = argv[1:]
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+
+    if (
+        os.environ.get("HANGUL_PTY_DISABLE") == "1"
+        or not os.isatty(stdin_fd)
+        or not os.isatty(stdout_fd)
+    ):
+        os.execvp(cmd[0], cmd)
+
+    delay_s = _parse_delay_s()
+    orig_attrs = termios.tcgetattr(stdin_fd)
+    pid, master_fd = pty.fork()
+    if pid == 0:
+        os.execvp(cmd[0], cmd)
+
+    _copy_winsize(stdin_fd, master_fd)
+    winch_pending = False
+
+    def _on_winch(_signum: int, _frame: object) -> None:
+        nonlocal winch_pending
+        winch_pending = True
+
+    def _forward_sig(signum: int, _frame: object) -> None:
+        try:
+            os.kill(pid, signum)
+        except ProcessLookupError:
+            pass
+
+    signal.signal(signal.SIGWINCH, _on_winch)
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(sig, _forward_sig)
+
+    pacer = InputPacer(delay_s)
+    pending = b""
+    pending_since = 0.0
+    in_paste = False
+    stdin_open = True
+
+    try:
+        tty.setraw(stdin_fd)
+        while True:
+            if winch_pending:
+                winch_pending = False
+                _copy_winsize(stdin_fd, master_fd)
+                try:
+                    os.kill(pid, signal.SIGWINCH)
+                except ProcessLookupError:
+                    pass
+
+            now = time.monotonic()
+            if pending and now - pending_since >= UTF8_FLUSH_TIMEOUT_S:
+                pacer.enqueue([(pending, "other")], now)
+                pending = b""
+
+            for payload in pacer.pop_ready(now):
+                try:
+                    _write_all(master_fd, payload)
+                except OSError:
+                    break
+
+            timeouts: list[float] = []
+            q_timeout = pacer.next_timeout(now)
+            if q_timeout is not None:
+                timeouts.append(q_timeout)
+            if pending:
+                timeouts.append(max(0.0, UTF8_FLUSH_TIMEOUT_S - (now - pending_since)))
+            timeout = min(timeouts) if timeouts else None
+
+            rfds = [master_fd]
+            if stdin_open:
+                rfds.append(stdin_fd)
+
+            try:
+                readable, _, _ = select.select(rfds, [], [], timeout)
+            except InterruptedError:
+                continue
+
+            if master_fd in readable:
+                try:
+                    out = os.read(master_fd, 65536)
+                except OSError as exc:
+                    # Linux PTY master raises EIO once the slave side closes.
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not out:
+                    break
+                _write_all(stdout_fd, out)
+
+            if stdin_fd in readable:
+                try:
+                    inp = os.read(stdin_fd, 4096)
+                except OSError:
+                    stdin_open = False
+                    continue
+                if not inp:
+                    stdin_open = False
+                    continue
+                now = time.monotonic()
+                tokens, pending, in_paste = tokenize_input(inp, pending, in_paste)
+                if pending and pending_since == 0.0:
+                    pending_since = now
+                elif not pending:
+                    pending_since = 0.0
+                if tokens:
+                    pacer.enqueue(tokens, now)
+                    for payload in pacer.pop_ready(now):
+                        try:
+                            _write_all(master_fd, payload)
+                        except OSError:
+                            break
+    finally:
+        try:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, orig_attrs)
+        except OSError:
+            pass
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+
+    _, status = os.waitpid(pid, 0)
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

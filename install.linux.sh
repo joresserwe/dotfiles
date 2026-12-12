@@ -414,6 +414,7 @@ create_link "$DOTFILES_PATH/bin/trust-proxy-ca" "$HOME/.local/bin/trust-proxy-ca
 create_link "$DOTFILES_PATH/bin/tmux-rebuild-patched" "$HOME/.local/bin/tmux-rebuild-patched"
 create_link "$DOTFILES_PATH/bin/agent-mail" "$HOME/.local/bin/agent-mail"
 create_link "$DOTFILES_PATH/bin/term-mcp" "$HOME/.local/bin/term-mcp"
+create_link "$DOTFILES_PATH/bin/hangul-pty" "$HOME/.local/bin/hangul-pty"
 if app_enabled codex; then
   create_link "$DOTFILES_PATH/bin/codex-task" "$HOME/.local/bin/codex-task"
 fi
