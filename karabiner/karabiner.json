@@ -2285,7 +2285,7 @@
                                 },
                                 "to": [
                                     {
-                                        "shell_command": "open -a kitty"
+                                        "shell_command": "/usr/bin/open -b net.kovidgoyal.kitty"
                                     }
                                 ],
                                 "type": "basic"

@@ -33,8 +33,25 @@ func run(_ path: String, _ arguments: [String]) -> String? {
     return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+let aerospaceBinary = ["/opt/homebrew/bin/aerospace", "/usr/local/bin/aerospace"]
+    .first { FileManager.default.isExecutableFile(atPath: $0) }
+
 @discardableResult
-func aerospace(_ arguments: String...) -> String? { run("/usr/bin/env", ["aerospace"] + arguments) }
+func aerospace(_ arguments: String...) -> String? {
+    if let aerospaceBinary { return run(aerospaceBinary, arguments) }
+    return run("/usr/bin/env", ["aerospace"] + arguments)
+}
+
+func parseSnapshot(_ raw: String) -> (focused: String, listing: String) {
+    if raw.hasPrefix("---") {
+        let rest = String(raw.dropFirst(3)).drop { $0 == "\n" }
+        return ("", String(rest))
+    }
+    guard let range = raw.range(of: "\n---") else { return ("", "") }
+    let head = raw[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+    let tail = raw[range.upperBound...].drop { $0 == "\n" }
+    return (head == "NONE" ? "" : head, String(tail))
+}
 
 func sessionName(_ title: String) -> String {
     let session = title.components(separatedBy: " - Remote Desktop")[0]
@@ -168,9 +185,10 @@ final class Picker {
     var opened = 0
 
     func open() -> Bool {
-        entries = sessionEntries(aerospace("list-windows", "--all", "--format", "%{window-id}|%{app-bundle-id}|%{window-title}") ?? "")
+        let snapshot = aerospace("eval", "list-windows --focused --format %{window-id} || echo -- NONE; echo -- ---; list-windows --all --format '%{window-id}|%{app-bundle-id}|%{window-title}'") ?? ""
+        let (focused, listing) = parseSnapshot(snapshot)
+        entries = sessionEntries(listing)
         guard entries.count > 1 else { return false }
-        let focused = aerospace("list-windows", "--focused", "--format", "%{window-id}") ?? ""
         current = entries.firstIndex { $0.window == focused } ?? 0
         selected = current
         if current == 0 {
@@ -228,15 +246,20 @@ final class Picker {
 
     func focus(_ target: Entry) {
         if let window = target.window {
-            aerospace("focus", "--window-id", window)
-        } else if current != 0 {
-            aerospace("focus-back-and-forth")
-            let focused = aerospace("list-windows", "--focused", "--format", "%{window-id}")
-            if entries.contains(where: { $0.window != nil && $0.window == focused }),
-               let local = try? String(contentsOfFile: statePath, encoding: .utf8) {
-                aerospace("focus", "--window-id", local)
+            if aerospace("eval", "focus --window-id \(window); move-mouse window-lazy-center") == nil {
+                aerospace("move-mouse", "window-lazy-center")
             }
-        } else {
+            return
+        }
+        guard current != 0 else { return }
+        let raw = aerospace("eval", "focus-back-and-forth; list-windows --focused --format %{window-id} || echo -- NONE")
+        let focused = raw == "NONE" ? nil : raw
+        if entries.contains(where: { $0.window != nil && $0.window == focused }),
+           let local = (try? String(contentsOfFile: statePath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !local.isEmpty {
+            if aerospace("eval", "focus --window-id \(local); move-mouse window-lazy-center") == nil {
+                aerospace("move-mouse", "window-lazy-center")
+            }
             return
         }
         aerospace("move-mouse", "window-lazy-center")

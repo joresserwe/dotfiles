@@ -27,15 +27,26 @@ func focusedID() -> CGWindowID? {
     return windowID(focused)
 }
 
+let aerospaceBinary = ["/opt/homebrew/bin/aerospace", "/usr/local/bin/aerospace"]
+    .first { FileManager.default.isExecutableFile(atPath: $0) }
+
 func aerospace(_ args: String...) -> String? {
     let process = Process()
     let output = Pipe()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    process.arguments = ["aerospace"] + args
+    let exited = DispatchSemaphore(value: 0)
+    if let aerospaceBinary {
+        process.executableURL = URL(fileURLWithPath: aerospaceBinary)
+        process.arguments = args
+    } else {
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["aerospace"] + args
+    }
     process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    process.terminationHandler = { _ in exited.signal() }
     guard (try? process.run()) != nil else { return nil }
     let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
+    exited.wait()
     return process.terminationStatus == 0 ? String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) : nil
 }
 
@@ -56,9 +67,8 @@ struct FocusableWindow {
     }
 }
 
-func extraWindows(excluding managed: Set<CGWindowID>) -> [FocusableWindow] {
-    guard let monitor = aerospace("list-monitors", "--focused", "--format", "%{monitor-appkit-nsscreen-screens-id}"),
-          let index = Int(monitor), index > 0,
+func extraWindows(excluding managed: Set<CGWindowID>, monitorIndex: Int?) -> [FocusableWindow] {
+    guard let index = monitorIndex, index > 0,
           let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
     else { return [] }
     let screens = NSScreen.screens.compactMap { screen -> CGRect? in
@@ -96,8 +106,7 @@ func extraWindows(excluding managed: Set<CGWindowID>) -> [FocusableWindow] {
 }
 
 func focusManagedEdge(_ index: Int) -> Bool {
-    guard aerospace("focus", "--dfs-index", String(index)) != nil,
-          let row = aerospace("list-windows", "--focused", "--format", "%{window-id} %{app-pid}") else { return false }
+    guard let row = aerospace("eval", "focus --dfs-index \(index); list-windows --focused --format '%{window-id} %{app-pid}'") else { return false }
     let fields = row.split(separator: " ")
     guard fields.count == 2, let id = CGWindowID(fields[0]), let pid = pid_t(fields[1]) else { return false }
     if focusedID() == id { return true }
@@ -113,21 +122,26 @@ guard lock >= 0, flock(lock, LOCK_EX) == 0 else { exit(1) }
 let relative = "dfs-" + direction
 guard AXIsProcessTrusted() else { exit(aerospace("focus", "--wrap-around", relative) == nil ? 1 : 0) }
 let current = focusedID()
-let records = aerospace("list-windows", "--all", "--format", "%{window-id} %{workspace-is-focused}") ?? ""
+let snapshot = aerospace("eval", "list-monitors --focused --format %{monitor-appkit-nsscreen-screens-id}; echo -- ---; list-windows --all --format '%{window-id} %{workspace-is-focused}'") ?? ""
+let parts = snapshot.components(separatedBy: "\n---")
+let monitorIndex = Int(parts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+let records = parts.count > 1 ? parts[1] : ""
 var managed = Set<CGWindowID>()
-var workspaceCount = 0
+var focusedManaged = Set<CGWindowID>()
 for line in records.split(separator: "\n") {
     let fields = line.split(separator: " ")
     guard fields.count == 2, let id = CGWindowID(fields[0]) else { continue }
     managed.insert(id)
-    if fields[1] == "true" { workspaceCount += 1 }
+    if fields[1] == "true" { focusedManaged.insert(id) }
 }
+let workspaceCount = focusedManaged.count
 
 if let current, managed.contains(current),
+   !(workspaceCount == 1 && focusedManaged.contains(current)),
    aerospace("focus", "--boundaries-action", "fail", relative) != nil { exit(0) }
 
 let forward = direction == "next"
-let extras = extraWindows(excluding: managed)
+let extras = extraWindows(excluding: managed, monitorIndex: monitorIndex)
 let ordered = forward ? extras : Array(extras.reversed())
 let start = ordered.firstIndex { $0.id == current }.map { $0 + 1 } ?? 0
 for window in ordered.dropFirst(start) where window.focus() { exit(0) }

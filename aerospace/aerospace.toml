@@ -141,11 +141,11 @@ alt-c = []
 alt-e = []
 alt-g = []
 alt-i = []
-alt-n = 'exec-and-forget "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/workspace-cycle.sh" next'
-alt-o = 'exec-and-forget "$HOME/.local/bin/yazi-pick"'
-alt-p = 'exec-and-forget "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/workspace-cycle.sh" prev'
-ctrl-left = 'exec-and-forget "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/workspace-cycle.sh" prev'
-ctrl-right = 'exec-and-forget "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/workspace-cycle.sh" next'
+alt-n = 'exec-and-forget exec "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/workspace-cycle.sh" next'
+alt-o = 'exec-and-forget exec "$HOME/.local/bin/yazi-pick"'
+alt-p = 'exec-and-forget exec "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/workspace-cycle.sh" prev'
+ctrl-left = 'exec-and-forget exec "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/workspace-cycle.sh" prev'
+ctrl-right = 'exec-and-forget exec "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/workspace-cycle.sh" next'
 alt-q = []
 alt-r = []
 alt-s = []
@@ -178,7 +178,7 @@ alt-shift-x = []
 alt-shift-y = []
 # Restore the most recently minimized window (pairs with alt-shift-m below;
 # mirrors Windows f13+shift+z).
-alt-shift-z = 'exec-and-forget "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/restore-min.sh"'
+alt-shift-z = 'exec-and-forget exec "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/restore-min.sh"'
 alt-tab = []
 alt-shift-tab = []
 alt-slash = []
@@ -206,8 +206,8 @@ alt-f = 'exec-and-forget open -a "$(aerospace list-windows --workspace focused -
 alt-z = 'workspace-back-and-forth'
 
 # Focus prev/next window in display (alt-u / alt-d)
-alt-u = 'exec-and-forget "$HOME/.local/bin/aerospace-cycle" prev'
-alt-d = 'exec-and-forget "$HOME/.local/bin/aerospace-cycle" next'
+alt-u = 'exec-and-forget exec "$HOME/.local/bin/aerospace-cycle" prev'
+alt-d = 'exec-and-forget exec "$HOME/.local/bin/aerospace-cycle" next'
 
 # Float / unfloat window (alt-space)
 alt-space = 'layout floating tiling'
@@ -216,7 +216,7 @@ alt-space = 'layout floating tiling'
 alt-m = 'fullscreen'
 # Minimize the focused window onto a restore stack (alt-shift-z pops it;
 # mirrors Windows f13+shift+m). UNTESTED on a real mac yet.
-alt-shift-m = 'exec-and-forget "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/minimize.sh"'
+alt-shift-m = 'exec-and-forget exec "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/minimize.sh"'
 
 alt-shift-s = 'exec-and-forget open macshot://capture'
 alt-shift-t = 'layout tiles horizontal vertical'
@@ -242,12 +242,12 @@ alt-shift-3 = 'move-node-to-workspace --focus-follows-window 3'
 alt-shift-4 = 'move-node-to-workspace --focus-follows-window 4'
 
 # Move window to prev/next workspace
-alt-shift-p = 'exec-and-forget "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/workspace-cycle.sh" prev move'
-alt-shift-n = 'exec-and-forget "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/workspace-cycle.sh" next move'
+alt-shift-p = 'exec-and-forget exec "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/workspace-cycle.sh" prev move'
+alt-shift-n = 'exec-and-forget exec "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/workspace-cycle.sh" next move'
 
 # Switch layout (workspace-wide)
-ctrl-alt-cmd-b = 'exec-and-forget aerospace list-windows --workspace focused --format "%{window-id}" | while read id; do aerospace layout --window-id "$id" tiling; aerospace layout --window-id "$id" tiles horizontal; done'
-ctrl-alt-cmd-s = 'exec-and-forget aerospace list-windows --workspace focused --format "%{window-id}" | while read id; do aerospace layout --window-id "$id" tiling; aerospace layout --window-id "$id" accordion horizontal; done'
+ctrl-alt-cmd-b = 'exec-and-forget cmds=""; for id in $(aerospace list-windows --workspace focused --format "%{window-id}"); do cmds="${cmds:+$cmds; }layout --window-id $id tiling; layout --window-id $id tiles horizontal"; done; [ -n "$cmds" ] && exec aerospace eval "$cmds"'
+ctrl-alt-cmd-s = 'exec-and-forget cmds=""; for id in $(aerospace list-windows --workspace focused --format "%{window-id}"); do cmds="${cmds:+$cmds; }layout --window-id $id tiling; layout --window-id $id accordion horizontal"; done; [ -n "$cmds" ] && exec aerospace eval "$cmds"'
 
 # Quick resize (ctrl+alt + / -)
 ctrl-alt-equal = 'resize smart +25'
@@ -267,7 +267,7 @@ ctrl-alt-cmd-7 = 'summon-workspace 7'
 ctrl-alt-cmd-8 = 'summon-workspace 8'
 # summon-workspace only accepts a workspace name (prev/next unsupported)
 
-ctrl-alt-cmd-v = 'exec-and-forget "$HOME/.local/bin/secret-type"'
+ctrl-alt-cmd-v = 'exec-and-forget exec "$HOME/.local/bin/secret-type"'
 
 # Enter modes
 ctrl-alt-cmd-r = ['mode resize', 'exec-and-forget borders "active_color=gradient(top_left=0xffFF1493,bottom_right=0xffFF6B6B)"']
@@ -280,16 +280,16 @@ ctrl-alt-cmd-m = ['mode move', 'exec-and-forget borders "active_color=gradient(t
 [mode.resize.binding]
 
 # Resize in direction (floating: osascript, tiling: aerospace resize)
-h = 'exec-and-forget if [ "$(aerospace list-windows --focused --format "%{window-layout}")" = "floating" ]; then osascript -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {x,y} to position of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {w,h} to size of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set position of window 1 to {x-40,y}" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set size of window 1 to {w+40,h}"; else aerospace resize width -40; fi'
-j = 'exec-and-forget if [ "$(aerospace list-windows --focused --format "%{window-layout}")" = "floating" ]; then osascript -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {w,h} to size of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set size of window 1 to {w,h+40}"; else aerospace resize height +40; fi'
-k = 'exec-and-forget if [ "$(aerospace list-windows --focused --format "%{window-layout}")" = "floating" ]; then osascript -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {x,y} to position of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {w,h} to size of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set position of window 1 to {x,y-40}" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set size of window 1 to {w,h+40}"; else aerospace resize height -40; fi'
-l = 'exec-and-forget if [ "$(aerospace list-windows --focused --format "%{window-layout}")" = "floating" ]; then osascript -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {w,h} to size of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set size of window 1 to {w+40,h}"; else aerospace resize width +40; fi'
+h = 'exec-and-forget err="$(aerospace resize width -40 2>&1)" || case "$err" in *floating*) exec osascript -e "tell application \"System Events\" to tell window 1 of (first process whose frontmost is true)" -e "set {x,y} to position" -e "set {w,h} to size" -e "set position to {x-40,y}" -e "set size to {w+40,h}" -e "end tell" ;; esac'
+j = 'exec-and-forget err="$(aerospace resize height +40 2>&1)" || case "$err" in *floating*) exec osascript -e "tell application \"System Events\" to tell window 1 of (first process whose frontmost is true)" -e "set {w,h} to size" -e "set size to {w,h+40}" -e "end tell" ;; esac'
+k = 'exec-and-forget err="$(aerospace resize height -40 2>&1)" || case "$err" in *floating*) exec osascript -e "tell application \"System Events\" to tell window 1 of (first process whose frontmost is true)" -e "set {x,y} to position" -e "set {w,h} to size" -e "set position to {x,y-40}" -e "set size to {w,h+40}" -e "end tell" ;; esac'
+l = 'exec-and-forget err="$(aerospace resize width +40 2>&1)" || case "$err" in *floating*) exec osascript -e "tell application \"System Events\" to tell window 1 of (first process whose frontmost is true)" -e "set {w,h} to size" -e "set size to {w+40,h}" -e "end tell" ;; esac'
 
 # Reverse resize (shift)
-shift-h = 'exec-and-forget if [ "$(aerospace list-windows --focused --format "%{window-layout}")" = "floating" ]; then osascript -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {x,y} to position of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {w,h} to size of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set position of window 1 to {x+40,y}" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set size of window 1 to {w-40,h}"; else aerospace resize width +40; fi'
-shift-j = 'exec-and-forget if [ "$(aerospace list-windows --focused --format "%{window-layout}")" = "floating" ]; then osascript -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {w,h} to size of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set size of window 1 to {w,h-40}"; else aerospace resize height -40; fi'
-shift-k = 'exec-and-forget if [ "$(aerospace list-windows --focused --format "%{window-layout}")" = "floating" ]; then osascript -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {x,y} to position of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {w,h} to size of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set position of window 1 to {x,y+40}" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set size of window 1 to {w,h-40}"; else aerospace resize height +40; fi'
-shift-l = 'exec-and-forget if [ "$(aerospace list-windows --focused --format "%{window-layout}")" = "floating" ]; then osascript -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {w,h} to size of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set size of window 1 to {w-40,h}"; else aerospace resize width -40; fi'
+shift-h = 'exec-and-forget err="$(aerospace resize width +40 2>&1)" || case "$err" in *floating*) exec osascript -e "tell application \"System Events\" to tell window 1 of (first process whose frontmost is true)" -e "set {x,y} to position" -e "set {w,h} to size" -e "set position to {x+40,y}" -e "set size to {w-40,h}" -e "end tell" ;; esac'
+shift-j = 'exec-and-forget err="$(aerospace resize height -40 2>&1)" || case "$err" in *floating*) exec osascript -e "tell application \"System Events\" to tell window 1 of (first process whose frontmost is true)" -e "set {w,h} to size" -e "set size to {w,h-40}" -e "end tell" ;; esac'
+shift-k = 'exec-and-forget err="$(aerospace resize height +40 2>&1)" || case "$err" in *floating*) exec osascript -e "tell application \"System Events\" to tell window 1 of (first process whose frontmost is true)" -e "set {x,y} to position" -e "set {w,h} to size" -e "set position to {x,y+40}" -e "set size to {w,h-40}" -e "end tell" ;; esac'
+shift-l = 'exec-and-forget err="$(aerospace resize width -40 2>&1)" || case "$err" in *floating*) exec osascript -e "tell application \"System Events\" to tell window 1 of (first process whose frontmost is true)" -e "set {w,h} to size" -e "set size to {w-40,h}" -e "end tell" ;; esac'
 
 # Balance
 e = 'balance-sizes'
@@ -320,10 +320,10 @@ ctrl-alt-cmd-r = ['mode main', 'exec-and-forget borders "active_color=gradient(t
 [mode.move.binding]
 
 # Move window (floating: osascript position, tiling: aerospace move)
-h = 'exec-and-forget if [ "$(aerospace list-windows --focused --format "%{window-layout}")" = "floating" ]; then osascript -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {x,y} to position of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set position of window 1 to {x-40,y}"; else aerospace move left; fi'
-j = 'exec-and-forget if [ "$(aerospace list-windows --focused --format "%{window-layout}")" = "floating" ]; then osascript -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {x,y} to position of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set position of window 1 to {x,y+40}"; else aerospace move down; fi'
-k = 'exec-and-forget if [ "$(aerospace list-windows --focused --format "%{window-layout}")" = "floating" ]; then osascript -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {x,y} to position of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set position of window 1 to {x,y-40}"; else aerospace move up; fi'
-l = 'exec-and-forget if [ "$(aerospace list-windows --focused --format "%{window-layout}")" = "floating" ]; then osascript -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set {x,y} to position of window 1" -e "tell application \"System Events\" to tell (first process whose frontmost is true) to set position of window 1 to {x+40,y}"; else aerospace move right; fi'
+h = 'exec-and-forget err="$(aerospace move left 2>&1)" || case "$err" in *floating*) exec osascript -e "tell application \"System Events\" to tell window 1 of (first process whose frontmost is true)" -e "set {x,y} to position" -e "set position to {x-40,y}" -e "end tell" ;; esac'
+j = 'exec-and-forget err="$(aerospace move down 2>&1)" || case "$err" in *floating*) exec osascript -e "tell application \"System Events\" to tell window 1 of (first process whose frontmost is true)" -e "set {x,y} to position" -e "set position to {x,y+40}" -e "end tell" ;; esac'
+k = 'exec-and-forget err="$(aerospace move up 2>&1)" || case "$err" in *floating*) exec osascript -e "tell application \"System Events\" to tell window 1 of (first process whose frontmost is true)" -e "set {x,y} to position" -e "set position to {x,y-40}" -e "end tell" ;; esac'
+l = 'exec-and-forget err="$(aerospace move right 2>&1)" || case "$err" in *floating*) exec osascript -e "tell application \"System Events\" to tell window 1 of (first process whose frontmost is true)" -e "set {x,y} to position" -e "set position to {x+40,y}" -e "end tell" ;; esac'
 
 # Exit
 esc = ['mode main', 'exec-and-forget borders "active_color=gradient(top_left=0xff8B5CF6,bottom_right=0xff06B6D4)"']

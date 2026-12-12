@@ -1,11 +1,51 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Usage: workspace-cycle.sh next|prev [move]
+set -f
 dir="$1"
-monitors="$(aerospace list-monitors --count)"
+mode="$2"
+aero=/opt/homebrew/bin/aerospace
+[ -x "$aero" ] || aero=aerospace
+
+out="$("$aero" eval 'list-monitors --count; list-workspaces --monitor focused --format "%{workspace} %{workspace-is-focused}"')" || exit 1
+set -- $out
+monitors="$1"
+shift || exit 1
 limit=$(( monitors * 4 > 8 ? monitors * 4 : 8 ))
-list="$(aerospace list-workspaces --monitor focused | awk -v limit="$limit" '$1 <= limit' | sort -n)"
-if [ "$2" = move ]; then
-  aerospace move-node-to-workspace --stdin --focus-follows-window --wrap-around "$dir" <<<"$list"
+
+n=0
+idx=-1
+list=""
+while [ $# -ge 2 ]; do
+  ws="$1"
+  focused="$2"
+  shift 2
+  if [ "$ws" -le "$limit" ] 2>/dev/null; then
+    eval "w_$n=\$ws"
+    [ "$focused" = true ] && idx=$n
+    list="${list:+$list
+}$ws"
+    n=$(( n + 1 ))
+  fi
+done
+
+[ "$n" -gt 0 ] || exit 0
+
+if [ "$idx" -ge 0 ]; then
+  if [ "$dir" = prev ]; then
+    next_idx=$(( (idx - 1 + n) % n ))
+  else
+    next_idx=$(( (idx + 1) % n ))
+  fi
+  eval "target=\$w_$next_idx"
+  if [ "$mode" = move ]; then
+    exec "$aero" move-node-to-workspace --focus-follows-window "$target"
+  else
+    exec "$aero" workspace "$target"
+  fi
+fi
+
+if [ "$mode" = move ]; then
+  printf '%s\n' "$list" | "$aero" move-node-to-workspace --stdin --focus-follows-window --wrap-around "$dir"
 else
-  aerospace workspace --stdin --wrap-around "$dir" <<<"$list"
+  printf '%s\n' "$list" | "$aero" workspace --stdin --wrap-around "$dir"
 fi

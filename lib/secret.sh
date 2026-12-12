@@ -17,13 +17,16 @@ secret_type_wsl() {
 }
 
 secret_keys_released() {
-  local flags i
-  for i in {1..30}; do
-    flags="$(osascript -l JavaScript -e 'ObjC.import("CoreGraphics"); Number($.CGEventSourceFlagsState(0)) & 0x1E0000')" || return 1
-    [ "$flags" != 0 ] || return 0
-    sleep 0.1
-  done
-  return 1
+  [ "$(osascript -l JavaScript -e '
+    ObjC.import("CoreGraphics");
+    ObjC.import("unistd");
+    let ok = "no";
+    for (let i = 0; i < 30; i++) {
+      if ((Number($.CGEventSourceFlagsState(0)) & 0x1E0000) === 0) { ok = "ok"; break; }
+      if (i < 29) $.usleep(100000);
+    }
+    ok;
+  ')" = ok ]
 }
 
 secret_type_darwin() {

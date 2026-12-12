@@ -14,9 +14,7 @@ func fail(_ message: String, _ code: Int32) -> Never {
 }
 
 func stored() -> Bool {
-    var query = item
-    query[kSecReturnAttributes as String] = true
-    return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+    SecItemCopyMatching(item as CFDictionary, nil) == errSecSuccess
 }
 
 func authenticate() -> Bool {

@@ -221,12 +221,8 @@ probe_cg_count() {
     osascript -l JavaScript - "$1" <<'EOJ'
 ObjC.import('CoreGraphics');
 function run(argv) {
-    let pid;
-    try {
-        pid = Application('System Events').processes.byName(argv[0]).unixId();
-    } catch (e) {
-        return '0';
-    }
+    const pid = Number(argv[0]);
+    if (!pid) return '0';
     const info = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0))) || []; // kCGWindowListOptionOnScreenOnly
     return String(info.filter(w => w.kCGWindowOwnerPID === pid
         && w.kCGWindowAlpha > 0
@@ -238,7 +234,7 @@ EOJ
 
 cgfile=$(mktemp)
 trap 'rm -f "$chooser" "$cgfile"; rm -rf "$LOCK"' EXIT
-probe_cg_count "$front" >"$cgfile" 2>>"$LOG" &
+probe_cg_count "$front_pid" >"$cgfile" 2>>"$LOG" &
 
 # Input strategy (mirrored by the native helper):
 # 1. CG window count > AX window count → an AX-invisible dialog really exists
@@ -285,7 +281,7 @@ on run argv
     set cgCount to 0
     repeat 15 times
         try
-            set raw to do shell script "cat " & quoted form of cgFile
+            set raw to (read POSIX file cgFile)
             if raw is not "" then
                 set cgCount to raw as integer
                 exit repeat
@@ -423,6 +419,10 @@ if ! state=$(input_path "$front" "$directory" "$cgfile" "$front_win" 2>>"$LOG");
     exit 1
 fi
 if [[ "$state" == ready ]]; then
-    script_dir=$(dirname "$(realpath "$0")")
-    /usr/bin/swift "$script_dir/open-item.swift" "$front_pid" "$path" 2>>"$LOG"
+    if [[ -x "$HOME/.local/bin/yazi-pick-open-item" ]]; then
+        "$HOME/.local/bin/yazi-pick-open-item" "$front_pid" "$path" 2>>"$LOG"
+    else
+        script_dir=$(dirname "$(realpath "$0")")
+        /usr/bin/swift "$script_dir/open-item.swift" "$front_pid" "$path" 2>>"$LOG"
+    fi
 fi

@@ -496,10 +496,15 @@ if ! grep -qs '^auth.*pam_tid\.so' /etc/pam.d/sudo_local; then
 	fi
 fi
 ensure_dir "$HOME/.local/bin"
-/usr/bin/swiftc "$DOTFILES_PATH/aerospace/cycle.swift" -o "$HOME/.local/bin/aerospace-cycle" || exit 1
+if [ ! -x "$HOME/.local/bin/aerospace-cycle" ] \
+	|| [ "$DOTFILES_PATH/aerospace/cycle.swift" -nt "$HOME/.local/bin/aerospace-cycle" ]; then
+	/usr/bin/swiftc -O "$DOTFILES_PATH/aerospace/cycle.swift" -o "$HOME/.local/bin/aerospace-cycle.tmp" || exit 1
+	mv -f "$HOME/.local/bin/aerospace-cycle.tmp" "$HOME/.local/bin/aerospace-cycle"
+fi
 if [ ! -x "$HOME/.local/bin/aerospace-sessions" ] \
 	|| [ "$DOTFILES_PATH/aerospace/sessions.swift" -nt "$HOME/.local/bin/aerospace-sessions" ]; then
-	/usr/bin/swiftc "$DOTFILES_PATH/aerospace/sessions.swift" -o "$HOME/.local/bin/aerospace-sessions" || exit 1
+	/usr/bin/swiftc -O "$DOTFILES_PATH/aerospace/sessions.swift" -o "$HOME/.local/bin/aerospace-sessions.tmp" || exit 1
+	mv -f "$HOME/.local/bin/aerospace-sessions.tmp" "$HOME/.local/bin/aerospace-sessions"
 fi
 sessions_label=com.dotfiles.aerospace-sessions
 sessions_plist="$HOME/Library/LaunchAgents/$sessions_label.plist"
@@ -535,6 +540,11 @@ else
 		|| log_manual "rustdesk-clipboard: agent failed to load — re-run this script"
 fi
 create_link "$DOTFILES_PATH/aerospace/yazi-pick/yazi-pick" "$HOME/.local/bin/yazi-pick"
+if [ ! -x "$HOME/.local/bin/yazi-pick-open-item" ] \
+	|| [ "$DOTFILES_PATH/aerospace/yazi-pick/open-item.swift" -nt "$HOME/.local/bin/yazi-pick-open-item" ]; then
+	/usr/bin/swiftc -O "$DOTFILES_PATH/aerospace/yazi-pick/open-item.swift" -o "$HOME/.local/bin/yazi-pick-open-item.tmp" || exit 1
+	mv -f "$HOME/.local/bin/yazi-pick-open-item.tmp" "$HOME/.local/bin/yazi-pick-open-item"
+fi
 create_link "$DOTFILES_PATH/bin/term-spawn" "$HOME/.local/bin/term-spawn"
 create_link "$DOTFILES_PATH/bin/diskhogs" "$HOME/.local/bin/diskhogs"
 create_link "$DOTFILES_PATH/bin/memhogs" "$HOME/.local/bin/memhogs"
@@ -546,8 +556,10 @@ create_link "$DOTFILES_PATH/bin/defaults-diff" "$HOME/.local/bin/defaults-diff"
 if app_enabled bitwarden; then
 	create_link "$DOTFILES_PATH/bin/bwc" "$HOME/.local/bin/bwc"
 	create_link "$DOTFILES_PATH/bin/bwg" "$HOME/.local/bin/bwg"
-	if [ ! "$HOME/.local/bin/bw-touchid" -nt "$DOTFILES_PATH/bitwarden/touchid.swift" ]; then
-		/usr/bin/swiftc "$DOTFILES_PATH/bitwarden/touchid.swift" -o "$HOME/.local/bin/bw-touchid" || exit 1
+	if [ ! -x "$HOME/.local/bin/bw-touchid" ] \
+		|| [ "$DOTFILES_PATH/bitwarden/touchid.swift" -nt "$HOME/.local/bin/bw-touchid" ]; then
+		/usr/bin/swiftc -O "$DOTFILES_PATH/bitwarden/touchid.swift" -o "$HOME/.local/bin/bw-touchid.tmp" || exit 1
+		mv -f "$HOME/.local/bin/bw-touchid.tmp" "$HOME/.local/bin/bw-touchid"
 	fi
 	if (( ${new_apps[(Ie)Bitwarden]} )); then
 		add_manual "Bitwarden: in the app's Settings turn on Touch ID and browser integration, then Unlock with biometrics in the browser extension"
@@ -595,7 +607,7 @@ if app_enabled telegram; then
 	remind_label=com.dotfiles.settings-remind
 	remind_plist="$HOME/Library/LaunchAgents/$remind_label.plist"
 	mkdir -p "$HOME/Library/LaunchAgents" "$XDG_STATE_HOME/dotfiles"
-	cat >"$remind_plist" <<PLIST
+	cat >"$remind_plist.tmp" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -609,6 +621,7 @@ if app_enabled telegram; then
 		<key>XDG_CONFIG_HOME</key><string>$XDG_CONFIG_HOME</string>
 		<key>XDG_STATE_HOME</key><string>$XDG_STATE_HOME</string>
 	</dict>
+	<key>ProcessType</key><string>Background</string>
 	<key>RunAtLoad</key><true/>
 	<key>StartInterval</key><integer>21600</integer>
 	<key>StandardOutPath</key><string>$XDG_STATE_HOME/dotfiles/settings-remind.log</string>
@@ -616,10 +629,18 @@ if app_enabled telegram; then
 </dict>
 </plist>
 PLIST
-	launchctl bootout "gui/$(id -u)/$remind_label" 2>/dev/null || true
-	launchctl bootstrap "gui/$(id -u)" "$remind_plist" \
-		&& echo "    ok loaded: $remind_label (monthly settings reminder)" \
-		|| log_manual "settings-remind: launchd agent failed to load — re-run this script"
+	if ! cmp -s "$remind_plist.tmp" "$remind_plist"; then
+		launchctl bootout "gui/$(id -u)/$remind_label" 2>/dev/null || true
+		chmod 644 "$remind_plist.tmp"
+		mv -f "$remind_plist.tmp" "$remind_plist"
+	else
+		rm -f "$remind_plist.tmp"
+	fi
+	if ! launchctl print "gui/$(id -u)/$remind_label" >/dev/null 2>&1; then
+		launchctl bootstrap "gui/$(id -u)" "$remind_plist" \
+			&& echo "    ok loaded: $remind_label (monthly settings reminder)" \
+			|| log_manual "settings-remind: launchd agent failed to load — re-run this script"
+	fi
 	if [ -f "$HOME/Library/LaunchAgents/com.dotfiles.telegram-bot.plist" ] ||
 		jq -e '.mac_command_bot == true' "$XDG_CONFIG_HOME/telegram-bot/config.json" >/dev/null 2>&1; then
 		python3 "$DOTFILES_PATH/telegram-bot/install-macos-agent.py" \
