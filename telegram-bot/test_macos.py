@@ -507,6 +507,12 @@ class MacCommands(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ev("run_command", {"CommandLine": f"ls {secret_dir}"}), "deny")
             self.assertEqual(ev("run_command", {"CommandLine": "rm -rf /tmp/x"}), "deny")
 
+    def test_agy_run_bash_syntax(self):
+        import subprocess
+        script = Path(__file__).parent / "agy-run.sh"
+        res = subprocess.run(["/bin/bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
