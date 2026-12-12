@@ -107,6 +107,10 @@ final class UsageCollector {
     let settingsURL: URL
     private let workQueue = DispatchQueue(label: "com.dotfiles.ai-bar.collector", attributes: .concurrent)
     private let lock = NSLock()
+    private let formatterLock = NSLock()
+    private let isoFormatter = ISO8601DateFormatter()
+    private let posixLocale = Locale(identifier: "en_US_POSIX")
+    private var dateFormatters: [String: DateFormatter] = [:]
     private var isFetching = false
     private var pendingRefresh = false
 
@@ -198,6 +202,35 @@ final class UsageCollector {
         return env
     }
 
+    private func isoString(from date: Date = Date()) -> String {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return isoFormatter.string(from: date)
+    }
+
+    private func isoDate(from string: String) -> Date? {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return isoFormatter.date(from: string)
+    }
+
+    private func parseDate(_ text: String, format: String, timeZone: TimeZone) -> Date? {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        let df: DateFormatter
+        if let existing = dateFormatters[format] {
+            df = existing
+        } else {
+            let created = DateFormatter()
+            created.locale = posixLocale
+            created.dateFormat = format
+            dateFormatters[format] = created
+            df = created
+        }
+        df.timeZone = timeZone
+        return df.date(from: text)
+    }
+
     func refreshAll(
         existing: [ProviderQuota],
         enabled: [String: Bool],
@@ -223,8 +256,8 @@ final class UsageCollector {
             isFetching = false
             pendingRefresh = false
             lock.unlock()
-            DispatchQueue.main.async {
-                onComplete(ISO8601DateFormatter().string(from: Date()), rerun)
+            DispatchQueue.main.async { [weak self] in
+                onComplete(self?.isoString() ?? "", rerun)
             }
             return
         }
@@ -258,14 +291,16 @@ final class UsageCollector {
 
         group.notify(queue: .main) { [weak self] in
             var rerun = false
+            var ts = ""
             if let self {
                 self.lock.lock()
                 rerun = self.pendingRefresh
                 self.isFetching = false
                 self.pendingRefresh = false
                 self.lock.unlock()
+                ts = self.isoString()
             }
-            onComplete(ISO8601DateFormatter().string(from: Date()), rerun)
+            onComplete(ts, rerun)
         }
     }
 
@@ -292,10 +327,13 @@ final class UsageCollector {
         var stdoutData = Data()
         var stderrData = Data()
         let readGroup = DispatchGroup()
+        let waitSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in waitSem.signal() }
 
         do {
             try proc.run()
         } catch {
+            proc.terminationHandler = nil
             return fallback(spec: spec, previous: previous, message: "실행 실패")
         }
 
@@ -311,11 +349,6 @@ final class UsageCollector {
         }
 
         let deadline = DispatchTime.now() + .seconds(25)
-        let waitSem = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .utility).async {
-            proc.waitUntilExit()
-            waitSem.signal()
-        }
         if waitSem.wait(timeout: deadline) == .timedOut {
             proc.terminate()
             return fallback(spec: spec, previous: previous, message: "조회 시간 초과")
@@ -361,12 +394,11 @@ final class UsageCollector {
         guard let usage = entry["usage"] as? [String: Any] else { return nil }
         let plan = (usage["loginMethod"] as? String)
             ?? ((usage["identity"] as? [String: Any])?["loginMethod"] as? String)
-        let updatedAt = (usage["updatedAt"] as? String) ?? ISO8601DateFormatter().string(from: Date())
+        let updatedAt = (usage["updatedAt"] as? String) ?? isoString()
 
         var h5: WindowQuota?
         var d7: WindowQuota?
 
-        let isoParser = ISO8601DateFormatter()
         let now = Date()
 
         func parseResetDescription(_ desc: String?) -> String? {
@@ -393,17 +425,12 @@ final class UsageCollector {
 
             text = text.replacingOccurrences(of: " at ", with: " ", options: .caseInsensitive)
             text = text.replacingOccurrences(of: ",", with: "")
-            let locale = Locale(identifier: "en_US_POSIX")
             var cal = Calendar(identifier: .gregorian)
             cal.timeZone = tz
 
             let timeOnlyFormats = ["h:mma", "ha", "H:mm"]
             for fmt in timeOnlyFormats {
-                let df = DateFormatter()
-                df.locale = locale
-                df.timeZone = tz
-                df.dateFormat = fmt
-                if let t = df.date(from: text) {
+                if let t = parseDate(text, format: fmt, timeZone: tz) {
                     let tc = cal.dateComponents([.hour, .minute], from: t)
                     var dc = cal.dateComponents([.year, .month, .day], from: now)
                     dc.hour = tc.hour
@@ -413,18 +440,14 @@ final class UsageCollector {
                         if candidate <= now {
                             candidate = cal.date(byAdding: .day, value: 1, to: candidate) ?? candidate
                         }
-                        return isoParser.string(from: candidate)
+                        return isoString(from: candidate)
                     }
                 }
             }
 
             let dateTimeFormats = ["MMM d h:mma", "MMM d ha", "MMM d H:mm", "MMM d yyyy h:mma", "MMM d yyyy ha"]
             for fmt in dateTimeFormats {
-                let df = DateFormatter()
-                df.locale = locale
-                df.timeZone = tz
-                df.dateFormat = fmt
-                if let parsed = df.date(from: text) {
+                if let parsed = parseDate(text, format: fmt, timeZone: tz) {
                     var dc = cal.dateComponents([.year, .month, .day, .hour, .minute], from: parsed)
                     if !fmt.contains("yyyy") {
                         dc.year = cal.component(.year, from: now)
@@ -434,18 +457,14 @@ final class UsageCollector {
                         if !fmt.contains("yyyy"), candidate.timeIntervalSince(now) < -86400 * 180 {
                             candidate = cal.date(byAdding: .year, value: 1, to: candidate) ?? candidate
                         }
-                        return isoParser.string(from: candidate)
+                        return isoString(from: candidate)
                     }
                 }
             }
 
             let monthDayFormats = ["M/d/yyyy", "M/d"]
             for fmt in monthDayFormats {
-                let df = DateFormatter()
-                df.locale = locale
-                df.timeZone = tz
-                df.dateFormat = fmt
-                if let parsed = df.date(from: text) {
+                if let parsed = parseDate(text, format: fmt, timeZone: tz) {
                     var dc = cal.dateComponents([.year, .month, .day], from: parsed)
                     if !fmt.contains("yyyy") {
                         dc.year = cal.component(.year, from: now)
@@ -457,7 +476,7 @@ final class UsageCollector {
                         if !fmt.contains("yyyy"), candidate <= now {
                             candidate = cal.date(byAdding: .year, value: 1, to: candidate) ?? candidate
                         }
-                        return isoParser.string(from: candidate)
+                        return isoString(from: candidate)
                     }
                 }
             }
@@ -514,7 +533,7 @@ final class UsageCollector {
             guard var cur = current else { return nil }
             if (cur.resetsAt ?? "").isEmpty,
                let prevReset = prev?.resetsAt,
-               let prevDate = isoParser.date(from: prevReset),
+               let prevDate = isoDate(from: prevReset),
                prevDate > now {
                 cur.resetsAt = prevReset
             }
@@ -558,6 +577,8 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var toneWatch: NSKeyValueObservation?
     var lastTone: String?
     var panelUnloadTask: DispatchWorkItem?
+    var barPushTask: DispatchWorkItem?
+    var snapTask: DispatchWorkItem?
     var ready: Set<ObjectIdentifier> = []
     var refreshTimer: Timer?
     var minuteTimer: Timer?
@@ -584,7 +605,9 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(scheme, forURLScheme: FileScheme.name)
         config.userContentController.add(Relay { [weak self] in self?.received($0) }, name: "aibar")
-        config.preferences.inactiveSchedulingPolicy = .none
+        if view == "bar" {
+            config.preferences.inactiveSchedulingPolicy = .none
+        }
         let web = WKWebView(frame: .zero, configuration: config)
         web.setValue(false, forKey: "drawsBackground")
         web.underPageBackgroundColor = .clear
@@ -627,12 +650,50 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             DispatchQueue.main.async { self?.sendTone(button) }
         }
 
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(self, selector: #selector(screensDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        ws.addObserver(self, selector: #selector(screensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+
         triggerRefresh()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
-            self?.triggerRefresh()
+        startTimers()
+    }
+
+    func startTimers() {
+        if refreshTimer == nil {
+            let rt = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+                self?.triggerRefresh()
+            }
+            rt.tolerance = 15
+            refreshTimer = rt
         }
-        minuteTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            self?.pushState()
+        if minuteTimer == nil {
+            let mt = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                if self.panelView == nil && !self.state.settings.showReset { return }
+                self.pushState()
+            }
+            mt.tolerance = 5
+            minuteTimer = mt
+        }
+    }
+
+    func stopTimers() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        minuteTimer?.invalidate()
+        minuteTimer = nil
+    }
+
+    @objc func screensDidSleep() {
+        stopTimers()
+    }
+
+    @objc func screensDidWake() {
+        startTimers()
+        if lastRefreshDate == nil || Date().timeIntervalSince(lastRefreshDate!) > 180 {
+            triggerRefresh()
+        } else if panelView != nil || state.settings.showReset {
+            pushState()
         }
     }
 
@@ -652,14 +713,41 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         pushState(to: web)
     }
 
-    func pushState(to target: WKWebView? = nil) {
+    private func encodeStateJS() -> String? {
         guard let data = try? JSONEncoder().encode(state),
-              let json = String(data: data, encoding: .utf8) else { return }
-        let js = "window.aiRender?.(\(json))"
+              let json = String(data: data, encoding: .utf8) else { return nil }
+        return "window.aiRender?.(\(json))"
+    }
+
+    func pushBar() {
+        barPushTask?.cancel()
+        barPushTask = nil
+        guard let bar, let js = encodeStateJS() else { return }
+        bar.evaluateJavaScript(js)
+    }
+
+    func schedulePushBar(delay: TimeInterval = 0.12) {
+        barPushTask?.cancel()
+        let task = DispatchWorkItem { [weak self] in
+            self?.pushBar()
+        }
+        barPushTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
+    }
+
+    func pushPanel() {
+        guard let panelView, let js = encodeStateJS() else { return }
+        panelView.evaluateJavaScript(js)
+    }
+
+    func pushState(to target: WKWebView? = nil) {
+        guard let js = encodeStateJS() else { return }
         if let target {
             target.evaluateJavaScript(js)
             return
         }
+        barPushTask?.cancel()
+        barPushTask = nil
         bar?.evaluateJavaScript(js)
         panelView?.evaluateJavaScript(js)
     }
@@ -667,7 +755,8 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     func triggerRefresh() {
         let enabled = state.settings.enabled
         state.refreshing = true
-        pushState()
+        pushPanel()
+        schedulePushBar()
         collector.refreshAll(
             existing: state.providers,
             enabled: enabled,
@@ -676,7 +765,8 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                 if let idx = self.state.providers.firstIndex(where: { $0.id == updated.id }) {
                     self.state.providers[idx] = updated
                 }
-                self.pushState()
+                self.pushPanel()
+                self.schedulePushBar()
             },
             onComplete: { [weak self] ts, rerun in
                 guard let self else { return }
@@ -769,6 +859,11 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         panelUnloadTask?.cancel()
         let task = DispatchWorkItem { [weak self] in
             guard let self, self.panel?.isVisible != true, !self.pinned else { return }
+            if let web = self.panelView {
+                self.ready.remove(ObjectIdentifier(web))
+                web.configuration.userContentController.removeScriptMessageHandler(forName: "aibar")
+            }
+            self.panel?.contentView = nil
             self.panelView = nil
             self.panel = nil
         }
@@ -813,7 +908,10 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         case "barChanged":
             let width = max(24, ceil(number("width")))
             barWidth = width
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in self?.snapBar() }
+            snapTask?.cancel()
+            let task = DispatchWorkItem { [weak self] in self?.snapBar() }
+            snapTask = task
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: task)
         case "panelSize":
             guard let panel else { return }
             let w = max(320, ceil(number("width")))

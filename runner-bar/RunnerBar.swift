@@ -273,6 +273,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var loadGeneration = 0
 
     var cpuTimer: Timer?
+    var screensSleeping = false
     var panel: KeyPanel?
     var panelView: WKWebView?
     var clickPoint: NSPoint?
@@ -321,11 +322,47 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             }
         }
 
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(self, selector: #selector(screensDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        ws.addObserver(self, selector: #selector(screensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+
         loadActiveRunner()
         _ = cpuSampler.sample()
-        cpuTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        startCpuTimer()
+    }
+
+    func startCpuTimer() {
+        guard cpuTimer == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.sampleCpu()
         }
+        timer.tolerance = 0.4
+        cpuTimer = timer
+    }
+
+    func stopCpuTimer() {
+        cpuTimer?.invalidate()
+        cpuTimer = nil
+    }
+
+    @objc func screensDidSleep() {
+        guard !screensSleeping else { return }
+        screensSleeping = true
+        stopCpuTimer()
+        let pausedTime = spriteLayer.convertTime(CACurrentMediaTime(), from: nil)
+        spriteLayer.speed = 0
+        spriteLayer.timeOffset = pausedTime
+    }
+
+    @objc func screensDidWake() {
+        guard screensSleeping else { return }
+        screensSleeping = false
+        let pausedTime = spriteLayer.timeOffset
+        spriteLayer.speed = Float(currentFps / 10.0)
+        spriteLayer.beginTime = CACurrentMediaTime()
+        spriteLayer.timeOffset = pausedTime
+        _ = cpuSampler.sample()
+        startCpuTimer()
     }
 
     func updateFpsFromCpu() {
@@ -409,12 +446,13 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             anim.isRemovedOnCompletion = false
             spriteLayer.timeOffset = 0
             spriteLayer.beginTime = CACurrentMediaTime()
-            spriteLayer.speed = Float(currentFps / 10.0)
+            spriteLayer.speed = screensSleeping ? 0 : Float(currentFps / 10.0)
             spriteLayer.add(anim, forKey: "run")
         }
     }
 
     func applyLayerSpeed() {
+        guard !screensSleeping else { return }
         let newSpeed = Float(currentFps / 10.0)
         guard abs(spriteLayer.speed - newSpeed) > 0.05 else { return }
         let now = CACurrentMediaTime()
@@ -514,6 +552,8 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         item.button?.highlight(false)
         if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
         outsideClicks = nil
+        panelView?.configuration.userContentController.removeScriptMessageHandler(forName: "runnerbar")
+        panel?.contentView = nil
         panelView = nil
         panel = nil
     }

@@ -28,15 +28,18 @@ final class FileScheme: NSObject, WKURLSchemeHandler {
         guard let url = task.request.url else { return }
         let parts = url.path.split(separator: "/").map(String.init)
         let body = parts.isEmpty || parts.contains(where: { $0.hasPrefix(".") }) ? nil : options.file(parts.joined(separator: "/"))
+        let ext = url.pathExtension.lowercased()
         let type: String
-        switch url.pathExtension {
+        switch ext {
         case "html": type = "text/html; charset=utf-8"
         case "css": type = "text/css; charset=utf-8"
         case "js": type = "text/javascript; charset=utf-8"
+        case "woff2": type = "font/woff2"
         default: type = "application/octet-stream"
         }
+        let cacheControl = (ext == "woff2" || ext == "css" || ext == "js") ? "max-age=3600" : "no-store"
         let response = HTTPURLResponse(url: url, statusCode: body == nil ? 404 : 200, httpVersion: "HTTP/1.1",
-                                       headerFields: ["Content-Type": type, "Cache-Control": "no-store"])!
+                                       headerFields: ["Content-Type": type, "Cache-Control": cacheControl])!
         task.didReceive(response)
         task.didReceive(body ?? Data())
         task.didFinish()
@@ -62,6 +65,7 @@ func cString<T>(_ tuple: T) -> String {
 final class Sampler {
     private var lastTicks: [UInt32]?
     private var lastIO: (net: (UInt64, UInt64)?, disk: (UInt64, UInt64)?, at: UInt64)?
+    private var netBuffer = [UInt8](repeating: 0, count: 16384)
 
     func io() -> [Any] {
         let now = DispatchTime.now().uptimeNanoseconds
@@ -80,11 +84,13 @@ final class Sampler {
     func networkBytes() -> (UInt64, UInt64)? {
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
         var length = 0
-        guard sysctl(&mib, 6, nil, &length, nil, 0) == 0 else { return nil }
-        var buffer = [UInt8](repeating: 0, count: length)
-        guard sysctl(&mib, 6, &buffer, &length, nil, 0) == 0 else { return nil }
+        guard sysctl(&mib, 6, nil, &length, nil, 0) == 0, length > 0 else { return nil }
+        if netBuffer.count < length {
+            netBuffer = [UInt8](repeating: 0, count: max(length, netBuffer.count * 2))
+        }
+        guard sysctl(&mib, 6, &netBuffer, &length, nil, 0) == 0 else { return nil }
         var received: UInt64 = 0, sent: UInt64 = 0, offset = 0
-        buffer.withUnsafeBytes { raw in
+        netBuffer.withUnsafeBytes { raw in
             while offset + MemoryLayout<if_msghdr>.size <= length {
                 let header = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr.self)
                 if Int32(header.ifm_type) == RTM_IFINFO2 {
@@ -205,17 +211,32 @@ final class ProcessSampler {
     var iconCache: [String: String] = [:]
     var mainExecutables: [String: String] = [:]
     var sentIcons: Set<String> = []
+    var pathBuffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+    var paths: [Int32: (key: String, path: String)] = [:]
+    var cwds: [Int32: (identity: String, cwd: String?, at: UInt64)] = [:]
 
-    func psTable() -> [Int32: (uid: uid_t, nanos: Double, rss: Double, comm: String)] {
+    static func runCapture(_ executable: String, _ arguments: [String]) -> Data? {
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/ps")
-        task.arguments = ["-axo", "pid=,uid=,time=,rss=,comm="]
+        task.executableURL = URL(fileURLWithPath: executable)
+        task.arguments = arguments
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
-        guard (try? task.run()) != nil else { return [:] }
+        let done = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in done.signal() }
+        do {
+            try task.run()
+        } catch {
+            task.terminationHandler = nil
+            return nil
+        }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
+        done.wait()
+        return data
+    }
+
+    func psTable() -> [Int32: (uid: uid_t, nanos: Double, rss: Double, comm: String)] {
+        guard let data = Self.runCapture("/bin/ps", ["-axo", "pid=,uid=,time=,rss=,comm="]) else { return [:] }
         var table: [Int32: (uid_t, Double, Double, String)] = [:]
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
             let f = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
@@ -237,15 +258,7 @@ final class ProcessSampler {
     }
 
     func kernelTask(_ now: UInt64) -> [Any]? {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/top")
-        task.arguments = ["-l", "1", "-F", "-R", "-pid", "0", "-stats", "pid,time,mem"]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = FileHandle.nullDevice
-        guard (try? task.run()) != nil else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
+        guard let data = Self.runCapture("/usr/bin/top", ["-l", "1", "-F", "-R", "-pid", "0", "-stats", "pid,time,mem"]) else { return nil }
         guard let line = String(decoding: data, as: UTF8.self).split(separator: "\n").last(where: { $0.hasPrefix("0 ") }) else { return nil }
         let f = line.split(separator: " ", omittingEmptySubsequences: true)
         guard f.count >= 3 else { return nil }
@@ -331,6 +344,15 @@ final class ProcessSampler {
         return path.isEmpty ? nil : path
     }
 
+    func cachedWorkingDirectory(_ pid: Int32, identity: String, now: UInt64) -> String? {
+        if let hit = cwds[pid], hit.identity == identity, now - hit.at <= 5_000_000_000 {
+            return hit.cwd
+        }
+        let cwd = workingDirectory(pid)
+        cwds[pid] = (identity, cwd, now)
+        return cwd
+    }
+
     func project(_ cwd: String) -> String {
         if let known = projects[cwd] { return known }
         if projects.count > 4096 { projects.removeAll() }
@@ -400,18 +422,30 @@ final class ProcessSampler {
         let gib = Double(1 << 30)
 
         for (pid, ps) in table {
-            var path = ps.comm
-            var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-            if proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 { path = String(cString: buffer) }
-            let owner = Self.birth(pid)
+            let isMine = ps.uid == me
+            let owner = isMine ? Self.birth(pid) : nil
+            let pathKey = isMine ? (owner?.birth ?? ps.comm) : "u\(ps.uid):\(ps.comm)"
+            let path: String
+            if let cached = paths[pid], cached.key == pathKey {
+                path = cached.path
+            } else {
+                var resolved = ps.comm
+                if proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count)) > 0 {
+                    resolved = String(cString: pathBuffer)
+                }
+                paths[pid] = (pathKey, resolved)
+                path = resolved
+            }
             var nanos = ps.nanos, memory = ps.rss
-            var usage = rusage_info_v4()
-            let readable = withUnsafeMutablePointer(to: &usage) {
-                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
-            } == 0
-            if readable {
-                nanos = Double(usage.ri_user_time + usage.ri_system_time) * ticksToNanos
-                memory = Double(usage.ri_phys_footprint)
+            if isMine {
+                var usage = rusage_info_v4()
+                let readable = withUnsafeMutablePointer(to: &usage) {
+                    $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+                } == 0
+                if readable {
+                    nanos = Double(usage.ri_user_time + usage.ri_system_time) * ticksToNanos
+                    memory = Double(usage.ri_phys_footprint)
+                }
             }
             let identity = owner?.birth ?? path
             nextCPU[pid] = (identity, nanos)
@@ -427,15 +461,15 @@ final class ProcessSampler {
             }
             let app = apps[pid]
             let bundle = app?.bundle ?? Self.outerBundle(path)
-            let name = (app?.regular == true ? app?.name : nil) ?? (ps.uid == me ? commandName(pid, identity: identity) : nil) ?? (path as NSString).lastPathComponent
+            let name = (app?.regular == true ? app?.name : nil) ?? (isMine ? commandName(pid, identity: identity) : nil) ?? (path as NSString).lastPathComponent
             let systemPath = ["/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/"].contains { path.hasPrefix($0) }
-            let kind = app?.regular == true ? "app" : ps.uid != me || systemPath ? "system" : "background"
+            let kind = app?.regular == true ? "app" : !isMine || systemPath ? "system" : "background"
             var project: Any = NSNull()
-            if ps.uid == me, kind != "app", let cwd = workingDirectory(pid) {
+            if isMine, kind != "app", let cwd = cachedWorkingDirectory(pid, identity: identity, now: now) {
                 let found = self.project(cwd)
                 if !found.isEmpty { project = found }
             }
-            if refreshPorts, ps.uid == me {
+            if refreshPorts, isMine {
                 let open = listeningPorts(pid)
                 if !open.isEmpty { ports[pid] = open }
             }
@@ -443,12 +477,14 @@ final class ProcessSampler {
                 icons[path] = png
                 sentIcons.insert(path)
             }
-            let canAct = owner != nil && ps.uid == me && pid != getpid()
+            let canAct = owner != nil && isMine && pid != getpid()
             rows.append([name, bundle.map { $0 == path ? NSNull() : $0 as Any } ?? NSNull(), pid, kind, cpu, memory / gib, gpuShare,
                          canAct ? owner!.birth : NSNull(), NSNull(), project, path, ports[pid] ?? []])
         }
         lastCPU = nextCPU
         names = names.filter { nextCPU[$0.key] != nil }
+        paths = paths.filter { nextCPU[$0.key] != nil }
+        cwds = cwds.filter { nextCPU[$0.key] != nil }
         if let kernelRow { rows.append(kernelRow) }
         lastGPU = gpu
         let main = { (row: [Any]) -> Bool in
@@ -498,9 +534,17 @@ final class Controller: NSObject, NSApplicationDelegate {
     var timer: Timer?
     var sampling = false
     var nextProcessSample = Date.distantPast
+    struct BarSignature: Equatable {
+        let cpu: Int?
+        let mem: Int?
+        let isDark: Bool
+    }
     var panel: KeyPanel?
     var panelView: WKWebView?
     var panelReady = false
+    var panelUnloadTask: DispatchWorkItem?
+    var lastBar: BarSignature?
+    var toneWatch: NSKeyValueObservation?
     var clickPoint: NSPoint?
     var outsideClicks: Any?
     var pending: [[String: Any]] = []
@@ -517,9 +561,35 @@ final class Controller: NSObject, NSApplicationDelegate {
         item.button?.target = self
         item.button?.action = #selector(clicked)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        toneWatch = item.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.draw() }
+        }
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(self, selector: #selector(screensDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        ws.addObserver(self, selector: #selector(screensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         tick()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
-        timer?.tolerance = 0.1
+        startTimer()
+    }
+
+    func startTimer() {
+        guard timer == nil else { return }
+        let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        t.tolerance = 0.25
+        timer = t
+    }
+
+    func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    @objc func screensDidSleep() {
+        stopTimer()
+    }
+
+    @objc func screensDidWake() {
+        tick()
+        startTimer()
     }
 
     var panelOpen: Bool { panel?.isVisible == true }
@@ -528,7 +598,8 @@ final class Controller: NSObject, NSApplicationDelegate {
         let cpu = sampler.cpu()
         values = [cpu, sampler.memory()]
         let point: [Any] = [cpu ?? NSNull(), sampler.gpu() ?? NSNull()] + sampler.io()
-        trail = Array((trail + [["t": (Date().timeIntervalSince1970 * 1000).rounded(), "values": point]]).suffix(60))
+        if trail.count >= 60 { trail.removeFirst(trail.count - 59) }
+        trail.append(["t": (Date().timeIntervalSince1970 * 1000).rounded(), "values": point])
         draw()
         if panelOpen, Date() >= nextProcessSample { sampleProcesses() }
     }
@@ -550,6 +621,10 @@ final class Controller: NSObject, NSApplicationDelegate {
             let json = (try? JSONSerialization.data(withJSONObject: data)).map { String(decoding: $0, as: UTF8.self) }
             DispatchQueue.main.async {
                 self.sampling = false
+                if !open, self.panelReady, self.panelOpen {
+                    self.sampleProcesses()
+                    return
+                }
                 guard let json, self.panelReady else { return }
                 self.panelView?.evaluateJavaScript("window.usageSample?.(\(json))")
             }
@@ -558,15 +633,19 @@ final class Controller: NSObject, NSApplicationDelegate {
 
     func draw() {
         let dark = item.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let ints = values.map { $0.map { Int($0.rounded()) } }
+        let sig = BarSignature(cpu: ints[0], mem: ints[1], isDark: dark)
+        if sig == lastBar, item.button?.image != nil { return }
+        lastBar = sig
         let tones = dark ? Self.darkColors : Self.lightColors
         let ink = NSColor(white: dark ? 1 : 0, alpha: 1)
         let primary = ink.withAlphaComponent(dark ? 0.95 : 0.85)
         let track = ink.withAlphaComponent(dark ? 0.22 : 0.15)
         let meters = values.indices.map { index in
             (name: NSAttributedString(string: Self.labels[index], attributes: [.font: caption, .foregroundColor: primary]),
-             value: NSAttributedString(string: values[index].map { "\(Int($0.rounded()))" } ?? "–",
+             value: NSAttributedString(string: ints[index].map(String.init) ?? "–",
                                        attributes: [.font: digits, .foregroundColor: primary]),
-             fraction: min(max((values[index] ?? 0) / 100, 0), 1),
+             fraction: min(max(Double(ints[index] ?? 0) / 100, 0), 1),
              tone: tones[index])
         }
         let ring: CGFloat = 18
@@ -639,7 +718,6 @@ final class Controller: NSObject, NSApplicationDelegate {
             config.userContentController.addUserScript(WKUserScript(source: String(decoding: host, as: UTF8.self),
                                                                     injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
-        config.preferences.inactiveSchedulingPolicy = .none
         let web = WKWebView(frame: .zero, configuration: config)
         web.setValue(false, forKey: "drawsBackground")
         web.underPageBackgroundColor = .clear
@@ -659,6 +737,8 @@ final class Controller: NSObject, NSApplicationDelegate {
     }
 
     func showPanel() {
+        panelUnloadTask?.cancel()
+        panelUnloadTask = nil
         let panel = self.panel ?? makePanel()
         self.panel = panel
         let click = clickPoint ?? NSEvent.mouseLocation
@@ -686,6 +766,17 @@ final class Controller: NSObject, NSApplicationDelegate {
         item.button?.highlight(false)
         if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
         outsideClicks = nil
+        panelUnloadTask?.cancel()
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, !self.panelOpen else { return }
+            self.panelReady = false
+            self.panelView?.configuration.userContentController.removeScriptMessageHandler(forName: "usage")
+            self.panel?.contentView = nil
+            self.panelView = nil
+            self.panel = nil
+        }
+        panelUnloadTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: task)
     }
 
     func reply(_ body: [String: Any]) {

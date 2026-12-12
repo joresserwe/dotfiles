@@ -13,12 +13,25 @@ Storage.prototype.setItem = function (key, value) {
   if (this === window.localStorage) send({ type: 'storage', key, value: String(value) });
 };
 window.marketStorage = (key, value) => window.dispatchEvent(new StorageEvent('storage', { key, newValue: value }));
+window.marketSleep = sleeping => {
+  window.__marketSleeping = Boolean(sleeping);
+  window.dispatchEvent(new Event('marketvisibility'));
+};
+let lastBarSig = '';
 const barChanged = () => {
   const el = document.querySelector('.mb-bar');
-  if (el) send({ type: 'barChanged', width: el.childElementCount ? el.offsetWidth : 0 });
+  if (!el) return;
+  const width = el.childElementCount ? el.offsetWidth : 0;
+  const tone = document.documentElement.classList.contains('light') ? 'light' : 'dark';
+  const sig = `${tone}:${width}:${el.innerHTML}`;
+  if (sig === lastBarSig) return;
+  lastBarSig = sig;
+  send({ type: 'barChanged', width });
 };
 window.marketTone = tone => {
-  document.documentElement.classList.toggle('light', tone === 'light');
+  const isLight = tone === 'light';
+  if (document.documentElement.classList.contains('light') === isLight) return;
+  document.documentElement.classList.toggle('light', isLight);
   requestAnimationFrame(barChanged);
 };
 
@@ -30,11 +43,12 @@ function useMarket() {
 
 function useReportSize(ref, report) {
   useEffect(() => {
+    if (!ref.current) return;
     const observer = new ResizeObserver(() => { if (ref.current) report(ref.current); });
     observer.observe(ref.current, { box: 'border-box' });
+    report(ref.current);
     return () => observer.disconnect();
   }, []);
-  useEffect(() => { if (ref.current) report(ref.current); });
 }
 
 function Bar() {
@@ -42,7 +56,6 @@ function Bar() {
   const [items] = useBarItems();
   const root = useRef(null);
   useReportSize(root, barChanged);
-  useEffect(() => { requestAnimationFrame(barChanged); });
   useEffect(() => {
     let timer = 0;
     const observer = new MutationObserver(() => {
@@ -50,7 +63,13 @@ function Bar() {
       timer = setTimeout(barChanged, 30);
     });
     observer.observe(root.current, { subtree: true, childList: true, attributes: true, characterData: true });
-    return () => { clearTimeout(timer); observer.disconnect(); };
+    let alive = true;
+    document.fonts?.ready?.then(() => {
+      if (!alive || !root.current?.childElementCount) return;
+      lastBarSig = '';
+      requestAnimationFrame(barChanged);
+    });
+    return () => { alive = false; clearTimeout(timer); observer.disconnect(); };
   }, []);
   return (
     <div ref={root} className="mb-bar">

@@ -10,7 +10,12 @@ labels="com.dotfiles.market-gauge com.dotfiles.market-gauge-live com.dotfiles.ma
 . "$(cd "$(dirname "$0")" && pwd)/../lib/menubar-app.sh"
 
 agent() {
-	label=$1 command=$2 schedule=$3
+	label=$1 schedule=$2
+	shift 2
+	args=""
+	for arg in "$@"; do
+		args="$args<string>$arg</string>"
+	done
 	plist="$agents/$label.plist"
 	cat >"$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -19,7 +24,7 @@ agent() {
 <dict>
 	<key>Label</key><string>$label</string>
 	<key>ProgramArguments</key>
-	<array><string>/bin/sh</string><string>-c</string><string>$command</string></array>
+	<array>$args</array>
 	<key>WorkingDirectory</key><string>$app</string>
 	<key>EnvironmentVariables</key>
 	<dict><key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
@@ -38,17 +43,17 @@ PLIST
 install() {
 	mkdir -p "$agents" "$logs"
 	export_cmd="uv run -q --with pandas --with openpyxl python -B export_market.py"
-	agent com.dotfiles.market-gauge "$export_cmd" '	<key>RunAtLoad</key><true/>
+	agent com.dotfiles.market-gauge '	<key>RunAtLoad</key><true/>
 	<key>StartCalendarInterval</key>
 	<array>
 		<dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>40</integer></dict>
 		<dict><key>Hour</key><integer>18</integer><key>Minute</key><integer>0</integer></dict>
-	</array>'
+	</array>' /bin/sh -c "exec $export_cmd"
 	agent com.dotfiles.market-gauge-live \
-		"case \$(TZ=America/New_York date +%u%H) in [1-5]09|[1-5]1[0-6]) exec $export_cmd --live ;; esac" \
-		'	<key>StartInterval</key><integer>600</integer>'
-	agent com.dotfiles.market-quotes "exec /usr/bin/python3 -B quotes.py" '	<key>RunAtLoad</key><true/>
-	<key>StartInterval</key><integer>300</integer>'
+		'	<key>StartInterval</key><integer>600</integer>' \
+		/bin/sh -c "case \$(TZ=America/New_York date +%u%H%M) in [1-5]093[5-9]|[1-5]09[45][0-9]|[1-5]1[0-5][0-9][0-9]|[1-5]16[01][0-9]) exec $export_cmd --live ;; esac"
+	agent com.dotfiles.market-quotes '	<key>RunAtLoad</key><true/>
+	<key>StartInterval</key><integer>300</integer>' /usr/bin/python3 -B quotes.py
 }
 
 uninstall() {

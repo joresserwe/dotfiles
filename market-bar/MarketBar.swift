@@ -34,16 +34,22 @@ final class FileScheme: NSObject, WKURLSchemeHandler {
             let roots = path.hasSuffix(".json") ? [options.data] : options.webRoots
             body = roots.lazy.compactMap { try? Data(contentsOf: $0.appendingPathComponent(path)) }.first
         }
+        let ext = url.pathExtension.lowercased()
         let type: String
-        switch url.pathExtension {
+        switch ext {
         case "html": type = "text/html; charset=utf-8"
         case "css": type = "text/css; charset=utf-8"
         case "js", "jsx": type = "text/javascript; charset=utf-8"
         case "json": type = "application/json; charset=utf-8"
+        case "woff2": type = "font/woff2"
         default: type = "application/octet-stream"
         }
+        var headers = ["Content-Type": type]
+        if ext == "json" {
+            headers["Cache-Control"] = "no-store"
+        }
         let response = HTTPURLResponse(url: url, statusCode: body == nil ? 404 : 200, httpVersion: "HTTP/1.1",
-                                       headerFields: ["Content-Type": type, "Cache-Control": "no-store"])!
+                                       headerFields: headers)!
         task.didReceive(response)
         task.didReceive(body ?? Data())
         task.didFinish()
@@ -79,6 +85,10 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var dragOrigin: NSPoint?
     var outsideClicks: Any?
     var toneWatch: NSKeyValueObservation?
+    var lastTone: String?
+    var panelUnloadTask: DispatchWorkItem?
+    var snapTask: DispatchWorkItem?
+    var screensSleeping = false
     var ready: Set<ObjectIdentifier> = []
     let barHome = NSPoint(x: -20000, y: -20000)
 
@@ -91,7 +101,9 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(scheme, forURLScheme: FileScheme.name)
         config.userContentController.add(Relay { [weak self] in self?.received($0) }, name: "market")
-        config.preferences.inactiveSchedulingPolicy = .none
+        if view == "bar" {
+            config.preferences.inactiveSchedulingPolicy = .none
+        }
         let web = WKWebView(frame: .zero, configuration: config)
         web.setValue(false, forKey: "drawsBackground")
         web.underPageBackgroundColor = .clear
@@ -133,19 +145,37 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         toneWatch = button.observe(\.effectiveAppearance, options: [.initial, .new]) { [weak self] button, _ in
             DispatchQueue.main.async { self?.sendTone(button) }
         }
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(self, selector: #selector(screensDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        ws.addObserver(self, selector: #selector(screensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+    }
+
+    @objc func screensDidSleep() {
+        screensSleeping = true
+        bar?.evaluateJavaScript("window.marketSleep?.(true)")
+        panelView?.evaluateJavaScript("window.marketSleep?.(true)")
+    }
+
+    @objc func screensDidWake() {
+        screensSleeping = false
+        bar?.evaluateJavaScript("window.marketSleep?.(false)")
+        panelView?.evaluateJavaScript("window.marketSleep?.(false)")
     }
 
     @objc func sendBarHome() {
         if barWindow.frame.origin != barHome { barWindow.setFrameOrigin(barHome) }
     }
 
-    func sendTone(_ button: NSStatusBarButton) {
-        let dark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        bar.evaluateJavaScript("window.marketTone?.('\(dark ? "dark" : "light")')")
+    func sendTone(_ button: NSStatusBarButton, force: Bool = false) {
+        let tone = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
+        guard force || tone != lastTone else { return }
+        lastTone = tone
+        bar.evaluateJavaScript("window.marketTone?.('\(tone)')")
     }
 
     func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) {
-        if web === bar, let button = item.button { sendTone(button) }
+        if web === bar, let button = item.button { sendTone(button, force: true) }
+        if screensSleeping { web.evaluateJavaScript("window.marketSleep?.(true)") }
     }
 
     func snapBar() {
@@ -190,6 +220,8 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 
     func showPanel() {
+        panelUnloadTask?.cancel()
+        panelUnloadTask = nil
         if panel == nil {
             let web = makeWebView("panel")
             let made = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 860, height: 700),
@@ -220,6 +252,19 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         item.button?.highlight(false)
         if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
         outsideClicks = nil
+        panelUnloadTask?.cancel()
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, self.panel?.isVisible != true, !self.pinned else { return }
+            if let web = self.panelView {
+                self.ready.remove(ObjectIdentifier(web))
+                web.configuration.userContentController.removeScriptMessageHandler(forName: "market")
+            }
+            self.panel?.contentView = nil
+            self.panelView = nil
+            self.panel = nil
+        }
+        panelUnloadTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: task)
     }
 
     func watchOutside() {
@@ -261,7 +306,10 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             item.isVisible = width > 0
             guard width > 0 else { return }
             barWidth = width
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.snapBar() }
+            snapTask?.cancel()
+            let task = DispatchWorkItem { [weak self] in self?.snapBar() }
+            snapTask = task
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: task)
         case "panelSize":
             guard let panel else { return }
             lastPanelWidth = number("panel")

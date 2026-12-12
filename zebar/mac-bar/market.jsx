@@ -2,10 +2,14 @@ window.createMarketKit = function createMarketKit(React) {
   const { useState, useEffect, useRef, useCallback, useMemo } = React;
 
   const MARKET_POLL_MS = 10 * 60 * 1000;
-  const QUOTES_POLL_MS = 20 * 1000;
+  const QUOTES_POLL_MS = 60 * 1000;
   const MARKET_STALE_DAYS = 5;
 
   const ABSENT_POLL_MS = 10 * 60 * 1000;
+  const IS_OFFSCREEN_BAR = typeof location !== 'undefined'
+    && location.protocol === 'marketbar:'
+    && new URLSearchParams(location.search).get('view') === 'bar';
+  const isPageHidden = () => (IS_OFFSCREEN_BAR ? Boolean(window.__marketSleeping) : Boolean(document.hidden || window.__marketSleeping));
 
   function textStamp(text) {
     if (!text) return '';
@@ -72,29 +76,75 @@ window.createMarketKit = function createMarketKit(React) {
         };
       }
 
+      const waitVisible = () => new Promise(resolve => {
+        if (!isPageHidden() || signal.aborted) { resolve(); return; }
+        const onVis = () => {
+          if (!isPageHidden() || signal.aborted) done();
+        };
+        const done = () => {
+          document.removeEventListener('visibilitychange', onVis);
+          window.removeEventListener('marketvisibility', onVis);
+          signal.removeEventListener('abort', done);
+          resolve();
+        };
+        document.addEventListener('visibilitychange', onVis);
+        window.addEventListener('marketvisibility', onVis);
+        signal.addEventListener('abort', done, { once: true });
+      });
+
+      const waitInterval = waitMs => new Promise(resolve => {
+        const onHide = () => {
+          if (isPageHidden()) finish();
+        };
+        const finish = () => {
+          document.removeEventListener('visibilitychange', onHide);
+          window.removeEventListener('marketvisibility', onHide);
+          signal.removeEventListener('abort', finish);
+          clearTimeout(timer);
+          resolve();
+        };
+        wakeLeader = finish;
+        document.addEventListener('visibilitychange', onHide);
+        window.addEventListener('marketvisibility', onHide);
+        signal.addEventListener('abort', finish, { once: true });
+        timer = setTimeout(finish, waitMs);
+      });
+
       if (navigator.locks && channel) {
-        navigator.locks.request(topic, { signal }, async () => {
+        (async () => {
           while (!signal.aborted) {
-            pendingPoke = false;
-            const waitMs = await fetchOnce();
-            if (pendingPoke || signal.aborted) continue;
-            await Promise.race([
-              stopped,
-              new Promise(resolve => {
-                wakeLeader = () => { clearTimeout(timer); resolve(); };
-                timer = setTimeout(resolve, waitMs);
-              }),
-            ]);
-            wakeLeader = null;
+            if (cacheRef.current.stamp && isPageHidden()) {
+              await waitVisible();
+              if (signal.aborted) break;
+            }
+            await navigator.locks.request(topic, { signal }, async () => {
+              while (!signal.aborted) {
+                if (cacheRef.current.stamp && isPageHidden()) break;
+                pendingPoke = false;
+                const waitMs = await fetchOnce();
+                if (pendingPoke || signal.aborted) continue;
+                if (isPageHidden()) break;
+                await Promise.race([stopped, waitInterval(waitMs)]);
+                wakeLeader = null;
+              }
+            }).catch(() => {});
           }
-        }).catch(() => {});
+        })();
         channel.postMessage({ kind: 'hello' });
       } else {
-        const loop = async () => {
-          const next = await fetchOnce();
-          if (alive) timer = setTimeout(loop, next);
-        };
-        loop();
+        (async () => {
+          while (alive && !signal.aborted) {
+            if (cacheRef.current.stamp && isPageHidden()) {
+              await waitVisible();
+              if (!alive || signal.aborted) break;
+            }
+            const next = await fetchOnce();
+            if (!alive || signal.aborted) break;
+            if (isPageHidden()) continue;
+            await Promise.race([stopped, waitInterval(next)]);
+            wakeLeader = null;
+          }
+        })();
       }
 
       function stop() {

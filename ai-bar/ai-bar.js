@@ -51,6 +51,8 @@
   ];
 
   let currentState = null;
+  let lastBarHtml = null;
+  let reportTimer = 0;
   let pinned = false;
   let dragging = null;
 
@@ -281,15 +283,23 @@
     post({ type: 'barChanged', width: w });
   }
 
-  function renderBar(state) {
+  function scheduleReportBarWidth() {
+    clearTimeout(reportTimer);
+    reportTimer = setTimeout(reportBarWidth, 30);
+  }
+
+  function renderBar(state, forceSnapshot = false) {
     const active = state.providers.filter((p) => isProviderEnabled(state.settings, p.id));
-    if (!active.length) {
-      root.innerHTML = '<div class="bar-strip"><span class="bar-empty"><span class="dot"></span>AI</span></div>';
-    } else {
-      const html = active.map((p) => renderBarItem(p, state.settings)).join('');
-      root.innerHTML = `<div class="bar-strip">${html}</div>`;
+    const nextHtml = !active.length
+      ? '<div class="bar-strip"><span class="bar-empty"><span class="dot"></span>AI</span></div>'
+      : `<div class="bar-strip">${active.map((p) => renderBarItem(p, state.settings)).join('')}</div>`;
+    if (nextHtml === lastBarHtml) {
+      if (forceSnapshot) scheduleReportBarWidth();
+      return;
     }
-    setTimeout(reportBarWidth, 30);
+    lastBarHtml = nextHtml;
+    root.innerHTML = nextHtml;
+    scheduleReportBarWidth();
   }
 
   function renderWindowRow(label, win, providerId, showUsed) {
@@ -458,8 +468,8 @@
     const changed = document.documentElement.classList.contains('light') !== isLight;
     document.documentElement.classList.toggle('light', isLight);
     if (view === 'bar' && changed) {
-      if (currentState) renderBar(currentState);
-      else setTimeout(reportBarWidth, 30);
+      if (currentState) renderBar(currentState, true);
+      else scheduleReportBarWidth();
     }
   };
 
@@ -470,7 +480,7 @@
   };
 
   document.fonts?.ready?.then(() => {
-    if (view === 'bar' && currentState) renderBar(currentState);
+    if (view === 'bar' && currentState) renderBar(currentState, true);
   });
 
   post({ type: 'ready' });
