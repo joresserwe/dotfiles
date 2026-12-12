@@ -19,6 +19,9 @@ Clement.bottom
 # Screenshot capture tool
 ShareX.ShareX
 
+# 1Remote
+9PNMNF92JNFP msstore
+
 dundee.gdu
 
 ajeetdsouza.zoxide
