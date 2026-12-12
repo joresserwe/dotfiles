@@ -133,6 +133,7 @@ kernel32.CreateEventW.restype = wt.HANDLE
 kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR]
 kernel32.CreateMutexW.restype = wt.HANDLE
 kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+kernel32.WaitForSingleObject.restype = wt.DWORD
 kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
 kernel32.ResetEvent.argtypes = [wt.HANDLE]
 kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
@@ -509,8 +510,11 @@ def signature(path):
         "if ($s.SignerCertificate) { $s.SignerCertificate.GetNameInfo('SimpleName', $false) }",
         GUARD_PATH=path)
     lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if len(_signatures) > 4096:
+        _signatures.clear()
     if result.returncode != 0 or not lines:
-        return "unknown", ""
+        _signatures[key] = ("unknown", "")
+        return _signatures[key]
     signer = lines[1] if len(lines) > 1 else ""
     if lines[0] == "Valid":
         value = ("microsoft", "") if signer.startswith("Microsoft") else ("signed", signer)
@@ -569,8 +573,16 @@ def registry_keys(root, key):
 
 
 def firewall_rules():
-    values = registry_values(winreg.HKEY_LOCAL_MACHINE, FIREWALL_RULES)
-    return sum(1 for data in values.values() if isinstance(data, str) and f"Name={RULE_PREFIX}" in data)
+    needle = f"Name={RULE_PREFIX}"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, FIREWALL_RULES) as handle:
+            for index in range(winreg.QueryInfoKey(handle)[1]):
+                _, data, _ = winreg.EnumValue(handle, index)
+                if isinstance(data, str) and needle in data:
+                    return True
+    except OSError:
+        pass
+    return False
 
 
 def netsh(*arguments):
@@ -637,7 +649,7 @@ def health():
         ("analyzer", "HIGH", beating, "analyzer", "분석기"),
         ("defender", "HIGH", realtime, "Defender real-time protection", "Defender 실시간 보호"),
         ("firewall", "MEDIUM", firewall, "Windows firewall", "Windows 방화벽"),
-        ("block", "MEDIUM", firewall_rules() > 0, "firewall block list", "방화벽 차단 목록"),
+        ("block", "MEDIUM", bool(firewall_rules()), "firewall block list", "방화벽 차단 목록"),
         ("folders", "LOW", folders, "controlled folder access", "제어된 폴더 액세스"),
         ("lists", "MEDIUM", len(ages) == len(core.SOURCES) and max(ages) < 48 * 3600,
          "threat lists are current", "차단 목록 갱신"),
@@ -649,20 +661,30 @@ core.health = health
 
 
 _mirror_tree = (None, {})
+_mirror_clean = {}
 
 
 def mirror_clean(path):
     global _mirror_tree
     try:
-        relative = Path(path).relative_to(MIRROR).as_posix()
+        target = Path(path)
+        relative = target.relative_to(MIRROR).as_posix()
         stamp = MIRROR_TREE.stat().st_mtime_ns
         if _mirror_tree[0] != stamp:
             _mirror_tree = (stamp, json.loads(MIRROR_TREE.read_text(encoding="utf-8")))
-        data = Path(path).read_bytes()
+            _mirror_clean.clear()
+        status = target.stat()
+        key = (relative, status.st_mtime_ns, status.st_size)
+        if key in _mirror_clean:
+            return _mirror_clean[key]
+        data = target.read_bytes()
     except (OSError, ValueError):
         return False
+    if len(_mirror_clean) > 4096:
+        _mirror_clean.clear()
     blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
-    return _mirror_tree[1].get(relative) == blob
+    _mirror_clean[key] = _mirror_tree[1].get(relative) == blob
+    return _mirror_clean[key]
 
 
 core.git_clean = mirror_clean
@@ -789,7 +811,17 @@ def owner(command, *libraries):
     return max(found) if found else (0, "")
 
 
+_task_commands = {}
+
+
 def task_command(path):
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    key = (str(path), status.st_mtime_ns, status.st_size)
+    if key in _task_commands:
+        return _task_commands[key]
     try:
         raw = path.read_bytes()
     except OSError:
@@ -797,9 +829,14 @@ def task_command(path):
     text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8", errors="replace")
     actions = re.findall(r"<Command>(.*?)</Command>(?:\s*<Arguments>(.*?)</Arguments>)?", text, re.S)
     if actions:
-        return " ; ".join(html.unescape(" ".join(part for part in action if part)) for action in actions)
-    handler = re.search(r"<ClassId>(.*?)</ClassId>", text)
-    return f"com {handler.group(1)} {class_server(handler.group(1))}".rstrip() if handler else ""
+        value = " ; ".join(html.unescape(" ".join(part for part in action if part)) for action in actions)
+    else:
+        handler = re.search(r"<ClassId>(.*?)</ClassId>", text)
+        value = f"com {handler.group(1)} {class_server(handler.group(1))}".rstrip() if handler else ""
+    if len(_task_commands) > 4096:
+        _task_commands.clear()
+    _task_commands[key] = value
+    return value
 
 
 _owners = {}
@@ -952,6 +989,15 @@ base.listeners = listeners
 
 class Watcher(base.Watcher):
     label = "Windows"
+
+    def _wait(self, timeout):
+        if getattr(self.follower, "drops", None) and self.follower.drops.queue:
+            return
+        sysmon = getattr(self.follower, "sysmon", None)
+        if sysmon and sysmon.handle and sysmon.signal:
+            kernel32.WaitForSingleObject(sysmon.signal, int(max(0.05, min(timeout, 5.0)) * 1000))
+            return
+        super()._wait(timeout)
 
     def handle(self, event):
         kind = event["kind"]

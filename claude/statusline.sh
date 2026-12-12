@@ -2,7 +2,7 @@
 # Claude Code statusline — compact 1-line style (macOS/WSL port of statusline.ps1)
 # model + effort | folder | git branch/status | context bar (color-coded) | cost | duration | rate limits
 # Requires jq (installed via Brewfile on both macOS and WSL). Keep visually in
-# sync with claude/statusline.ps1 — the Windows side can't assume jq/node/python.
+# sync with claude/statusline.cjs and claude/statusline.ps1.
 
 input="$(cat)"
 command -v jq >/dev/null 2>&1 || exit 0
@@ -35,25 +35,27 @@ line+="${SEP}${E}[38;5;75m ${dir}${R}"
 
 branch=""
 staged=0 modified=0 untracked=0
-{
-  if IFS= read -r header && [[ "$header" == "## "* ]]; then
-    b="${header#\#\# }"
-    case "$b" in
-      "HEAD (no branch)"*|"HEAD") branch="" ;;
-      "No commits yet on "*) b="${b#No commits yet on }"; b="${b%%...*}"; branch="${b%% *}" ;;
-      "Initial commit on "*) b="${b#Initial commit on }"; b="${b%%...*}"; branch="${b%% *}" ;;
-      *) b="${b%%...*}"; branch="${b%% *}" ;;
-    esac
-    if [[ -n "$branch" ]]; then
-      while IFS= read -r l; do
-        [[ ${#l} -lt 2 ]] && continue
-        if [[ "${l:0:1}" == "?" ]]; then untracked=$((untracked+1)); continue; fi
-        [[ "${l:0:1}" != " " ]] && staged=$((staged+1))
-        [[ "${l:1:1}" != " " ]] && modified=$((modified+1))
-      done
+if [[ -n "$cwd" && "$cwd" != /mnt/[a-zA-Z] && "$cwd" != /mnt/[a-zA-Z]/* ]]; then
+  {
+    if IFS= read -r header && [[ "$header" == "## "* ]]; then
+      b="${header#\#\# }"
+      case "$b" in
+        "HEAD (no branch)"*|"HEAD") branch="" ;;
+        "No commits yet on "*) b="${b#No commits yet on }"; b="${b%%...*}"; branch="${b%% *}" ;;
+        "Initial commit on "*) b="${b#Initial commit on }"; b="${b%%...*}"; branch="${b%% *}" ;;
+        *) b="${b%%...*}"; branch="${b%% *}" ;;
+      esac
+      if [[ -n "$branch" ]]; then
+        while IFS= read -r l; do
+          [[ ${#l} -lt 2 ]] && continue
+          if [[ "${l:0:1}" == "?" ]]; then untracked=$((untracked+1)); continue; fi
+          [[ "${l:0:1}" != " " ]] && staged=$((staged+1))
+          [[ "${l:1:1}" != " " ]] && modified=$((modified+1))
+        done
+      fi
     fi
-  fi
-} < <(git --no-optional-locks -C "$cwd" status --porcelain=v1 -b 2>/dev/null)
+  } < <(git --no-optional-locks -C "$cwd" status --porcelain=v1 -b 2>/dev/null)
+fi
 if [[ -n "$branch" ]]; then
   g="${E}[38;5;114m ${branch}${R}"
   (( staged ))    && g+=" ${E}[38;5;114m●${staged}${R}"

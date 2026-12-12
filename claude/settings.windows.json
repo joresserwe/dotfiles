@@ -13,7 +13,7 @@
   "model": "claude-fable-5[1m]",
   "statusLine": {
     "type": "command",
-    "command": "powershell -NoProfile -ExecutionPolicy Bypass -File __DOTFILES_WIN__/claude/statusline.ps1",
+    "command": "node \"__DOTFILES_WIN__/claude/statusline.cjs\"",
     "padding": 0
   }
 }

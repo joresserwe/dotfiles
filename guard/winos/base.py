@@ -1,12 +1,9 @@
-import array
 import ipaddress
 import json
 import os
 import re
 import socket
-import struct
 import sys
-from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -52,37 +49,8 @@ core.find_beacons = find_beacons
 
 
 class Blocklist(core.Blocklist):
-    def __init__(self):
-        super().__init__()
-        self.hosts4 = {}
-        self.hosts6 = {}
-        self.names = {}
-
     def load(self):
-        self.loaded = core.now()
-        hosts4, hosts6, ranges, names = {}, {}, [], {}
-        for name, (kind, _) in core.SOURCES.items():
-            path = core.LISTS / f"{name}.txt"
-            if not path.exists():
-                continue
-            entries = path.read_text().split()
-            if kind == "ip":
-                packed = []
-                for entry in entries:
-                    if ":" in entry:
-                        hosts6.setdefault(entry, name)
-                    else:
-                        packed.append(struct.unpack("!I", socket.inet_aton(entry))[0])
-                hosts4[name] = array.array("I", sorted(packed))
-            elif kind == "cidr":
-                for entry in entries:
-                    network = ipaddress.ip_network(entry)
-                    ranges.append((int(network.network_address), int(network.broadcast_address), name))
-            else:
-                names[name] = array.array("q", sorted(hash(entry) for entry in entries))
-        ranges.sort()
-        self.hosts4, self.hosts6, self.ranges, self.names = hosts4, hosts6, ranges, names
-        self.starts = [r[0] for r in ranges]
+        super().load()
         allow = {entry for entry in allow_entries() if "|" not in entry}
         self.allow = {a.lower() for a in allow if not is_path(a)}
         self.allow_prefixes = tuple(a.lower() if FOLD_PATHS else a for a in allow if is_path(a))
@@ -97,33 +65,6 @@ class Blocklist(core.Blocklist):
             elif value.lower() in self.allow:
                 return True
         return False
-
-    def ip_hit(self, address):
-        if ":" in address:
-            return self.hosts6.get(address)
-        try:
-            value = struct.unpack("!I", socket.inet_aton(address))[0]
-        except OSError:
-            return None
-        for name, values in self.hosts4.items():
-            index = bisect_left(values, value)
-            if index < len(values) and values[index] == value:
-                return name
-        index = bisect_right(self.starts, value) - 1
-        if index >= 0 and self.ranges[index][1] >= value:
-            return self.ranges[index][2]
-        return None
-
-    def domain_hit(self, name):
-        labels = name.lower().rstrip(".").split(".")
-        for start in range(len(labels) - 1):
-            candidate = ".".join(labels[start:])
-            key = hash(candidate)
-            for source, values in self.names.items():
-                index = bisect_left(values, key)
-                if index < len(values) and values[index] == key:
-                    return source, candidate
-        return None
 
 
 core.Blocklist = Blocklist

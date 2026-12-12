@@ -31,7 +31,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "sh \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/antigravity/hooks/tmux-status.sh\" working",
+        "command": "/bin/sh -c 'in=$(cat); case \"$in\" in *\\\"invocationNum\\\"*) case \"$in\" in *\\\"invocationNum\\\":0*|*\\\"invocationNum\\\":\\ 0*) ;; *) printf \"{}\\n\"; exit 0 ;; esac ;; esac; printf \"%s\" \"$in\" | sh \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/antigravity/hooks/tmux-status.sh\" working'",
         "timeout": 5
       }
     ],
@@ -54,12 +54,12 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/bin/agent-mail\" hook agy",
+        "command": "/bin/sh -c 'in=$(cat); case \"$in\" in *\\\"invocationNum\\\"*) case \"$in\" in *\\\"invocationNum\\\":0*|*\\\"invocationNum\\\":\\ 0*) ;; *) printf \"{}\\n\"; exit 0 ;; esac ;; esac; printf \"%s\" \"$in\" | python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/bin/agent-mail\" hook agy'",
         "timeout": 5
       },
       {
         "type": "command",
-        "command": "bash \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/antigravity/hooks/telegram-long-task.sh\" start",
+        "command": "/bin/sh -c 'in=$(cat); case \"$in\" in *\\\"invocationNum\\\"*) case \"$in\" in *\\\"invocationNum\\\":0*|*\\\"invocationNum\\\":\\ 0*) ;; *) printf \"{}\\n\"; exit 0 ;; esac ;; esac; printf \"%s\" \"$in\" | bash \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/antigravity/hooks/telegram-long-task.sh\" start'",
         "timeout": 5
       }
     ],

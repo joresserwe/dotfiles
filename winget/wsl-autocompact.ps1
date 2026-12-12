@@ -1,4 +1,4 @@
-# Must run from the %USERPROFILE%\.dotfiles mirror — \\wsl.localhost paths
+﻿# Must run from the %USERPROFILE%\.dotfiles mirror — \\wsl.localhost paths
 # are unreachable exactly when this runs (WSL off).
 param([string]$Distro = 'Ubuntu', [switch]$Register)
 
@@ -29,6 +29,40 @@ function Write-Log([string]$m) {
   "{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $m | Add-Content -Path $log
 }
 
+$lxss = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+$guid = (Get-ChildItem $lxss | Where-Object { (Get-ItemProperty $_.PSPath).DistributionName -eq $Distro }).PSChildName
+if (-not $guid) { Write-Log "abort: distro '$Distro' not in Lxss registry"; exit 1 }
+$vhd = Join-Path (Get-ItemProperty "$lxss\$guid").BasePath 'ext4.vhdx'
+if (-not (Test-Path $vhd)) { Write-Log "abort: vhdx not found: $vhd"; exit 1 }
+
+# The vhdx may live off C: (`wsl --manage --move`), so watch its own drive.
+# C: stays watched regardless: default swap.vhdx and %TEMP% live there.
+$vhdDrive = (Split-Path -Qualifier $vhd).TrimEnd(':').ToUpper()
+function Test-DiskHeadroom([long]$vhdBytes) {
+  foreach ($d in @('C', $vhdDrive) | Select-Object -Unique) {
+    $free = (Get-PSDrive $d).Free
+    Write-Log ("{0}: free {1:N1} GB" -f $d, ($free / 1GB))
+    if ($free -lt 10GB) {
+      $hint = if ($d -eq $vhdDrive) { " (WSL vhdx {0:N1} GB). Clean up or run wsl-compact.ps1." -f ($vhdBytes / 1GB) } else { '. Clean up %TEMP% / swap.vhdx.' }
+      msg.exe * ("{0}: is low: {1:N1} GB free{2}" -f $d, ($free / 1GB), $hint)
+    }
+  }
+}
+
+$before = (Get-Item $vhd).Length
+$statusPath = Join-Path $env:TEMP 'wsl-autocompact.status'
+$floor = 0L
+$stale = $true
+if (Test-Path $statusPath) {
+  $floor = [long](Get-Content $statusPath -First 1)
+  $stale = (Get-Item $statusPath).LastWriteTime -lt (Get-Date).AddDays(-7)
+}
+if (-not $stale -and ($before - $floor) -lt 3GB) {
+  Test-DiskHeadroom $before
+  Write-Log ("skip: {0:N1} GB, grown <3 GB since last compact (<7 days ago)" -f ($before / 1GB))
+  exit 0
+}
+
 # wsl-keepalive holds a `sleep infinity` session open; pause it so an
 # otherwise idle distro can stop before the running check below.
 $pause = Join-Path $env:TEMP 'wsl-keepalive.pause'
@@ -44,27 +78,13 @@ try {
 
   # interop output is UTF-16; embedded NULs survive the join
   $running = ((wsl.exe --list --running --quiet) -join ' ') -replace "`0", ''
-  if ($running.Trim()) { Write-Log "skip: WSL running [$($running.Trim())]"; exit 0 }
-
-  $lxss = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
-  $guid = (Get-ChildItem $lxss | Where-Object { (Get-ItemProperty $_.PSPath).DistributionName -eq $Distro }).PSChildName
-  if (-not $guid) { Write-Log "abort: distro '$Distro' not in Lxss registry"; exit 1 }
-  $vhd = Join-Path (Get-ItemProperty "$lxss\$guid").BasePath 'ext4.vhdx'
-  if (-not (Test-Path $vhd)) { Write-Log "abort: vhdx not found: $vhd"; exit 1 }
-
-  $before = (Get-Item $vhd).Length
-  $statusPath = Join-Path $env:TEMP 'wsl-autocompact.status'
-  $floor = 0L
-  $stale = $true
-  if (Test-Path $statusPath) {
-    $floor = [long](Get-Content $statusPath -First 1)
-    $stale = (Get-Item $statusPath).LastWriteTime -lt (Get-Date).AddDays(-7)
-  }
-  if (-not $stale -and ($before - $floor) -lt 3GB) {
-    Write-Log ("skip: {0:N1} GB, grown <3 GB since last compact (<7 days ago)" -f ($before / 1GB))
+  if ($running.Trim()) {
+    Test-DiskHeadroom $before
+    Write-Log "skip: WSL running [$($running.Trim())]"
     exit 0
   }
 
+  $before = (Get-Item $vhd).Length
   $after = $before
   $sw = [Diagnostics.Stopwatch]::StartNew()
   try {
@@ -77,17 +97,7 @@ try {
     Write-Log ("compact failed after {0:N0}s: {1}" -f $sw.Elapsed.TotalSeconds, $_.Exception.GetBaseException().Message)
   }
 
-  # The vhdx may live off C: (`wsl --manage --move`), so watch its own drive.
-  # C: stays watched regardless: default swap.vhdx and %TEMP% live there.
-  $vhdDrive = (Split-Path -Qualifier $vhd).TrimEnd(':').ToUpper()
-  foreach ($d in @('C', $vhdDrive) | Select-Object -Unique) {
-    $free = (Get-PSDrive $d).Free
-    Write-Log ("{0}: free {1:N1} GB" -f $d, ($free / 1GB))
-    if ($free -lt 10GB) {
-      $hint = if ($d -eq $vhdDrive) { " (WSL vhdx {0:N1} GB). Clean up or run wsl-compact.ps1." -f ($after / 1GB) } else { '. Clean up %TEMP% / swap.vhdx.' }
-      msg.exe * ("{0}: is low: {1:N1} GB free{2}" -f $d, ($free / 1GB), $hint)
-    }
-  }
+  Test-DiskHeadroom $after
 } finally {
   Remove-Item -LiteralPath $pause -ErrorAction SilentlyContinue
 }

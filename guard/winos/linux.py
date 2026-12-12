@@ -1,7 +1,9 @@
+import ctypes
 import hashlib
 import json
 import os
 import re
+import select
 import shlex
 import socket
 import sys
@@ -29,6 +31,17 @@ SYSTEM_PREFIXES = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/", "/sn
 CONN_FIELDS = 13
 HOLD_SECONDS = 1.5
 DNS_RE = re.compile(r"^(\d+\.\d+)\s+\S+\s+(?:In|Out)\s+IP6?\s+(\S+) > (\S+): (.*)$")
+IN_MODIFY = 0x00000002
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+try:
+    _libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    _libc.inotify_init1.argtypes = [ctypes.c_int]
+    _libc.inotify_init1.restype = ctypes.c_int
+    _libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    _libc.inotify_add_watch.restype = ctypes.c_int
+except OSError:
+    _libc = None
 
 
 
@@ -202,6 +215,57 @@ class LogSource:
 class Watcher(base.Watcher):
     label = "WSL"
 
+    def __init__(self, db, source):
+        super().__init__(db, source)
+        self._inotify_fd = None
+        self._inotify_wd = -1
+        self._poller = None
+
+    def _close_inotify(self):
+        if self._inotify_fd is not None:
+            try:
+                os.close(self._inotify_fd)
+            except OSError:
+                pass
+        self._inotify_fd = None
+        self._inotify_wd = -1
+        self._poller = None
+
+    def _wait(self, timeout):
+        wait_for = min(timeout, 10.0)
+        if getattr(self.follower, "held", None):
+            earliest = min(e["ts"] for e in self.follower.held) + HOLD_SECONDS - core.now()
+            wait_for = min(wait_for, max(0.05, earliest))
+        else:
+            wait_for = max(0.05, wait_for)
+        if _libc is None:
+            super()._wait(wait_for)
+            return
+        if self._inotify_fd is None:
+            fd = _libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            if fd >= 0:
+                self._inotify_fd = fd
+                self._poller = select.poll()
+                self._poller.register(fd, select.POLLIN)
+        if self._inotify_fd is not None and self._inotify_wd < 0:
+            self._inotify_wd = _libc.inotify_add_watch(
+                self._inotify_fd, os.fsencode(LOG_DIR), IN_MODIFY | IN_MOVED_TO | IN_CREATE
+            )
+        if self._inotify_fd is None or self._inotify_wd < 0:
+            super()._wait(wait_for)
+            return
+        try:
+            if self._poller.poll(int(wait_for * 1000)):
+                while True:
+                    try:
+                        if not os.read(self._inotify_fd, 4096):
+                            break
+                    except BlockingIOError:
+                        break
+        except OSError:
+            self._close_inotify()
+            super()._wait(wait_for)
+
     def toast(self, heading, body):
         if not WINDOWS_LOCAL:
             return
@@ -297,8 +361,19 @@ def unit_target(kind, command):
     return core.launch_target({"ProgramArguments": arguments}, arguments[0], signature(arguments[0])[0])
 
 
+_mirror_tree_head = None
+
+
 def write_mirror_tree():
-    if not WINDOWS_LOCAL or not (WINDOWS_LOCAL / "guard").is_dir():
+    global _mirror_tree_head
+    if not WINDOWS_LOCAL:
+        return
+    target = WINDOWS_LOCAL / "guard/mirror-tree.json"
+    rev = core.run(["git", "-C", str(DOTFILES), "rev-parse", "HEAD"])
+    head = rev.stdout.strip() if rev.returncode == 0 else ""
+    if head and head == _mirror_tree_head and target.exists():
+        return
+    if not (WINDOWS_LOCAL / "guard").is_dir():
         return
     listing = core.run(["git", "-C", str(DOTFILES), "ls-tree", "-r", "-z", "HEAD"])
     if listing.returncode != 0:
@@ -310,9 +385,9 @@ def write_mirror_tree():
         if len(fields) == 3 and fields[1] == "blob":
             tree[name] = fields[2]
     text = json.dumps(tree, sort_keys=True)
-    target = WINDOWS_LOCAL / "guard/mirror-tree.json"
     try:
         if target.read_text(encoding="utf-8") == text:
+            _mirror_tree_head = head or None
             return
     except OSError:
         pass
@@ -320,6 +395,7 @@ def write_mirror_tree():
         temporary = target.with_suffix(".tmp")
         temporary.write_text(text, encoding="utf-8")
         temporary.replace(target)
+        _mirror_tree_head = head or None
     except OSError:
         pass
 

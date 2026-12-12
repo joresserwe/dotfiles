@@ -1,4 +1,4 @@
-# Refreshes the Windows-local dotfiles mirror from the WSL clone.
+﻿# Refreshes the Windows-local dotfiles mirror from the WSL clone.
 #
 # Windows-side consumers (glazewm template + helper scripts, zebar pack,
 # tacky-borders themes/launch.vbs/rotate.ps1, winkey.ahk) all
@@ -25,14 +25,15 @@ if (-not $src -or -not (Test-Path -LiteralPath $src)) {
 }
 
 foreach ($d in 'glazewm', 'winget', 'claude', 'surfingkeys', 'telegram-bot', 'guard') {
-  robocopy "$src\$d" "$dst\$d" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+  $xd = if ($d -eq 'claude') { @('__pycache__', '.ruff_cache', 'skills', 'hooks') } else { @('__pycache__', '.ruff_cache') }
+  robocopy "$src\$d" "$dst\$d" /MIR /XD @xd /XF '*.pyc' /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
 }
 # profile.js is written into the mirror by install.linux.sh from WSL-side
 # state ($XDG_STATE_HOME) that this script cannot read — /MIR must not
 # delete it; preserve whatever install.linux.sh last wrote. ime-state.txt and
 # session-state.txt are mirror-owned runtime state written by winkey.ahk, same deal.
-robocopy "$src\zebar" "$dst\zebar" /MIR /XF profile.js ime-state.txt session-state.txt market.json quotes.json quotes-hist.json /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
-robocopy "$src\tacky-borders" "$dst\tacky-borders" /MIR /XF config.yaml /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+robocopy "$src\zebar" "$dst\zebar" /MIR /XD __pycache__ .ruff_cache /XF '*.pyc' profile.js ime-state.txt session-state.txt market.json quotes.json quotes-hist.json /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+robocopy "$src\tacky-borders" "$dst\tacky-borders" /MIR /XD __pycache__ .ruff_cache /XF '*.pyc' config.yaml /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
 
 # First-run bootstrap for the tacky runtime config.
 $tackyCfg = Join-Path $dst 'tacky-borders\config.yaml'

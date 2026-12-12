@@ -325,7 +325,7 @@ class Blocklist:
                 continue
             if kind == "ip":
                 packed4 = []
-                for entry in path.read_text().split():
+                for entry in path.read_text(encoding="utf-8", errors="replace").split():
                     if ":" in entry:
                         ips6.setdefault(entry, name)
                     else:
@@ -336,11 +336,12 @@ class Blocklist:
                 if packed4:
                     ips[name] = array.array("I", sorted(set(packed4)))
             elif kind == "cidr":
-                for entry in path.read_text().split():
+                for entry in path.read_text(encoding="utf-8", errors="replace").split():
                     network = ipaddress.ip_network(entry)
-                    ranges.append((int(network.network_address), int(network.broadcast_address), name))
+                    if network.version == 4:
+                        ranges.append((int(network.network_address), int(network.broadcast_address), name))
             else:
-                entries = sorted(set(path.read_bytes().split()))
+                entries = sorted(set(path.read_bytes().lower().split()))
                 if entries:
                     domains[name] = b"\n" + b"\n".join(entries) + b"\n"
         ranges.sort()
@@ -351,7 +352,7 @@ class Blocklist:
         allow = set()
         if ALLOW_FILE.exists():
             allow = {
-                line.strip() for line in ALLOW_FILE.read_text().splitlines()
+                line.strip() for line in ALLOW_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
                 if line.strip() and not line.startswith("#")
             }
         self.allow = {a.lower() for a in allow if not a.startswith("/")}

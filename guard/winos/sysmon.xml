@@ -17,6 +17,10 @@
         <DestinationIp condition="begin with">127.</DestinationIp>
         <DestinationIp condition="is">::1</DestinationIp>
         <DestinationIp condition="is">0:0:0:0:0:0:0:1</DestinationIp>
+        <Rule groupRelation="and">
+          <Protocol condition="is">udp</Protocol>
+          <DestinationPort condition="is">53</DestinationPort>
+        </Rule>
       </NetworkConnect>
     </RuleGroup>
     <RuleGroup groupRelation="or">

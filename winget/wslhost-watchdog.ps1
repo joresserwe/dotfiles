@@ -5,12 +5,6 @@
 # CPU floor signature below.
 $ErrorActionPreference = 'SilentlyContinue'
 
-Add-Type -Namespace K32 -Name Thread -MemberDefinition @'
-[DllImport("kernel32.dll")] public static extern IntPtr OpenThread(uint access, bool inherit, uint id);
-[DllImport("kernel32.dll")] public static extern uint SuspendThread(IntPtr handle);
-[DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
-'@
-
 $log = Join-Path $env:TEMP 'wslhost-watchdog.log'
 $status = Join-Path $env:TEMP 'wslhost-watchdog.status'
 $now = Get-Date
@@ -28,6 +22,13 @@ foreach ($proc in (Get-Process -Name wslhost,wsl -ErrorAction SilentlyContinue))
         if ($cpu -lt 600) { continue }
         $life = ($now - $thread.StartTime).TotalSeconds
         if ($life -le 0 -or ($cpu / $life) -lt 0.5) { continue }
+        if (-not ('K32.Thread' -as [type])) {
+            Add-Type -Namespace K32 -Name Thread -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr OpenThread(uint access, bool inherit, uint id);
+[DllImport("kernel32.dll")] public static extern uint SuspendThread(IntPtr handle);
+[DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+'@
+        }
         # 2 = THREAD_SUSPEND_RESUME
         $handle = [K32.Thread]::OpenThread(2, $false, [uint32]$thread.Id)
         if ($handle -eq [IntPtr]::Zero) { continue }
@@ -41,6 +42,6 @@ foreach ($proc in (Get-Process -Name wslhost,wsl -ErrorAction SilentlyContinue))
 
 # Keep a bounded heartbeat separate from the append-only action log, so a
 # successful task with zero matches is distinguishable from a task that did
-# not run without growing a log every five minutes.
+# not run without growing a log every ten minutes.
 "{0:yyyy-MM-dd HH:mm:ss} processes={1} threads={2} suspended={3}" -f $now, $processCount, $threadCount, $suspendedCount |
     Set-Content -Path $status

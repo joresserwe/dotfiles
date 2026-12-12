@@ -21,16 +21,35 @@ $cwd = $d.workspace.current_dir
 $dir = Split-Path -Leaf $cwd
 $line1 += $SEP + "$E[38;5;75m $dir$R"
 
-$branch = git -C $cwd branch --show-current 2>$null
-if ($branch) {
-    $staged = 0; $modified = 0; $untracked = 0
-    $status = git -C $cwd status --porcelain 2>$null
-    foreach ($l in $status) {
-        if ($l.Length -lt 2) { continue }
-        if ($l[0] -eq '?') { $untracked++; continue }
-        if ($l[0] -ne ' ') { $staged++ }
-        if ($l[1] -ne ' ') { $modified++ }
+$branch = ''
+$staged = 0; $modified = 0; $untracked = 0
+if ($cwd) {
+    $status = @(git --no-optional-locks -C $cwd status --porcelain=v1 -b 2>$null)
+    if ($status.Count -gt 0 -and $status[0].StartsWith('## ')) {
+        $b = $status[0].Substring(3)
+        if ($b -eq 'HEAD' -or $b.StartsWith('HEAD (no branch)')) {
+            $branch = ''
+        } else {
+            if ($b.StartsWith('No commits yet on ')) { $b = $b.Substring(18) }
+            elseif ($b.StartsWith('Initial commit on ')) { $b = $b.Substring(18) }
+            $dots = $b.IndexOf('...')
+            if ($dots -ge 0) { $b = $b.Substring(0, $dots) }
+            $sp = $b.IndexOf(' ')
+            if ($sp -ge 0) { $b = $b.Substring(0, $sp) }
+            $branch = $b
+        }
+        if ($branch) {
+            for ($i = 1; $i -lt $status.Count; $i++) {
+                $l = $status[$i]
+                if ($l.Length -lt 2) { continue }
+                if ($l[0] -eq '?') { $untracked++; continue }
+                if ($l[0] -ne ' ') { $staged++ }
+                if ($l[1] -ne ' ') { $modified++ }
+            }
+        }
     }
+}
+if ($branch) {
     $g = "$E[38;5;114m $branch$R"
     if ($staged)    { $g += " $E[38;5;114m●$staged$R" }
     if ($modified)  { $g += " $E[38;5;221m~$modified$R" }

@@ -89,6 +89,7 @@ held_slots: list[subprocess.Popen] = []
 pending_targets: dict[int, str] = {}
 active_watches: dict[tuple[int, str], asyncio.Task] = {}
 WSL: dict = {}
+_instance_mutex = None
 
 
 def load_json(path: Path) -> dict:
@@ -489,7 +490,9 @@ async def winos_guard(arg: str) -> str:
     view = GUARD_VIEWS.get(arg.strip().lower())
     if view is None:
         raise RuntimeError("사용법: /guard [status|report|check|help]")
-    sides = [("Windows", [sys.executable, "-I", "-B", str(MIRROR / "guard/winos/windows.py"), *view])]
+    exe = Path(sys.executable)
+    py = exe.with_name("python.exe") if not MAC and exe.name.lower() == "pythonw.exe" else exe
+    sides = [("Windows", [str(py if py.exists() else exe), "-I", "-B", str(MIRROR / "guard/winos/windows.py"), *view])]
     if view != ["guide"]:
         sides.append(("WSL", [
             "wsl.exe", "-d", CFG["wsl_distro"], "-e", "/usr/bin/python3", "-I", "-B",
@@ -541,7 +544,10 @@ def ago(since: float) -> str:
 def sessions_argv(*extra: str) -> list[str]:
     if MAC:
         return [sys.executable, str(MIRROR / "telegram-bot/sessions.py"), *extra]
-    return wsl_script("sessions.py", *extra)
+    return [
+        "wsl.exe", "-d", CFG["wsl_distro"], "-e", "/usr/bin/python3", "-I", "-B",
+        f"{CFG['wsl_dotfiles']}/telegram-bot/sessions.py", *extra,
+    ]
 
 
 def render_session(s: dict) -> str:
@@ -1423,6 +1429,20 @@ def register_handlers(app: Application) -> None:
 
 
 def main() -> int:
+    global _instance_mutex
+    if "--print-pythonw" in sys.argv[1:]:
+        exe = Path(sys.executable)
+        pyw = exe.with_name("pythonw.exe")
+        print(pyw if pyw.exists() else exe)
+        return 0
+    if not MAC:
+        import ctypes.wintypes as wt
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = wt.HANDLE
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+        _instance_mutex = kernel32.CreateMutexW(None, False, "Local\\dotfiles-telegram-bot")
+        if ctypes.get_last_error() == 183:
+            return 0
     APP_DIR.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(APP_DIR / "bot.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
     logging.basicConfig(level=logging.INFO, handlers=[handler], format="%(asctime)s %(levelname)s %(name)s: %(message)s")

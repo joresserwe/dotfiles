@@ -539,6 +539,18 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
   else
     log_skip "win32yank already installed (${WIN32YANK_VERSION})"
   fi
+
+  ensure_dir "$HOME/.local/bin"
+  for win_bin in \
+    /mnt/c/Windows/System32/clip.exe \
+    /mnt/c/Windows/explorer.exe \
+    /mnt/c/Windows/System32/schtasks.exe \
+    /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe \
+    /mnt/c/Windows/System32/cmd.exe; do
+    if [ -f "$win_bin" ]; then
+      create_link "$win_bin" "$HOME/.local/bin/${win_bin##*/}"
+    fi
+  done
 else
   log_skip "win32yank: not running under WSL"
 fi
@@ -655,11 +667,22 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
 
   win_localappdata_raw="$(cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r')"
   if [[ -n "$win_localappdata_raw" ]]; then
-    gdu_win=("$(wslpath "$win_localappdata_raw")"/Microsoft/WinGet/Packages/dundee.gdu_*/gdu_windows_amd64.exe)
+    win_localappdata_wsl="$(wslpath "$win_localappdata_raw")"
+    gdu_win=("$win_localappdata_wsl"/Microsoft/WinGet/Packages/dundee.gdu_*/gdu_windows_amd64.exe)
     if [[ -f "${gdu_win[0]}" ]]; then
       create_link "${gdu_win[0]}" "$HOME/.local/bin/gdu.exe"
     else
       log_skip "gdu.exe: dundee.gdu not found under WinGet/Packages"
+    fi
+    btm_win=("$win_localappdata_wsl"/Microsoft/WinGet/Packages/Clement.Bottom_*/btm.exe)
+    if [[ -f "${btm_win[0]}" ]]; then
+      create_link "${btm_win[0]}" "$HOME/.local/bin/btm.exe"
+    elif [[ -f "$win_localappdata_wsl/Microsoft/WinGet/Links/btm.exe" ]]; then
+      create_link "$win_localappdata_wsl/Microsoft/WinGet/Links/btm.exe" "$HOME/.local/bin/btm.exe"
+    elif [[ -f "/mnt/c/Program Files/bottom/btm.exe" ]]; then
+      create_link "/mnt/c/Program Files/bottom/btm.exe" "$HOME/.local/bin/btm.exe"
+    else
+      log_skip "btm.exe: Clement.Bottom not found under WinGet/Packages"
     fi
   fi
 
@@ -802,14 +825,13 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
       log_skip "Windows Terminal: settings.json not found"
     fi
 
-    terminal_vbs_win="${dotfiles_win}\\winget\\open-terminal.vbs"
     if register_task 'wsl-terminal' "
-      \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"$terminal_vbs_win\"'
+      \$act = New-ScheduledTaskAction -Execute \"\$env:LOCALAPPDATA\\Microsoft\\WindowsApps\\wt.exe\" -Argument '-f -p Terminal'
       \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances Parallel -ExecutionTimeLimit (New-TimeSpan -Minutes 1) -Priority 4
       \$prn = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Highest
       Register-ScheduledTask -TaskName 'wsl-terminal' -Action \$act -Settings \$set -Principal \$prn -Force | Out-Null
     "; then
-      log_done "Scheduled Task 'wsl-terminal' registered (on demand, Highest -> $terminal_vbs_win)"
+      log_done "Scheduled Task 'wsl-terminal' registered (on demand, Highest -> wt.exe -f -p Terminal)"
     else
       log_manual "Scheduled Task 'wsl-terminal' NOT registered: $REGISTER_TASK_ERROR"
     fi
@@ -839,7 +861,7 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
     # Claude Code (Windows side): render settings.windows.json into
     # %USERPROFILE%\.claude\settings.json with the machine's mirror path
     # substituted (the statusLine command needs an absolute path — no env
-    # var expansion is guaranteed there). statusline.ps1 itself runs from
+    # var expansion is guaranteed there). statusline.cjs itself runs from
     # the mirror, so script edits propagate via the Hyper+C sync without
     # re-running this installer. The macOS/WSL counterpart is the shared
     # claude/settings.json symlink + claude/statusline.sh (jq-based).
@@ -854,7 +876,7 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
       sed "s|__DOTFILES_WIN__|$dotfiles_win_fwd|g" \
         "$DOTFILES_PATH/claude/settings.windows.json" > "$claude_win_dir/settings.json"
     fi
-    log_done "Claude Code (Windows): settings.json rendered (statusline -> $dotfiles_win_fwd/claude/statusline.ps1)"
+    log_done "Claude Code (Windows): settings.json rendered (statusline -> $dotfiles_win_fwd/claude/statusline.cjs)"
   else
     log_skip "dotfiles mirror: could not resolve %USERPROFILE%"
   fi
@@ -1047,16 +1069,23 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
     # MUST be local (not UNC) — at logon WSL VM isn't up yet so UNC is dead;
     # the mirror satisfies that.
     snapshot_local_win="${dotfiles_win}\\glazewm\\cold-boot-snapshot.ps1"
-    if register_task 'winkey-cold-boot-snapshot' "
-      \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"$run_hidden_win\" \"$snapshot_local_win\"'
-      \$trg = New-ScheduledTaskTrigger -AtLogOn -User \$env:USERNAME
-      \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
-      \$prn = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Limited
-      Register-ScheduledTask -TaskName 'winkey-cold-boot-snapshot' -Action \$act -Trigger \$trg -Settings \$set -Principal \$prn -Force | Out-Null
-    "; then
-      log_done "Scheduled Task 'winkey-cold-boot-snapshot' registered (AtLogon → $snapshot_local_win)"
+    if [[ "${DOTFILES_COLD_BOOT_SNAPSHOT:-0}" == "1" ]]; then
+      if register_task 'winkey-cold-boot-snapshot' "
+        \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"$run_hidden_win\" \"$snapshot_local_win\"'
+        \$trg = New-ScheduledTaskTrigger -AtLogOn -User \$env:USERNAME
+        \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+        \$prn = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Limited
+        Register-ScheduledTask -TaskName 'winkey-cold-boot-snapshot' -Action \$act -Trigger \$trg -Settings \$set -Principal \$prn -Force | Out-Null
+      "; then
+        log_done "Scheduled Task 'winkey-cold-boot-snapshot' registered (AtLogon → $snapshot_local_win)"
+      else
+        log_manual "Scheduled Task 'winkey-cold-boot-snapshot' NOT registered: $REGISTER_TASK_ERROR"
+      fi
     else
-      log_manual "Scheduled Task 'winkey-cold-boot-snapshot' NOT registered: $REGISTER_TASK_ERROR"
+      powershell.exe -NoProfile -Command \
+        "Unregister-ScheduledTask -TaskName 'winkey-cold-boot-snapshot' -Confirm:\$false -EA SilentlyContinue | Out-Null" \
+        >/dev/null 2>&1 || true
+      log_skip "Scheduled Task 'winkey-cold-boot-snapshot' disabled (set DOTFILES_COLD_BOOT_SNAPSHOT=1 to enable)"
     fi
 
     # Primary AHK launcher at logon: Scheduled Task (AtLogon, no delay,
@@ -1127,8 +1156,23 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
     # makes Shell_NotifyIcon fail for every Medium app (see glazewm/reload-zebar.ps1).
     zebar_exe_win='C:\Program Files\glzr.io\Zebar\zebar.exe'
     if [[ -x '/mnt/c/Program Files/glzr.io/Zebar/zebar.exe' ]]; then
+      zebar_vbs_dir_wsl="$win_userprofile_wsl/AppData/Local/dotfiles"
+      mkdir -p "$zebar_vbs_dir_wsl"
+      zebar_vbs_wsl="$zebar_vbs_dir_wsl/zebar-launch.vbs"
+      cat > "$zebar_vbs_wsl" <<'EOF'
+Option Explicit
+Dim sh, dir
+Set sh = CreateObject("WScript.Shell")
+dir = sh.ExpandEnvironmentStrings("%DOTFILES_WIN%")
+If dir = "%DOTFILES_WIN%" Or dir = "" Then
+  dir = sh.ExpandEnvironmentStrings("%USERPROFILE%") & "\.dotfiles"
+End If
+sh.Environment("PROCESS")("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") = "--process-per-site --disable-background-networking --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,MediaRouter"
+sh.Run """C:\Program Files\glzr.io\Zebar\zebar.exe"" startup --config-dir """ & dir & "\zebar""", 0, False
+EOF
+      zebar_vbs_win="$(wslpath -w "$zebar_vbs_wsl")"
       if register_task 'zebar-launch' "
-        \$act = New-ScheduledTaskAction -Execute '$zebar_exe_win' -Argument 'startup --config-dir \"${dotfiles_win}\\zebar\"'
+        \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '//B \"$zebar_vbs_win\"'
         \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances Parallel -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4
         \$prn = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Limited
         Register-ScheduledTask -TaskName 'zebar-launch' -Action \$act -Settings \$set -Principal \$prn -Force | Out-Null
@@ -1173,14 +1217,15 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
   fi
 
   if [[ -n "${dotfiles_win:-}" && -n "${run_hidden_win:-}" ]]; then
-    keepalive_win="${dotfiles_win}\\winget\\wsl-keepalive.ps1"
+    keepalive_win="${dotfiles_win}\\winget\\wsl-keepalive.vbs"
     if register_task 'wsl-keepalive' "
-      \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"$run_hidden_win\" \"$keepalive_win\" \"-Distro\" \"$WSL_DISTRO_NAME\"'
+      \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '//B \"$keepalive_win\" \"$WSL_DISTRO_NAME\"'
       \$trg = New-ScheduledTaskTrigger -AtLogOn -User \$env:USERNAME
       \$trg.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Days 3650)).Repetition
-      \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
+      \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
       \$prn = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Highest
       Register-ScheduledTask -TaskName 'wsl-keepalive' -Action \$act -Trigger \$trg -Settings \$set -Principal \$prn -Force | Out-Null
+      Start-ScheduledTask -TaskName 'wsl-keepalive' -ErrorAction SilentlyContinue
     "; then
       log_done "Scheduled Task 'wsl-keepalive' registered (logon + every 10 min -> keeps $WSL_DISTRO_NAME running; wsl-autocompact pauses it)"
     else
@@ -1189,15 +1234,23 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
 
     if app_enabled telegram; then
       telegram_launch_win="${dotfiles_win}\\telegram-bot\\launch.ps1"
+      powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+        -File "$telegram_launch_win" -Prepare </dev/null >/dev/null 2>&1 || true
+      telegram_runner_win="${win_localappdata_raw:-${win_userprofile_raw}\\AppData\\Local}\\telegram-bot\\run.vbs"
       if register_task 'telegram-bot' "
-        \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"$run_hidden_win\" \"$telegram_launch_win\"'
+        \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '//B \"$telegram_runner_win\"'
         \$trg = New-ScheduledTaskTrigger -AtLogOn -User \$env:USERNAME
         \$trg.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Days 3650)).Repetition
-        \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
+        \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
         \$prn = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Highest
         Register-ScheduledTask -TaskName 'telegram-bot' -Action \$act -Trigger \$trg -Settings \$set -Principal \$prn -Force | Out-Null
+        Stop-ScheduledTask -TaskName 'telegram-bot' -ErrorAction SilentlyContinue
+        Get-CimInstance Win32_Process -Filter \"CommandLine LIKE '%telegram-bot%'\" -ErrorAction SilentlyContinue |
+          Where-Object { \$_.ProcessId -ne \$PID } |
+          ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-ScheduledTask -TaskName 'telegram-bot' -ErrorAction SilentlyContinue
       "; then
-        log_done "Scheduled Task 'telegram-bot' registered (logon + every 10 min -> $telegram_launch_win; configure with telegram-bot/setup.sh)"
+        log_done "Scheduled Task 'telegram-bot' registered (logon + every 10 min -> $telegram_runner_win; configure with telegram-bot/setup.sh)"
       else
         log_manual "Scheduled Task 'telegram-bot' NOT registered: $REGISTER_TASK_ERROR"
       fi
@@ -1242,12 +1295,12 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
     if register_task 'wslhost-watchdog' "
       \$act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"$run_hidden_win\" \"$watchdog_local_win\"'
       # Task Scheduler rejects [TimeSpan]::MaxValue as out of range (0x80041318), hence the bounded span.
-      \$trg = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
+      \$trg = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Days 3650)
       \$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
       \$prn = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive -RunLevel Limited
       Register-ScheduledTask -TaskName 'wslhost-watchdog' -Action \$act -Trigger \$trg -Settings \$set -Principal \$prn -Force | Out-Null
     "; then
-      log_done "Scheduled Task 'wslhost-watchdog' registered (every 5 min -> $watchdog_local_win)"
+      log_done "Scheduled Task 'wslhost-watchdog' registered (every 10 min -> $watchdog_local_win)"
     else
       log_manual "Scheduled Task 'wslhost-watchdog' NOT registered: $REGISTER_TASK_ERROR"
     fi

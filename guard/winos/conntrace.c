@@ -125,6 +125,7 @@ int main(int argc, char **argv)
     struct bpf_object *object;
     struct bpf_program *program;
     struct ring_buffer *ring = NULL;
+    struct sigaction action = {0};
     struct pidns ns;
     struct stat status;
     __u32 zero = 0;
@@ -168,10 +169,12 @@ int main(int argc, char **argv)
         goto done;
     }
 
-    signal(SIGTERM, stop);
-    signal(SIGINT, stop);
+    action.sa_handler = stop;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGTERM, &action, NULL);
+    sigaction(SIGINT, &action, NULL);
     while (!stopping) {
-        int polled = ring_buffer__poll(ring, 1000);
+        int polled = ring_buffer__poll(ring, -1);
 
         if (polled < 0 && polled != -EINTR) {
             fprintf(stderr, "ring buffer: %s\n", strerror(-polled));

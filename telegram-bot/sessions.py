@@ -196,9 +196,10 @@ def discover_kitty_sockets() -> list[str]:
 
 def terminal_map(children: dict[int, list[int]]) -> dict[int, dict]:
     mapping: dict[int, dict] = {}
-    kitten = kitten_bin()
+    sockets = discover_kitty_sockets()
+    kitten = kitten_bin() if sockets else None
     if kitten:
-        for uri in discover_kitty_sockets():
+        for uri in sockets:
             try:
                 out = subprocess.check_output(
                     [kitten, "@", "--to", uri, "ls"],
