@@ -185,6 +185,15 @@ foreach ($ext in '.txt', '.log', '.md', '.ini', '.cfg', '.conf', '.json', '.yaml
   Set-ItemProperty -Path $owp -Name 'NvimMemo' -Value '' -Type String -Force
 }
 
+$psPolicyKey = 'HKCU:\SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell'
+if (-not (Test-Path $psPolicyKey)) {
+  New-Item -Path $psPolicyKey -Force | Out-Null
+}
+$curPolicy = (Get-ItemProperty -Path $psPolicyKey -Name 'ExecutionPolicy' -ErrorAction SilentlyContinue).ExecutionPolicy
+if (-not $curPolicy -or $curPolicy -in @('Restricted', 'Undefined', 'AllSigned')) {
+  Set-ItemProperty -Path $psPolicyKey -Name 'ExecutionPolicy' -Value 'RemoteSigned' -Type String -Force
+}
+
 Add-Type -Namespace Win32 -Name ShellNotify -MemberDefinition @'
 [DllImport("shell32.dll")]
 public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);

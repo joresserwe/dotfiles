@@ -1,3 +1,6 @@
+if ($global:__DotfilesProfileLoaded) { return }
+$global:__DotfilesProfileLoaded = $true
+
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 if (-not $env:LANG) { $env:LANG = 'C.UTF-8' }
@@ -24,6 +27,7 @@ if (Test-Path -LiteralPath (Join-Path $gnuBin 'ls.exe')) {
       "if (`$MyInvocation.ExpectingInput) { `$input | & '$gnuBin\$n.exe' @args } else { & '$gnuBin\$n.exe' @args }"))
   }
   Set-Item -Path 'Function:global:ls' -Value ([scriptblock]::Create("& '$gnuBin\ls.exe' --color=auto @args"))
+  function global:l  { ls -alh @args }
   function global:ll { ls -alh @args }
   function global:la { ls -A @args }
 }
