@@ -1040,10 +1040,17 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
     # set -e (observed 2026-07-18). The `|| true` guards cover any other
     # Windows-side lock — legacy leftovers must never abort an install.
     powershell.exe -NoProfile -Command "
-      & taskkill.exe /F /IM AutoHotkey64.exe /T 2>&1 | Out-Null
-      \$deadline = (Get-Date).AddSeconds(3)
-      while ((Get-Date) -lt \$deadline -and (Get-Process AutoHotkey64 -EA SilentlyContinue)) {
-        Start-Sleep -Milliseconds 100
+      \$pids = @(
+        Get-CimInstance Win32_Process -Filter \"Name='AutoHotkey64.exe'\" -EA SilentlyContinue |
+          Where-Object { \$_.CommandLine -like '*winkey.ahk*' } |
+          Select-Object -ExpandProperty ProcessId
+      )
+      foreach (\$wpid in \$pids) { & taskkill.exe /F /PID \$wpid /T 2>&1 | Out-Null }
+      if (\$pids.Count -gt 0) {
+        \$deadline = (Get-Date).AddSeconds(3)
+        while ((Get-Date) -lt \$deadline -and (Get-Process -Id \$pids -EA SilentlyContinue)) {
+          Start-Sleep -Milliseconds 100
+        }
       }
     " >/dev/null 2>&1 || true
     rm -rf "$win_userprofile_wsl/.ahk" || log_skip "legacy ~/.ahk removal failed (locked?) — non-fatal"
@@ -1193,8 +1200,25 @@ EOF
     # never comes up (observed 2026-07-18). Task Scheduler rebuilds the env
     # from the registry at launch.
     if powershell.exe -NoProfile -Command \
-        "[bool](Get-Process glazewm -ErrorAction SilentlyContinue)" 2>/dev/null | tr -d '\r' | grep -qi '^true$'; then
+        "[bool](Get-Process glazewm,zebar -ErrorAction SilentlyContinue)" 2>/dev/null | tr -d '\r' | grep -qi '^true$'; then
       powershell.exe -NoProfile -Command "
+        try {
+          \$c = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'dotfiles-glazewm-cmd', [System.IO.Pipes.PipeDirection]::Out)
+          \$c.Connect(200)
+          \$b = [Text.Encoding]::UTF8.GetBytes(\"quit\`n\")
+          \$c.Write(\$b, 0, \$b.Length); \$c.Dispose()
+        } catch {}
+        Get-Process zebar -ErrorAction SilentlyContinue | ForEach-Object {
+          & taskkill.exe /F /T /PID \$_.Id 2>&1 | Out-Null
+        }
+        \$gcli = 'C:\Program Files\glzr.io\GlazeWM\cli\glazewm.exe'
+        if ((Get-Process glazewm -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath \$gcli)) {
+          & \$gcli command wm-exit 2>&1 | Out-Null
+          \$deadline = (Get-Date).AddSeconds(3)
+          while ((Get-Date) -lt \$deadline -and (Get-Process glazewm -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 150
+          }
+        }
         Stop-Process -Name glazewm -Force -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
         Start-ScheduledTask -TaskName 'winkey-glazewm-autostart'

@@ -23,6 +23,7 @@
 ; each hotkey handler is the best proxy for hook liveness.
 global lastHotkey := "never"
 global vmRawF13 := false, fgIsVm := false, fgIsSession := false, fgIsMacRustDesk := false, fgAltQExcluded := false
+global isRemoteSession := DllCall("user32\GetSystemMetrics", "Int", 0x1000) != 0  ; SM_REMOTESESSION
 MarkHotkey(name) {
     global lastHotkey
     lastHotkey := name . "@" . FormatTime(, "HH:mm:ss")
@@ -80,7 +81,7 @@ SetTimer(() => Rehook(), -5000)
 ; A liveness probe would have to inject a keystroke, and injected input resets
 ; the system idle timer — powering a blanked display back on and keeping the
 ; native display timeout from ever elapsing.
-SetTimer(() => (GameForeground() || hanjaHeld || macOptionHeld || macCommandHeld || vmWinHeld || GetKeyState("F13", "P") || GetKeyState("LAlt", "P")) || Rehook(), 60000)
+SetTimer(() => (GameForeground() || hanjaHeld || macOptionHeld || macCommandHeld || vmWinHeld || GetKeyState("F13", "P") || GetKeyState("LAlt", "P") || AsyncKeyDown(0x7C) || AsyncKeyDown(0xA4)) || Rehook(), 60000)
 
 ; --- Windows taskbar suppression ---------------------------------
 ; Hide Shell_TrayWnd (primary) + Shell_SecondaryTrayWnd (per extra monitor)
@@ -165,6 +166,9 @@ DllCall("wtsapi32\WTSRegisterSessionNotification", "Ptr", A_ScriptHwnd,
     "UInt", 0)  ; NOTIFY_FOR_THIS_SESSION
 OnMessage(0x02B1, SessionChanged)  ; WM_WTSSESSION_CHANGE
 SessionChanged(wParam, lParam, msg, hwnd) {
+    global isRemoteSession
+    if (wParam = 0x1 || wParam = 0x3)  ; WTS_CONSOLE_CONNECT / WTS_REMOTE_CONNECT
+        isRemoteSession := DllCall("user32\GetSystemMetrics", "Int", 0x1000) != 0
     if (wParam = 0x3)  ; WTS_REMOTE_CONNECT
         SetTimer(ReviveZebar, -3000)
 }
@@ -237,7 +241,7 @@ HyperWatch() {
         SetTimer(HyperWatch, 0)
         return missed := 0
     }
-    if hyperStale || GetKeyState("VK19", "P")
+    if hyperStale || GetKeyState("VK19", "P") || (isRemoteSession && AsyncKeyDown(0x19))
         return missed := 0
     if ++missed < 4
         return
@@ -1475,7 +1479,9 @@ MonitorImeState() {
     UpdateForegroundState(hwnd)
     if (macOptionHeld || macCommandHeld) && !fgIsMacRustDesk
         ReleaseMacModifiers()
-    if !fgIsSession {
+    ; In RDP/Tilon remote sessions every forwarded key is injected so physical
+    ; GetKeyState("...", "P") is always false while held; skip stuck-key releases there.
+    if !fgIsSession && !isRemoteSession {
         ReleaseStuckF13(false)
         if !hanjaHeld && !sessForward && !macOptionHeld && AsyncKeyDown(0xA4) && !GetKeyState("LAlt", "P") {
             DbgLog("LALT released (stuck)")

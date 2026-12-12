@@ -94,6 +94,26 @@ $lines = Replace-Between $lines 'BEGIN_GENERATED_WS_MOVE'    'END_GENERATED_WS_M
 # Write UTF-8 *without* BOM — glazewm's YAML parser treats a leading BOM as
 # a control char and refuses to load.
 $rendered = ($lines -join "`n") + "`n"
+$ahkShort = 'C:\PROGRA~1\AutoHotkey\v2\AutoHotkey64.exe'
+$ahkFull  = 'C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe'
+if (-not (Test-Path -LiteralPath $ahkShort) -and (Test-Path -LiteralPath $ahkFull)) {
+    $resolved = $null
+    try {
+        $cand = (New-Object -ComObject Scripting.FileSystemObject).GetFile($ahkFull).ShortPath
+        if ($cand -and ($cand -notmatch '\s') -and (Test-Path -LiteralPath $cand)) {
+            $resolved = $cand
+        }
+    } catch {}
+    if ($resolved) {
+        $rendered = $rendered.Replace($ahkShort, $resolved)
+    } else {
+        $rendered = [regex]::Replace(
+            $rendered,
+            "shell-exec --hide-window $([regex]::Escape($ahkShort)) ([^']+)",
+            { param($m) "shell-exec --hide-window cmd.exe /c `"`"$ahkFull`" $($m.Groups[1].Value)`"" }
+        )
+    }
+}
 $existing = if (Test-Path -LiteralPath $output) {
     ([System.IO.File]::ReadAllText($output, $utf8NoBom)) -replace "\r\n", "`n"
 } else { $null }

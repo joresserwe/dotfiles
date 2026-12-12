@@ -1517,6 +1517,7 @@ const RightStrip = React.memo(function RightStrip({
 function App() {
   const [out, setOut] = useState(providers.outputMap);
   useEffect(() => {
+    setOut(providers.outputMap);
     if (!SOFT_RENDER) {
       let raf = 0;
       let titleTimer = 0;

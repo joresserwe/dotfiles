@@ -27,10 +27,19 @@ $__log       = Join-Path $env:TEMP 'reload-ahk.log'
 
 "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') ENTER pid=$PID" | Add-Content -Path $__log -EA SilentlyContinue
 
-& taskkill.exe /F /IM AutoHotkey64.exe /T 2>&1 | Out-Null
-$deadline = (Get-Date).AddSeconds(3)
-while ((Get-Date) -lt $deadline -and (Get-Process AutoHotkey64 -EA SilentlyContinue)) {
-  Start-Sleep -Milliseconds 100
+$winkeyPids = @(
+  Get-CimInstance Win32_Process -Filter "Name='AutoHotkey64.exe'" -EA SilentlyContinue |
+    Where-Object { $_.CommandLine -like '*winkey.ahk*' } |
+    Select-Object -ExpandProperty ProcessId
+)
+foreach ($wpid in $winkeyPids) {
+  & taskkill.exe /F /PID $wpid /T 2>&1 | Out-Null
+}
+if ($winkeyPids.Count -gt 0) {
+  $deadline = (Get-Date).AddSeconds(3)
+  while ((Get-Date) -lt $deadline -and (Get-Process -Id $winkeyPids -EA SilentlyContinue)) {
+    Start-Sleep -Milliseconds 100
+  }
 }
 
 # 300ms breather — lets glazewm finish its own hook reinstall (triggered by
