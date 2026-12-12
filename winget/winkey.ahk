@@ -302,9 +302,19 @@ SessionWindows() {
                 remote.Push(hwnd)
         }
     }
+    oneRem := []
+    for hwnd in WinGetList("ahk_exe 1Remote.exe") {
+        try {
+            if DllCall("IsWindowVisible", "Ptr", hwnd) && InStr(WinGetTitle(hwnd), " - 1Remote")
+                oneRem.Push(hwnd)
+        }
+    }
     SortByHwnd(list)
     SortByHwnd(remote)
+    SortByHwnd(oneRem)
     for hwnd in remote
+        list.Push(hwnd)
+    for hwnd in oneRem
         list.Push(hwnd)
     if list.Length > StrLen(SESSION_KEYS)
         list.Length := StrLen(SESSION_KEYS)
@@ -378,8 +388,13 @@ IsTilon(hwnd) {
     return false
 }
 
+IsOneRemote(hwnd) {
+    try return WinGetProcessName(hwnd) = "1Remote.exe" && InStr(WinGetTitle(hwnd), " - 1Remote")
+    return false
+}
+
 IsSession(hwnd) {
-    if IsTilon(hwnd)
+    if IsTilon(hwnd) || IsOneRemote(hwnd)
         return true
     try return WinGetProcessName(hwnd) = "rustdesk.exe" && InStr(WinGetTitle(hwnd), " - Remote Desktop")
     return false
@@ -411,6 +426,8 @@ SessionName(hwnd) {
     title := WinGetTitle(hwnd)
     if IsTilon(hwnd)
         return title
+    if IsOneRemote(hwnd)
+        return RegExReplace(title, " - 1Remote.*$")
     return RegExReplace(RegExReplace(title, " - Remote Desktop.*$"), "^.*@")
 }
 
@@ -584,9 +601,9 @@ SessionFocus(hwnd) {
     WinActivate(hwnd)
     WinWaitActive(hwnd, , 1)
     if IsSession(hwnd)
-        try ControlFocus(IsTilon(hwnd) ? "IHWindowClass1" : "FLUTTERVIEW1", hwnd)
+        try ControlFocus(IsTilon(hwnd) || IsOneRemote(hwnd) ? "IHWindowClass1" : "FLUTTERVIEW1", hwnd)
     CursorInto(hwnd)
-    if IsTilon(hwnd) {
+    if IsTilon(hwnd) || IsOneRemote(hwnd) {
         Sleep(50)
         Rehook()
     }
@@ -1398,10 +1415,11 @@ GameForeground(hwnd := 0) {
 
 UpdateForegroundState(hwnd := 0) {
     global fgIsVm, fgIsSession, fgIsMacRustDesk, fgAltQExcluded
-    static tilonTimerArmed := false, prevGrab := false, prevRdSession := false
+    static tilonTimerArmed := false, prevGrab := false, prevHookSession := false
     if !hwnd
         hwnd := WinExist("A")
     isRdSession := false
+    isOneRem := false
     isGrab := false
     if !hwnd {
         fgIsVm := false, fgIsSession := false, fgIsMacRustDesk := false, fgAltQExcluded := false
@@ -1413,10 +1431,12 @@ UpdateForegroundState(hwnd := 0) {
         fgIsVm := (exe = "AccordD64.exe")
         if (exe = "rustdesk.exe") {
             try isRdSession := InStr(WinGetTitle(hwnd), " - Remote Desktop") != 0
+        } else if (exe = "1Remote.exe") {
+            try isOneRem := InStr(WinGetTitle(hwnd), " - 1Remote") != 0
         }
-        fgIsSession := isTilon || isRdSession
+        fgIsSession := isTilon || isRdSession || isOneRem
         fgIsMacRustDesk := isRdSession ? CheckMacRustDesk(hwnd) : false
-        fgAltQExcluded := fgIsVm || fgIsMacRustDesk
+        fgAltQExcluded := fgIsVm || fgIsMacRustDesk || isOneRem
             || (exe = "League of Legends.exe") || (exe = "LeagueClientUx.exe") || (exe = "RiotClientUx.exe")
         isGrab := fgIsSession || (exe = "1Remote.exe") || (exe = "mstsc.exe")
     }
@@ -1435,12 +1455,13 @@ UpdateForegroundState(hwnd := 0) {
             SendEvent("{Blind}{LAlt up}")
         }
     }
-    if (!prevRdSession && isRdSession) {
+    isHookSession := isRdSession || isOneRem
+    if (!prevHookSession && isHookSession) {
         for delay in [120, 400, 1000]
             SetTimer(() => fgIsSession && Rehook(), -delay)
     }
     prevGrab := isGrab
-    prevRdSession := isRdSession
+    prevHookSession := isHookSession
     if (fgIsVm && !tilonTimerArmed) {
         tilonTimerArmed := true
         SetTimer(RehookUnderTilon, 200)
