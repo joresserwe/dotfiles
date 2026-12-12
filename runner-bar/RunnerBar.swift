@@ -32,16 +32,18 @@ final class FileScheme: NSObject, WKURLSchemeHandler {
         guard let url = task.request.url else { return }
         let parts = url.path.split(separator: "/").map(String.init)
         let body = parts.isEmpty || parts.contains(where: { $0.hasPrefix(".") }) ? nil : options.file(parts.joined(separator: "/"))
+        let ext = url.pathExtension.lowercased()
         let type: String
-        switch url.pathExtension {
+        switch ext {
         case "html": type = "text/html; charset=utf-8"
         case "css": type = "text/css; charset=utf-8"
         case "js": type = "text/javascript; charset=utf-8"
         case "woff2": type = "font/woff2"
         default: type = "application/octet-stream"
         }
+        let cacheControl = (ext == "woff2" || ext == "css" || ext == "js") ? "max-age=3600" : "no-store"
         let response = HTTPURLResponse(url: url, statusCode: body == nil ? 404 : 200, httpVersion: "HTTP/1.1",
-                                       headerFields: ["Content-Type": type, "Cache-Control": "no-store"])!
+                                       headerFields: ["Content-Type": type, "Cache-Control": cacheControl])!
         task.didReceive(response)
         task.didReceive(body ?? Data())
         task.didFinish()
@@ -122,7 +124,8 @@ struct DecodedRunner {
 
 final class FrameLoader {
     private let cacheDir: URL
-    private let queue = DispatchQueue(label: "com.dotfiles.runner-bar.loader", qos: .userInitiated)
+    let queue = DispatchQueue(label: "com.dotfiles.runner-bar.loader", qos: .userInitiated)
+    private let session: URLSession
     private let maxFrames = 20
     private let targetHeight: CGFloat = 20
 
@@ -130,6 +133,10 @@ final class FrameLoader {
         let home = FileManager.default.homeDirectoryForCurrentUser
         cacheDir = home.appendingPathComponent(".cache/runner-bar", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 20
+        session = URLSession(configuration: config)
     }
 
     func load(id: String, urls: [String], tint: Bool, completion: @escaping (DecodedRunner?) -> Void) {
@@ -140,6 +147,71 @@ final class FrameLoader {
                 completion(decoded)
             }
         }
+    }
+
+    func prepareFrames(decoded: DecodedRunner, rainbow: Bool, isDarkBar: Bool, completion: @escaping ([CGImage]) -> Void) {
+        if !decoded.tint {
+            completion(decoded.frames)
+            return
+        }
+        queue.async {
+            let frames = Self.buildTintedFrames(decoded: decoded, rainbow: rainbow, isDarkBar: isDarkBar)
+            DispatchQueue.main.async {
+                completion(frames)
+            }
+        }
+    }
+
+    private static func tintCG(_ cg: CGImage, color: CGColor, space: CGColorSpace) -> CGImage? {
+        let w = cg.width
+        let h = cg.height
+        guard let ctx = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        let rect = CGRect(x: 0, y: 0, width: w, height: h)
+        ctx.clip(to: rect, mask: cg)
+        ctx.setFillColor(color)
+        ctx.fill(rect)
+        return ctx.makeImage()
+    }
+
+    private static func buildTintedFrames(decoded: DecodedRunner, rainbow: Bool, isDarkBar: Bool) -> [CGImage] {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        if rainbow {
+            let steps = 18
+            let sat: CGFloat = isDarkBar ? 0.58 : 0.78
+            let bri: CGFloat = isDarkBar ? 0.98 : 0.68
+            var all: [CGImage] = []
+            all.reserveCapacity(steps * decoded.frames.count)
+            for s in 0..<steps {
+                let color = NSColor(calibratedHue: CGFloat(s) / CGFloat(steps), saturation: sat, brightness: bri, alpha: 1.0).cgColor
+                for cg in decoded.frames {
+                    if let tinted = tintCG(cg, color: color, space: cs) { all.append(tinted) }
+                }
+            }
+            return all.isEmpty ? decoded.frames : all
+        } else {
+            let mono = (isDarkBar ? NSColor(white: 0.96, alpha: 1) : NSColor(white: 0.1, alpha: 1)).cgColor
+            let tinted = decoded.frames.compactMap { tintCG($0, color: mono, space: cs) }
+            return tinted.isEmpty ? decoded.frames : tinted
+        }
+    }
+
+    private func fetchRemote(_ url: URL) -> Data? {
+        var fetched: Data?
+        let sem = DispatchSemaphore(value: 0)
+        let task = session.dataTask(with: url) { data, response, _ in
+            if let http = response as? HTTPURLResponse {
+                if (200..<300).contains(http.statusCode) { fetched = data }
+            } else if response != nil {
+                fetched = data
+            }
+            sem.signal()
+        }
+        task.resume()
+        _ = sem.wait(timeout: .now() + 25)
+        return fetched
     }
 
     private func fetchAndDecode(id: String, urls: [String], tint: Bool) -> DecodedRunner? {
@@ -153,7 +225,7 @@ final class FrameLoader {
             let cached = dir.appendingPathComponent("\(idx).\(ext)")
             var data = try? Data(contentsOf: cached)
             if data == nil || data?.isEmpty == true {
-                if let fetched = try? Data(contentsOf: url), !fetched.isEmpty {
+                if let fetched = fetchRemote(url), !fetched.isEmpty {
                     data = fetched
                     try? fetched.write(to: cached, options: .atomic)
                 }
@@ -261,6 +333,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     let loader = FrameLoader()
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let settingsURL: URL
+    let ioQueue = DispatchQueue(label: "com.dotfiles.runner-bar.io", qos: .utility)
 
     var settings = RunnerSettings()
     var decoded: DecodedRunner?
@@ -271,6 +344,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var currentFps: Double = 5.0
     var loading = false
     var loadGeneration = 0
+    var animGeneration = 0
 
     var cpuTimer: Timer?
     var screensSleeping = false
@@ -294,8 +368,12 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 
     func saveSettings() {
-        if let data = try? JSONEncoder().encode(settings) {
-            try? data.write(to: settingsURL, options: .atomic)
+        let snapshot = settings
+        let url = settingsURL
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 
@@ -381,21 +459,6 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         }
     }
 
-    private func tintCG(_ cg: CGImage, color: NSColor) -> CGImage? {
-        let w = cg.width
-        let h = cg.height
-        let cs = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        let rect = CGRect(x: 0, y: 0, width: w, height: h)
-        ctx.clip(to: rect, mask: cg)
-        ctx.setFillColor(color.cgColor)
-        ctx.fill(rect)
-        return ctx.makeImage()
-    }
-
     func installLayerAnimation() {
         guard let decoded, !decoded.frames.isEmpty, let button = item.button else { return }
         let canvasW = decoded.drawSize.width + decoded.pad * 2
@@ -411,30 +474,15 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         )
         CATransaction.commit()
 
-        let animFrames: [CGImage]
-        if decoded.tint {
-            if settings.rainbow {
-                let steps = 18
-                let sat: CGFloat = isDarkBar ? 0.58 : 0.78
-                let bri: CGFloat = isDarkBar ? 0.98 : 0.68
-                var all: [CGImage] = []
-                all.reserveCapacity(steps * decoded.frames.count)
-                for s in 0..<steps {
-                    let color = NSColor(calibratedHue: CGFloat(s) / CGFloat(steps), saturation: sat, brightness: bri, alpha: 1.0)
-                    for cg in decoded.frames {
-                        if let tinted = tintCG(cg, color: color) { all.append(tinted) }
-                    }
-                }
-                animFrames = all.isEmpty ? decoded.frames : all
-            } else {
-                let mono = isDarkBar ? NSColor(white: 0.96, alpha: 1) : NSColor(white: 0.1, alpha: 1)
-                let tinted = decoded.frames.compactMap { tintCG($0, color: mono) }
-                animFrames = tinted.isEmpty ? decoded.frames : tinted
-            }
-        } else {
-            animFrames = decoded.frames
+        animGeneration += 1
+        let gen = animGeneration
+        loader.prepareFrames(decoded: decoded, rainbow: settings.rainbow, isDarkBar: isDarkBar) { [weak self] animFrames in
+            guard let self, self.animGeneration == gen else { return }
+            self.applyLayerFrames(animFrames)
         }
+    }
 
+    private func applyLayerFrames(_ animFrames: [CGImage]) {
         spriteLayer.removeAnimation(forKey: "run")
         spriteLayer.contents = animFrames.first
         if animFrames.count > 1 {

@@ -24,7 +24,7 @@ menubar_app_build() {
 	fi
 	tmp=$(mktemp -d)
 	mkdir -p "$tmp/$name.app/Contents/MacOS"
-	if ! swiftc -O -swift-version 5 -o "$tmp/$name.app/Contents/MacOS/$name" "$source"; then
+	if ! swiftc -O -whole-module-optimization -swift-version 5 -o "$tmp/$name.app/Contents/MacOS/$name" "$source"; then
 		rm -rf "$tmp"
 		return 1
 	fi

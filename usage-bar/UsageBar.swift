@@ -532,6 +532,8 @@ final class Controller: NSObject, NSApplicationDelegate {
     var values: [Double?] = [nil, nil]
     var trail: [[String: Any]] = []
     var timer: Timer?
+    var timerInterval: TimeInterval = 0
+    var screensSleeping = false
     var sampling = false
     var nextProcessSample = Date.distantPast
     struct BarSignature: Equatable {
@@ -542,14 +544,23 @@ final class Controller: NSObject, NSApplicationDelegate {
     var panel: KeyPanel?
     var panelView: WKWebView?
     var panelReady = false
+    var panelLoadID = 0
+    var pendingSampleJSON: String?
     var panelUnloadTask: DispatchWorkItem?
     var lastBar: BarSignature?
     var toneWatch: NSKeyValueObservation?
     var clickPoint: NSPoint?
     var outsideClicks: Any?
-    var pending: [[String: Any]] = []
-    let caption = NSFont.systemFont(ofSize: 7.5, weight: .semibold)
-    let digits = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
+    static let caption = NSFont.systemFont(ofSize: 7.5, weight: .semibold)
+    static let digits = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
+    static let darkLabels: [(text: NSAttributedString, size: NSSize)] = labels.prefix(2).map { label in
+        let s = NSAttributedString(string: label, attributes: [.font: caption, .foregroundColor: NSColor(white: 1, alpha: 0.95)])
+        return (s, s.size())
+    }
+    static let lightLabels: [(text: NSAttributedString, size: NSSize)] = labels.prefix(2).map { label in
+        let s = NSAttributedString(string: label, attributes: [.font: caption, .foregroundColor: NSColor(white: 0, alpha: 0.85)])
+        return (s, s.size())
+    }
 
     init(_ options: Options) {
         self.options = options
@@ -568,26 +579,33 @@ final class Controller: NSObject, NSApplicationDelegate {
         ws.addObserver(self, selector: #selector(screensDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         ws.addObserver(self, selector: #selector(screensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         tick()
-        startTimer()
+        startTimer(interval: 3.0)
     }
 
-    func startTimer() {
-        guard timer == nil else { return }
-        let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
-        t.tolerance = 0.25
+    func startTimer(interval: TimeInterval? = nil) {
+        guard !screensSleeping else { return }
+        let wanted = interval ?? (panelOpen ? 1.0 : 3.0)
+        if timer != nil, timerInterval == wanted { return }
+        timer?.invalidate()
+        let t = Timer.scheduledTimer(withTimeInterval: wanted, repeats: true) { [weak self] _ in self?.tick() }
+        t.tolerance = wanted * 0.25
         timer = t
+        timerInterval = wanted
     }
 
     func stopTimer() {
         timer?.invalidate()
         timer = nil
+        timerInterval = 0
     }
 
     @objc func screensDidSleep() {
+        screensSleeping = true
         stopTimer()
     }
 
     @objc func screensDidWake() {
+        screensSleeping = false
         tick()
         startTimer()
     }
@@ -598,8 +616,12 @@ final class Controller: NSObject, NSApplicationDelegate {
         let cpu = sampler.cpu()
         values = [cpu, sampler.memory()]
         let point: [Any] = [cpu ?? NSNull(), sampler.gpu() ?? NSNull()] + sampler.io()
+        let nowMs = (Date().timeIntervalSince1970 * 1000).rounded()
+        while trail.count > 1, let first = trail.first?["t"] as? Double, nowMs - first > 61_500 {
+            trail.removeFirst()
+        }
         if trail.count >= 60 { trail.removeFirst(trail.count - 59) }
-        trail.append(["t": (Date().timeIntervalSince1970 * 1000).rounded(), "values": point])
+        trail.append(["t": nowMs, "values": point])
         draw()
         if panelOpen, Date() >= nextProcessSample { sampleProcesses() }
     }
@@ -613,7 +635,8 @@ final class Controller: NSObject, NSApplicationDelegate {
             apps[app.processIdentifier] = RunningApp(name: app.localizedName ?? "", bundle: app.bundleURL?.path,
                                                      regular: app.activationPolicy == .regular)
         }
-        let open = panelReady && panelOpen
+        let open = panelOpen
+        let loadID = panelLoadID
         let trail = self.trail
         queue.async { [weak self] in
             guard let self else { return }
@@ -621,12 +644,20 @@ final class Controller: NSObject, NSApplicationDelegate {
             let json = (try? JSONSerialization.data(withJSONObject: data)).map { String(decoding: $0, as: UTF8.self) }
             DispatchQueue.main.async {
                 self.sampling = false
-                if !open, self.panelReady, self.panelOpen {
-                    self.sampleProcesses()
+                guard loadID == self.panelLoadID else {
+                    if self.panelOpen {
+                        self.nextProcessSample = .distantPast
+                        self.sampleProcesses()
+                    }
                     return
                 }
-                guard let json, self.panelReady else { return }
-                self.panelView?.evaluateJavaScript("window.usageSample?.(\(json))")
+                guard let json else { return }
+                if self.panelReady {
+                    self.pendingSampleJSON = nil
+                    self.panelView?.evaluateJavaScript("window.usageSample?.(\(json))")
+                } else if self.panelOpen {
+                    self.pendingSampleJSON = json
+                }
             }
         }
     }
@@ -641,20 +672,26 @@ final class Controller: NSObject, NSApplicationDelegate {
         let ink = NSColor(white: dark ? 1 : 0, alpha: 1)
         let primary = ink.withAlphaComponent(dark ? 0.95 : 0.85)
         let track = ink.withAlphaComponent(dark ? 0.22 : 0.15)
-        let meters = values.indices.map { index in
-            (name: NSAttributedString(string: Self.labels[index], attributes: [.font: caption, .foregroundColor: primary]),
-             value: NSAttributedString(string: ints[index].map(String.init) ?? "–",
-                                       attributes: [.font: digits, .foregroundColor: primary]),
-             fraction: min(max(Double(ints[index] ?? 0) / 100, 0), 1),
-             tone: tones[index])
+        let cachedLabels = dark ? Self.darkLabels : Self.lightLabels
+        let meters = values.indices.map { index -> (name: NSAttributedString, nameWidth: CGFloat, value: NSAttributedString, valueWidth: CGFloat, fraction: Double, tone: NSColor) in
+            let valStr = NSAttributedString(string: ints[index].map(String.init) ?? "–",
+                                            attributes: [.font: Self.digits, .foregroundColor: primary])
+            return (name: cachedLabels[index].text,
+                    nameWidth: cachedLabels[index].size.width,
+                    value: valStr,
+                    valueWidth: valStr.size().width,
+                    fraction: min(max(Double(ints[index] ?? 0) / 100, 0), 1),
+                    tone: tones[index])
         }
         let ring: CGFloat = 18
-        let column = meters.map { max($0.name.size().width, $0.value.size().width) }.max() ?? 0
+        let column = meters.map { max($0.nameWidth, $0.valueWidth) }.max() ?? 0
         let slot = ceil(ring + 3 + column)
         let gap: CGFloat = 5
         let pad: CGFloat = 6
         let width = pad * 2 + slot * CGFloat(meters.count) + gap * CGFloat(meters.count - 1)
-        let image = NSImage(size: NSSize(width: width, height: 22), flipped: true) { [caption, digits] _ in
+        let caption = Self.caption
+        let digits = Self.digits
+        let image = NSImage(size: NSSize(width: width, height: 22), flipped: true) { _ in
             let top = 2 + digits.ascender
             let bottom = 21 + digits.descender
             for (index, meter) in meters.enumerated() {
@@ -706,11 +743,20 @@ final class Controller: NSObject, NSApplicationDelegate {
     }
 
     @objc func reloadPanel() {
+        panelLoadID &+= 1
         panelReady = false
+        pendingSampleJSON = nil
+        queue.async { [weak self] in self?.processes.sentIcons.removeAll() }
         panelView?.reload()
+        nextProcessSample = .distantPast
+        sampleProcesses()
     }
 
     func makePanel() -> KeyPanel {
+        panelLoadID &+= 1
+        panelReady = false
+        pendingSampleJSON = nil
+        queue.async { [weak self] in self?.processes.sentIcons.removeAll() }
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(scheme, forURLScheme: FileScheme.name)
         config.userContentController.add(Relay { [weak self] in self?.received($0) }, name: "usage")
@@ -753,7 +799,8 @@ final class Controller: NSObject, NSApplicationDelegate {
         panel.invalidateShadow()
         item.button?.highlight(true)
         nextProcessSample = .distantPast
-        sampleProcesses()
+        startTimer(interval: 1.0)
+        tick()
         if outsideClicks == nil {
             outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
                 self?.hidePanel()
@@ -764,12 +811,19 @@ final class Controller: NSObject, NSApplicationDelegate {
     func hidePanel() {
         panel?.orderOut(nil)
         item.button?.highlight(false)
+        pendingSampleJSON = nil
+        startTimer(interval: 3.0)
         if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
         outsideClicks = nil
         panelUnloadTask?.cancel()
         let task = DispatchWorkItem { [weak self] in
             guard let self, !self.panelOpen else { return }
             self.panelReady = false
+            self.pendingSampleJSON = nil
+            self.queue.async { [weak self] in
+                self?.processes.kernelRow = nil
+                self?.processes.kernel = nil
+            }
             self.panelView?.configuration.userContentController.removeScriptMessageHandler(forName: "usage")
             self.panel?.contentView = nil
             self.panelView = nil
@@ -804,9 +858,13 @@ final class Controller: NSObject, NSApplicationDelegate {
         switch type {
         case "ready":
             panelReady = true
-            queue.async { [weak self] in self?.processes.sentIcons.removeAll() }
-            nextProcessSample = .distantPast
-            sampleProcesses()
+            if let json = pendingSampleJSON {
+                pendingSampleJSON = nil
+                panelView?.evaluateJavaScript("window.usageSample?.(\(json))")
+            } else if !sampling {
+                nextProcessSample = .distantPast
+                sampleProcesses()
+            }
         case "close":
             hidePanel()
         case "height":

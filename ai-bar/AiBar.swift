@@ -30,16 +30,18 @@ final class FileScheme: NSObject, WKURLSchemeHandler {
         guard let url = task.request.url else { return }
         let parts = url.path.split(separator: "/").map(String.init)
         let body = parts.isEmpty || parts.contains(where: { $0.hasPrefix(".") }) ? nil : options.file(parts.joined(separator: "/"))
+        let ext = url.pathExtension.lowercased()
         let type: String
-        switch url.pathExtension {
+        switch ext {
         case "html": type = "text/html; charset=utf-8"
         case "css": type = "text/css; charset=utf-8"
         case "js": type = "text/javascript; charset=utf-8"
         case "woff2": type = "font/woff2"
         default: type = "application/octet-stream"
         }
+        let cacheControl = (ext == "woff2" || ext == "css" || ext == "js") ? "max-age=3600" : "no-store"
         let response = HTTPURLResponse(url: url, statusCode: body == nil ? 404 : 200, httpVersion: "HTTP/1.1",
-                                       headerFields: ["Content-Type": type, "Cache-Control": "no-store"])!
+                                       headerFields: ["Content-Type": type, "Cache-Control": cacheControl])!
         task.didReceive(response)
         task.didReceive(body ?? Data())
         task.didFinish()
@@ -105,10 +107,16 @@ final class UsageCollector {
 
     let cacheURL: URL
     let settingsURL: URL
-    private let workQueue = DispatchQueue(label: "com.dotfiles.ai-bar.collector", attributes: .concurrent)
+    private let workQueue = DispatchQueue(label: "com.dotfiles.ai-bar.collector", qos: .utility)
+    private let ioQueue = DispatchQueue(label: "com.dotfiles.ai-bar.io", qos: .utility)
     private let lock = NSLock()
     private let formatterLock = NSLock()
     private let isoFormatter = ISO8601DateFormatter()
+    private let isoFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
     private let posixLocale = Locale(identifier: "en_US_POSIX")
     private var dateFormatters: [String: DateFormatter] = [:]
     private var isFetching = false
@@ -137,8 +145,11 @@ final class UsageCollector {
     }
 
     func saveSettings(_ settings: AiSettings) {
-        if let data = try? JSONEncoder().encode(settings) {
-            try? data.write(to: settingsURL, options: .atomic)
+        let url = settingsURL
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(settings) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 
@@ -173,8 +184,11 @@ final class UsageCollector {
 
     func saveCache(providers: [ProviderQuota], lastRefreshAt: String?) {
         let payload = CachedPayload(providers: providers, lastRefreshAt: lastRefreshAt)
-        if let data = try? JSONEncoder().encode(payload) {
-            try? data.write(to: cacheURL, options: .atomic)
+        let url = cacheURL
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(payload) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 
@@ -208,10 +222,10 @@ final class UsageCollector {
         return isoFormatter.string(from: date)
     }
 
-    private func isoDate(from string: String) -> Date? {
+    func isoDate(from string: String) -> Date? {
         formatterLock.lock()
         defer { formatterLock.unlock() }
-        return isoFormatter.date(from: string)
+        return isoFormatter.date(from: string) ?? isoFractionalFormatter.date(from: string)
     }
 
     private func parseDate(_ text: String, format: String, timeZone: TimeZone) -> Date? {
@@ -262,14 +276,10 @@ final class UsageCollector {
             return
         }
 
-        let group = DispatchGroup()
-        let binary = resolveBinary()
-
-        for spec in activeSpecs {
-            group.enter()
-            workQueue.async { [weak self] in
-                defer { group.leave() }
-                guard let self else { return }
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let binary = self.resolveBinary()
+            for spec in activeSpecs {
                 let previous = existingMap[spec.id]
                 let result: ProviderQuota
                 if let binary {
@@ -287,20 +297,16 @@ final class UsageCollector {
                     onPartial(result)
                 }
             }
-        }
 
-        group.notify(queue: .main) { [weak self] in
-            var rerun = false
-            var ts = ""
-            if let self {
-                self.lock.lock()
-                rerun = self.pendingRefresh
-                self.isFetching = false
-                self.pendingRefresh = false
-                self.lock.unlock()
-                ts = self.isoString()
+            self.lock.lock()
+            let rerun = self.pendingRefresh
+            self.isFetching = false
+            self.pendingRefresh = false
+            self.lock.unlock()
+            let ts = self.isoString()
+            DispatchQueue.main.async {
+                onComplete(ts, rerun)
             }
-            onComplete(ts, rerun)
         }
     }
 
@@ -556,17 +562,675 @@ final class UsageCollector {
     }
 }
 
+enum SvgIcons {
+    private static let antigravityD = "M8 1.4C10.5 4.2 12.8 8.7 14 14.3c-1.8-.8-3.2-2-4.4-3.5-.9-1.1-2.3-1.1-3.2 0-1.2 1.5-2.6 2.7-4.4 3.5C3.2 8.7 5.5 4.2 8 1.4Z"
+    private static let claudeD = "m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"
+    private static let kiroD = "M6.23 18.27C3.87 23.49 8.9 24.81 12.6 21.75C13.69 25.18 17.77 22.62 19.24 19.96C22.47 14.1 21.16 8.13 20.83 6.9C18.54 -1.5 7.06 -1.51 5.09 6.94C4.63 8.42 4.62 10.11 4.36 11.85C4.24 12.74 4.14 13.3 3.8 14.22C3.6 14.76 3.34 15.23 2.91 16.03C2.25 17.27 2.53 19.65 5.92 18.41L6.24 18.27H6.23Z"
+    private static let codexD = "M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"
+
+    static let cached: [String: (path: CGPath, viewBox: CGFloat)] = [
+        "antigravity": (parse(antigravityD), 16),
+        "claude": (parse(claudeD), 24),
+        "kiro": (parse(kiroD), 24),
+        "codex": (parse(codexD), 24),
+    ]
+    private static let kiroEyeColor = NSColor(srgbRed: 20 / 255, green: 17 / 255, blue: 26 / 255, alpha: 1)
+
+    static func draw(_ id: String, in rect: CGRect, color: NSColor, ctx: CGContext) {
+        let entry = cached[id] ?? cached["codex"]!
+        ctx.saveGState()
+        ctx.translateBy(x: rect.minX, y: rect.minY)
+        let scale = rect.width / entry.viewBox
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.addPath(entry.path)
+        ctx.setFillColor(color.cgColor)
+        ctx.fillPath()
+        if id == "kiro" {
+            ctx.setFillColor(kiroEyeColor.cgColor)
+            ctx.fillEllipse(in: CGRect(x: 13.08 - 1.44, y: 8.74 - 2.3, width: 2.88, height: 4.6))
+            ctx.fillEllipse(in: CGRect(x: 16.96 - 1.44, y: 8.74 - 2.3, width: 2.88, height: 4.6))
+        }
+        ctx.restoreGState()
+    }
+
+    private static func parse(_ d: String) -> CGPath {
+        let chars = Array(d.utf8)
+        let n = chars.count
+        var i = 0
+
+        func skipSep() {
+            while i < n && (chars[i] == 32 || chars[i] == 44 || chars[i] == 10 || chars[i] == 13 || chars[i] == 9) {
+                i += 1
+            }
+        }
+
+        func isCmd(_ b: UInt8) -> Bool {
+            (b >= 65 && b <= 90 || b >= 97 && b <= 122) && b != 69 && b != 101
+        }
+
+        func readFlag() -> Bool? {
+            skipSep()
+            guard i < n else { return nil }
+            let b = chars[i]
+            if b == 48 || b == 49 {
+                i += 1
+                return b == 49
+            }
+            return nil
+        }
+
+        func readNum() -> CGFloat? {
+            skipSep()
+            guard i < n, !isCmd(chars[i]) else { return nil }
+            let start = i
+            if chars[i] == 43 || chars[i] == 45 { i += 1 }
+            var hasDigits = false
+            while i < n && chars[i] >= 48 && chars[i] <= 57 { i += 1; hasDigits = true }
+            if i < n && chars[i] == 46 {
+                i += 1
+                while i < n && chars[i] >= 48 && chars[i] <= 57 { i += 1; hasDigits = true }
+            }
+            guard hasDigits else { i = start; return nil }
+            if i < n && (chars[i] == 69 || chars[i] == 101) {
+                let expStart = i
+                i += 1
+                if i < n && (chars[i] == 43 || chars[i] == 45) { i += 1 }
+                var expDigits = false
+                while i < n && chars[i] >= 48 && chars[i] <= 57 { i += 1; expDigits = true }
+                if !expDigits { i = expStart }
+            }
+            let str = String(decoding: chars[start..<i], as: UTF8.self)
+            return Double(str).map { CGFloat($0) }
+        }
+
+        let path = CGMutablePath()
+        var cur = CGPoint.zero
+        var subStart = CGPoint.zero
+        var cmd: UInt8 = 0
+
+        while true {
+            skipSep()
+            if i >= n { break }
+            if isCmd(chars[i]) {
+                cmd = chars[i]
+                i += 1
+            } else if cmd == 0 {
+                break
+            }
+
+            switch cmd {
+            case UInt8(ascii: "M"), UInt8(ascii: "m"):
+                guard let x = readNum(), let y = readNum() else { break }
+                let rel = cmd == UInt8(ascii: "m")
+                let pt = rel ? CGPoint(x: cur.x + x, y: cur.y + y) : CGPoint(x: x, y: y)
+                path.move(to: pt)
+                cur = pt
+                subStart = pt
+                cmd = rel ? UInt8(ascii: "l") : UInt8(ascii: "L")
+            case UInt8(ascii: "L"), UInt8(ascii: "l"):
+                guard let x = readNum(), let y = readNum() else { break }
+                let pt = cmd == UInt8(ascii: "l") ? CGPoint(x: cur.x + x, y: cur.y + y) : CGPoint(x: x, y: y)
+                path.addLine(to: pt)
+                cur = pt
+            case UInt8(ascii: "H"), UInt8(ascii: "h"):
+                guard let x = readNum() else { break }
+                let pt = CGPoint(x: cmd == UInt8(ascii: "h") ? cur.x + x : x, y: cur.y)
+                path.addLine(to: pt)
+                cur = pt
+            case UInt8(ascii: "V"), UInt8(ascii: "v"):
+                guard let y = readNum() else { break }
+                let pt = CGPoint(x: cur.x, y: cmd == UInt8(ascii: "v") ? cur.y + y : y)
+                path.addLine(to: pt)
+                cur = pt
+            case UInt8(ascii: "C"), UInt8(ascii: "c"):
+                guard let x1 = readNum(), let y1 = readNum(),
+                      let x2 = readNum(), let y2 = readNum(),
+                      let x = readNum(), let y = readNum() else { break }
+                let rel = cmd == UInt8(ascii: "c")
+                let c1 = rel ? CGPoint(x: cur.x + x1, y: cur.y + y1) : CGPoint(x: x1, y: y1)
+                let c2 = rel ? CGPoint(x: cur.x + x2, y: cur.y + y2) : CGPoint(x: x2, y: y2)
+                let pt = rel ? CGPoint(x: cur.x + x, y: cur.y + y) : CGPoint(x: x, y: y)
+                path.addCurve(to: pt, control1: c1, control2: c2)
+                cur = pt
+            case UInt8(ascii: "A"), UInt8(ascii: "a"):
+                guard let rx = readNum(), let ry = readNum(),
+                      let rot = readNum(),
+                      let large = readFlag(), let sweep = readFlag(),
+                      let x = readNum(), let y = readNum() else { break }
+                let pt = cmd == UInt8(ascii: "a") ? CGPoint(x: cur.x + x, y: cur.y + y) : CGPoint(x: x, y: y)
+                addArc(to: path, from: cur, end: pt, rx: abs(rx), ry: abs(ry), rotDeg: rot, large: large, sweep: sweep)
+                cur = pt
+            case UInt8(ascii: "Z"), UInt8(ascii: "z"):
+                path.closeSubpath()
+                cur = subStart
+                cmd = 0
+            default:
+                cmd = 0
+            }
+        }
+        return path
+    }
+
+    private static func addArc(
+        to path: CGMutablePath, from p1: CGPoint, end p2: CGPoint,
+        rx inRx: CGFloat, ry inRy: CGFloat, rotDeg: CGFloat, large: Bool, sweep: Bool
+    ) {
+        if p1 == p2 { return }
+        if inRx == 0 || inRy == 0 {
+            path.addLine(to: p2)
+            return
+        }
+        var rx = Double(inRx), ry = Double(inRy)
+        let phi = Double(rotDeg) * .pi / 180.0
+        let cosPhi = cos(phi), sinPhi = sin(phi)
+        let dx2 = Double(p1.x - p2.x) / 2.0
+        let dy2 = Double(p1.y - p2.y) / 2.0
+        let x1p = cosPhi * dx2 + sinPhi * dy2
+        let y1p = -sinPhi * dx2 + cosPhi * dy2
+
+        let rxSq = rx * rx, rySq = ry * ry
+        let x1pSq = x1p * x1p, y1pSq = y1p * y1p
+        let lambda = x1pSq / rxSq + y1pSq / rySq
+        if lambda > 1 {
+            let s = sqrt(lambda)
+            rx *= s
+            ry *= s
+        }
+        let rx2 = rx * rx, ry2 = ry * ry
+        let num = max(0, rx2 * ry2 - rx2 * y1pSq - ry2 * x1pSq)
+        let den = rx2 * y1pSq + ry2 * x1pSq
+        let coef = (large == sweep ? -1.0 : 1.0) * sqrt(den > 0 ? num / den : 0)
+        let cxp = coef * (rx * y1p / ry)
+        let cyp = coef * (-ry * x1p / rx)
+
+        let cx = cosPhi * cxp - sinPhi * cyp + Double(p1.x + p2.x) / 2.0
+        let cy = sinPhi * cxp + cosPhi * cyp + Double(p1.y + p2.y) / 2.0
+
+        func vecAngle(_ ux: Double, _ uy: Double, _ vx: Double, _ vy: Double) -> Double {
+            let dot = ux * vx + uy * vy
+            let len = sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+            let a = acos(max(-1, min(1, len > 0 ? dot / len : 1)))
+            return (ux * vy - uy * vx) < 0 ? -a : a
+        }
+
+        let ux = (x1p - cxp) / rx, uy = (y1p - cyp) / ry
+        let vx = (-x1p - cxp) / rx, vy = (-y1p - cyp) / ry
+        let theta1 = vecAngle(1, 0, ux, uy)
+        var dtheta = vecAngle(ux, uy, vx, vy)
+        if !sweep && dtheta > 0 { dtheta -= 2 * .pi }
+        if sweep && dtheta < 0 { dtheta += 2 * .pi }
+
+        let segs = max(1, Int(ceil(abs(dtheta) / (.pi / 2.0))))
+        let dt = dtheta / Double(segs)
+        let alpha = 4.0 / 3.0 * tan(dt / 4.0)
+
+        func point(_ t: Double) -> (Double, Double, Double, Double) {
+            let ct = cos(t), st = sin(t)
+            let x = cx + rx * (cosPhi * ct - sinPhi * st)
+            let y = cy + ry * (sinPhi * ct + cosPhi * st)
+            let dx = rx * (-cosPhi * st - sinPhi * ct)
+            let dy = ry * (-sinPhi * st + cosPhi * ct)
+            return (x, y, dx, dy)
+        }
+
+        var prev = point(theta1)
+        for s in 1...segs {
+            let next = point(theta1 + Double(s) * dt)
+            let c1 = CGPoint(x: prev.0 + alpha * prev.2, y: prev.1 + alpha * prev.3)
+            let c2 = CGPoint(x: next.0 - alpha * next.2, y: next.1 - alpha * next.3)
+            path.addCurve(to: CGPoint(x: next.0, y: next.1), control1: c1, control2: c2)
+            prev = next
+        }
+    }
+}
+
+enum AiBarRenderer {
+    enum Severity: Int, Equatable {
+        case normal = 0
+        case warm = 1
+        case hot = 2
+    }
+
+    struct WindowView: Equatable {
+        let isD7: Bool
+        let tag: String
+        let usedPercent: Int
+        let fillPercent: Double
+        let displayText: String
+        let resetText: String
+        let severity: Severity
+        let isDim: Bool
+    }
+
+    struct ItemView: Equatable {
+        let id: String
+        let loading: Bool
+        let mainText: String
+        let mainReset: String
+        let mainSeverity: Severity
+        let h5Pct: Double?
+        let d7Pct: Double?
+        let rows: [WindowView]
+    }
+
+    struct BarModel: Equatable {
+        let isDark: Bool
+        let style: String
+        let showReset: Bool
+        let items: [ItemView]
+    }
+
+    private static let brandColors: [String: NSColor] = [
+        "antigravity": NSColor(srgbRed: 96 / 255, green: 165 / 255, blue: 250 / 255, alpha: 1),
+        "claude": NSColor(srgbRed: 245 / 255, green: 158 / 255, blue: 107 / 255, alpha: 1),
+        "codex": NSColor(srgbRed: 74 / 255, green: 222 / 255, blue: 128 / 255, alpha: 1),
+        "kiro": NSColor(srgbRed: 192 / 255, green: 132 / 255, blue: 252 / 255, alpha: 1),
+    ]
+
+    private static let warnColor = NSColor(srgbRed: 251 / 255, green: 191 / 255, blue: 36 / 255, alpha: 1)
+    private static let dangerColor = NSColor(srgbRed: 248 / 255, green: 113 / 255, blue: 113 / 255, alpha: 1)
+    private static let darkWarmFill = NSColor(srgbRed: 229 / 255, green: 169 / 255, blue: 76 / 255, alpha: 1)
+    private static let darkHotFill = NSColor(srgbRed: 230 / 255, green: 103 / 255, blue: 103 / 255, alpha: 1)
+    private static let lightWarmFill = NSColor(srgbRed: 217 / 255, green: 130 / 255, blue: 43 / 255, alpha: 1)
+    private static let lightHotFill = NSColor(srgbRed: 224 / 255, green: 53 / 255, blue: 43 / 255, alpha: 1)
+
+    private static let fontEmpty = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+    private static let fontTag = NSFont.monospacedDigitSystemFont(ofSize: 6.5, weight: .semibold)
+    private static let fontPillPct = NSFont.monospacedDigitSystemFont(ofSize: 8.0, weight: .bold)
+    private static let fontPillSinglePct = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
+    private static let fontRst7 = NSFont.monospacedDigitSystemFont(ofSize: 7.0, weight: .medium)
+    private static let fontRingPct = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .bold)
+    private static let fontDualH5 = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
+    private static let fontDualD7 = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .semibold)
+    private static let fontDualDim = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .medium)
+    private static let fontMiniPct = NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .bold)
+    private static let fontMiniRst = NSFont.monospacedDigitSystemFont(ofSize: 7.5, weight: .medium)
+
+    static func makeModel(state: AiState, isDark: Bool, collector: UsageCollector) -> BarModel {
+        let settings = state.settings
+        let active = state.providers.filter { p in
+            settings.enabled[p.id] ?? (p.id != "kiro")
+        }
+
+        func sev(_ win: WindowQuota?) -> Severity {
+            guard let win else { return .normal }
+            if win.usedPercent >= 85 { return .hot }
+            if win.usedPercent >= 60 { return .warm }
+            return .normal
+        }
+
+        func disp(_ win: WindowQuota?) -> Int? {
+            guard let win else { return nil }
+            let used = max(0, min(100, Int(win.usedPercent.rounded())))
+            return settings.showUsed ? used : 100 - used
+        }
+
+        func shortReset(_ iso: String?) -> String {
+            guard settings.showReset, let iso, !iso.isEmpty, let date = collector.isoDate(from: iso) else { return "" }
+            let diffSec = Int(floor(date.timeIntervalSinceNow))
+            if diffSec <= 0 { return "곧" }
+            let mins = Int(ceil(Double(diffSec) / 60.0))
+            if mins < 60 { return "\(mins)m" }
+            let hours = mins / 60
+            if hours < 24 { return "\(hours)h" }
+            let days = hours / 24
+            let remH = hours % 24
+            return remH > 0 ? "\(days)d\(remH)h" : "\(days)d"
+        }
+
+        let items = active.map { p -> ItemView in
+            let main: WindowQuota?
+            if let h5 = p.h5, let d7 = p.d7 {
+                main = d7.usedPercent >= h5.usedPercent ? d7 : h5
+            } else {
+                main = p.h5 ?? p.d7
+            }
+            let mainPct = disp(main)
+            let mainText = mainPct.map { "\($0)%" } ?? (p.loading ? "…" : "–")
+            let mainReset = main.map { shortReset($0.resetsAt) } ?? ""
+            let d7Monthly = p.id == "kiro" || ((p.d7?.windowMinutes ?? 0) >= 28 * 1440)
+            let d7Tag = d7Monthly ? "1M" : "1w"
+
+            var rows: [WindowView] = []
+            if let h5 = p.h5, let val = disp(h5) {
+                let fill = max(h5.usedPercent > 0 ? 4.0 : 0.0, min(100.0, h5.usedPercent))
+                rows.append(WindowView(isD7: false, tag: "5h", usedPercent: Int(h5.usedPercent.rounded()),
+                                       fillPercent: fill, displayText: "\(val)%", resetText: shortReset(h5.resetsAt),
+                                       severity: sev(h5), isDim: false))
+            }
+            if let d7 = p.d7, let val = disp(d7) {
+                let fill = max(d7.usedPercent > 0 ? 4.0 : 0.0, min(100.0, d7.usedPercent))
+                rows.append(WindowView(isD7: true, tag: d7Tag, usedPercent: Int(d7.usedPercent.rounded()),
+                                       fillPercent: fill, displayText: "\(val)%", resetText: shortReset(d7.resetsAt),
+                                       severity: sev(d7), isDim: false))
+            }
+
+            return ItemView(
+                id: p.id,
+                loading: p.loading,
+                mainText: mainText,
+                mainReset: mainReset,
+                mainSeverity: sev(main),
+                h5Pct: p.h5.map { max(0, min(100, $0.usedPercent)) },
+                d7Pct: p.d7.map { max(0, min(100, $0.usedPercent)) },
+                rows: rows
+            )
+        }
+
+        return BarModel(isDark: isDark, style: settings.style, showReset: settings.showReset, items: items)
+    }
+
+    static func render(_ model: BarModel) -> NSImage {
+        let isDark = model.isDark
+        let fg = isDark ? NSColor(white: 1, alpha: 0.95) : NSColor(white: 0, alpha: 0.88)
+        let fgMid = isDark ? NSColor(white: 1, alpha: 0.72) : NSColor(white: 0, alpha: 0.60)
+        let fgDim = isDark ? NSColor(white: 1, alpha: 0.50) : NSColor(white: 0, alpha: 0.45)
+        let ringTrack = isDark ? NSColor(white: 1, alpha: 0.18) : NSColor(white: 0, alpha: 0.16)
+        let pillRstColor = isDark ? NSColor(white: 1, alpha: 0.85) : NSColor(white: 0, alpha: 0.68)
+
+        let pillShadow: NSShadow? = {
+            guard isDark else { return nil }
+            let s = NSShadow()
+            s.shadowOffset = NSSize(width: 0, height: -0.5)
+            s.shadowBlurRadius = 1.5
+            s.shadowColor = NSColor(white: 0, alpha: 0.75)
+            return s
+        }()
+
+        let hotPillShadow: NSShadow = {
+            let s = NSShadow()
+            s.shadowOffset = NSSize(width: 0, height: -0.5)
+            s.shadowBlurRadius = 1.5
+            s.shadowColor = NSColor(white: 0, alpha: 0.45)
+            return s
+        }()
+
+        func attr(_ text: String, _ font: NSFont, _ color: NSColor, shadow: NSShadow? = nil) -> NSAttributedString {
+            var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+            if let shadow { attrs[.shadow] = shadow }
+            return NSAttributedString(string: text, attributes: attrs)
+        }
+
+        func sevTextColor(_ s: Severity, defaultColor: NSColor) -> NSColor {
+            switch s {
+            case .hot: return dangerColor
+            case .warm: return warnColor
+            case .normal: return defaultColor
+            }
+        }
+
+        let barH: CGFloat = 22
+        let padX: CGFloat = 6
+        let itemGap: CGFloat = 5
+
+        if model.items.isEmpty {
+            let label = attr("AI", fontEmpty, fgMid)
+            let lSize = label.size()
+            let width = ceil(padX * 2 + 4 * 2 + 5 + 4 + lSize.width)
+            return NSImage(size: NSSize(width: width, height: barH), flipped: true) { _ in
+                let dotRect = NSRect(x: padX + 4, y: (barH - 5) / 2, width: 5, height: 5)
+                let dotPath = NSBezierPath(ovalIn: dotRect)
+                (brandColors["antigravity"]!).setFill()
+                dotPath.fill()
+                label.draw(at: NSPoint(x: dotRect.maxX + 4, y: (barH - lSize.height) / 2))
+                return true
+            }
+        }
+
+        var drawBlocks: [(CGFloat, CGContext) -> Void] = []
+        var itemWidths: [CGFloat] = []
+
+        for item in model.items {
+            let brand = brandColors[item.id] ?? brandColors["antigravity"]!
+
+            switch model.style {
+            case "rings":
+                let pctStr = attr(item.mainText, fontRingPct, sevTextColor(item.mainSeverity, defaultColor: fg))
+                let pctSize = pctStr.size()
+                let rstStr = model.showReset ? attr(item.mainReset, fontRst7, fgMid) : nil
+                let rstSize = rstStr?.size() ?? .zero
+                let metaW = max(26, ceil(max(pctSize.width, rstSize.width)))
+                let itemW: CGFloat = 19 + 2 + metaW
+                itemWidths.append(itemW)
+                drawBlocks.append { left, ctx in
+                    let center = NSPoint(x: left + 9.5, y: barH / 2)
+                    let scale: CGFloat = 19.0 / 20.0
+                    if let h5 = item.h5Pct, let d7 = item.d7Pct {
+                        let rOut = 8.1 * scale
+                        let wOut = 1.8 * scale
+                        let baseOut = NSBezierPath()
+                        baseOut.appendArc(withCenter: center, radius: rOut, startAngle: 0, endAngle: 360)
+                        baseOut.lineWidth = wOut
+                        ringTrack.setStroke()
+                        baseOut.stroke()
+                        if h5 > 0 {
+                            let arcOut = NSBezierPath()
+                            arcOut.appendArc(withCenter: center, radius: rOut, startAngle: -90,
+                                             endAngle: -90 + 360 * CGFloat(h5 / 100.0), clockwise: false)
+                            arcOut.lineWidth = wOut
+                            arcOut.lineCapStyle = .round
+                            brand.setStroke()
+                            arcOut.stroke()
+                        }
+                        let rIn = 5.9 * scale
+                        let wIn = 1.5 * scale
+                        let baseIn = NSBezierPath()
+                        baseIn.appendArc(withCenter: center, radius: rIn, startAngle: 0, endAngle: 360)
+                        baseIn.lineWidth = wIn
+                        ringTrack.setStroke()
+                        baseIn.stroke()
+                        if d7 > 0 {
+                            let arcIn = NSBezierPath()
+                            arcIn.appendArc(withCenter: center, radius: rIn, startAngle: -90,
+                                            endAngle: -90 + 360 * CGFloat(d7 / 100.0), clockwise: false)
+                            arcIn.lineWidth = wIn
+                            arcIn.lineCapStyle = .round
+                            brand.withAlphaComponent(0.68).setStroke()
+                            arcIn.stroke()
+                        }
+                    } else {
+                        let pct = item.h5Pct ?? item.d7Pct ?? 0
+                        let r = 7.6 * scale
+                        let w = 2.2 * scale
+                        let base = NSBezierPath()
+                        base.appendArc(withCenter: center, radius: r, startAngle: 0, endAngle: 360)
+                        base.lineWidth = w
+                        ringTrack.setStroke()
+                        base.stroke()
+                        if pct > 0 {
+                            let arc = NSBezierPath()
+                            arc.appendArc(withCenter: center, radius: r, startAngle: -90,
+                                          endAngle: -90 + 360 * CGFloat(pct / 100.0), clockwise: false)
+                            arc.lineWidth = w
+                            arc.lineCapStyle = .round
+                            brand.setStroke()
+                            arc.stroke()
+                        }
+                    }
+                    SvgIcons.draw(item.id, in: CGRect(x: center.x - 4, y: center.y - 4, width: 8, height: 8), color: brand, ctx: ctx)
+                    let metaX = left + 21
+                    if let rstStr {
+                        let totalH: CGFloat = 18.5
+                        let topY = (barH - totalH) / 2
+                        pctStr.draw(at: NSPoint(x: metaX, y: topY + (9.5 - pctSize.height) / 2))
+                        rstStr.draw(at: NSPoint(x: metaX, y: topY + 9.5 + (9.0 - rstSize.height) / 2))
+                    } else {
+                        pctStr.draw(at: NSPoint(x: metaX, y: (barH - pctSize.height) / 2))
+                    }
+                }
+
+            case "dual":
+                let effectiveRows: [WindowView] = item.rows.isEmpty
+                    ? [WindowView(isD7: false, tag: "–", usedPercent: 0, fillPercent: 0,
+                                  displayText: item.loading ? "…" : "–", resetText: "", severity: .normal, isDim: true)]
+                    : item.rows
+                let prepared = effectiveRows.map { r -> (tag: NSAttributedString, tagSize: NSSize, val: NSAttributedString, valSize: NSSize, rst: NSAttributedString?, rstSize: NSSize) in
+                    let tStr = attr(r.tag, fontTag, fgDim)
+                    let vFont = r.isDim ? fontDualDim : (r.severity != .normal ? fontDualH5 : (r.isD7 ? fontDualD7 : fontDualH5))
+                    let vBase = r.isDim ? fgDim : (r.isD7 ? fgMid : fg)
+                    let vStr = attr(r.displayText, vFont, sevTextColor(r.severity, defaultColor: vBase))
+                    let rStr = model.showReset ? attr(r.resetText, fontRst7, fgMid) : nil
+                    return (tStr, tStr.size(), vStr, vStr.size(), rStr, rStr?.size() ?? .zero)
+                }
+                let tagCol: CGFloat = 11
+                let valCol = max(22, ceil(prepared.map(\.valSize.width).max() ?? 0))
+                let rstCol = model.showReset ? max(23, ceil(prepared.map(\.rstSize.width).max() ?? 0)) : 0
+                let rowW = tagCol + 2 + valCol + (model.showReset ? 2 + rstCol : 0)
+                let itemW = 13 + 2 + rowW
+                itemWidths.append(itemW)
+                drawBlocks.append { left, ctx in
+                    SvgIcons.draw(item.id, in: CGRect(x: left, y: (barH - 13) / 2, width: 13, height: 13), color: brand, ctx: ctx)
+                    let rx = left + 15
+                    let rowH: CGFloat = 9.5
+                    let gapY: CGFloat = prepared.count > 1 ? 1.0 : 0
+                    let totalH = CGFloat(prepared.count) * rowH + gapY * CGFloat(prepared.count - 1)
+                    let startY = (barH - totalH) / 2
+                    for (idx, row) in prepared.enumerated() {
+                        let ry = startY + CGFloat(idx) * (rowH + gapY)
+                        let baseline = ry + rowH - 1.5
+                        row.tag.draw(at: NSPoint(x: rx + tagCol - row.tagSize.width, y: baseline - fontTag.ascender))
+                        row.val.draw(at: NSPoint(x: rx + tagCol + 2 + valCol - row.valSize.width, y: baseline - fontDualH5.ascender))
+                        if let rst = row.rst {
+                            rst.draw(at: NSPoint(x: rx + tagCol + 2 + valCol + 2 + rstCol - row.rstSize.width, y: baseline - fontRst7.ascender))
+                        }
+                    }
+                }
+
+            case "mini":
+                let pctStr = attr(item.mainText, fontMiniPct, sevTextColor(item.mainSeverity, defaultColor: fg))
+                let pctSize = pctStr.size()
+                let pctCol = max(24, ceil(pctSize.width))
+                let rstStr = model.showReset ? attr(item.mainReset, fontMiniRst, fgMid) : nil
+                let rstSize = rstStr?.size() ?? .zero
+                let rstCol = model.showReset ? max(22, ceil(rstSize.width)) : 0
+                let itemW: CGFloat = 12 + 2 + pctCol + (model.showReset ? 2 + rstCol : 0)
+                itemWidths.append(itemW)
+                drawBlocks.append { left, ctx in
+                    SvgIcons.draw(item.id, in: CGRect(x: left, y: (barH - 12) / 2, width: 12, height: 12), color: brand, ctx: ctx)
+                    let px = left + 14
+                    let baseline = barH / 2 + fontMiniPct.capHeight / 2
+                    pctStr.draw(at: NSPoint(x: px + pctCol - pctSize.width, y: baseline - fontMiniPct.ascender))
+                    if let rstStr {
+                        rstStr.draw(at: NSPoint(x: px + pctCol + 2 + rstCol - rstSize.width, y: baseline - fontMiniRst.ascender))
+                    }
+                }
+
+            default:
+                let hasWindows = !item.rows.isEmpty
+                let single = item.rows.count <= 1
+                let pillH: CGFloat = single ? 13.0 : 9.5
+                let pillR: CGFloat = single ? 3.0 : 2.5
+                let pillW: CGFloat = model.showReset ? 50.0 : 30.0
+                let tagW: CGFloat = hasWindows ? 11.0 : 0.0
+                let rowW: CGFloat = (hasWindows ? tagW + 2.0 : 0.0) + pillW
+                let itemW: CGFloat = 13.0 + 2.0 + rowW
+                let pctFont = single ? fontPillSinglePct : fontPillPct
+
+                let prepared: [(row: WindowView?, tag: NSAttributedString?, tagSize: NSSize, pct: NSAttributedString, pctSize: NSSize, rst: NSAttributedString?, rstSize: NSSize)]
+                if hasWindows {
+                    prepared = item.rows.map { r in
+                        let t = attr(r.tag, fontTag, fgMid)
+                        let isHot = r.severity == .hot
+                        let pColor = isHot ? NSColor.white : fg
+                        let pShadow = isHot ? hotPillShadow : pillShadow
+                        let p = attr(r.displayText, pctFont, pColor, shadow: pShadow)
+                        let rst = model.showReset ? attr(r.resetText, fontRst7, pillRstColor, shadow: pillShadow) : nil
+                        return (r, t, t.size(), p, p.size(), rst, rst?.size() ?? .zero)
+                    }
+                } else {
+                    let fallback = attr(item.loading ? "…" : "–", pctFont, fg, shadow: pillShadow)
+                    prepared = [(nil, nil, .zero, fallback, fallback.size(), nil, .zero)]
+                }
+
+                itemWidths.append(itemW)
+                drawBlocks.append { left, ctx in
+                    SvgIcons.draw(item.id, in: CGRect(x: left, y: (barH - 13) / 2, width: 13, height: 13), color: brand, ctx: ctx)
+                    let rx = left + 15
+                    let gapY: CGFloat = prepared.count > 1 ? 1.5 : 0
+                    let totalH = CGFloat(prepared.count) * pillH + gapY * CGFloat(prepared.count - 1)
+                    let startY = (barH - totalH) / 2
+
+                    for (idx, entry) in prepared.enumerated() {
+                        let ry = startY + CGFloat(idx) * (pillH + gapY)
+                        if let tag = entry.tag {
+                            tag.draw(at: NSPoint(x: rx + tagW - entry.tagSize.width, y: ry + (pillH - entry.tagSize.height) / 2))
+                        }
+                        let pillX = rx + (hasWindows ? tagW + 2.0 : 0.0)
+                        let pillRect = NSRect(x: pillX, y: ry, width: pillW, height: pillH)
+                        let sev = entry.row?.severity ?? .normal
+
+                        let pillBg: NSColor
+                        if sev == .warm {
+                            pillBg = NSColor(srgbRed: 1, green: 210 / 255, blue: 110 / 255, alpha: 0.14)
+                        } else if isDark {
+                            pillBg = NSColor(white: 0, alpha: sev == .hot ? 0.24 : 0.28)
+                        } else {
+                            pillBg = NSColor(white: 0, alpha: 0.08)
+                        }
+                        let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: pillR, yRadius: pillR)
+                        pillBg.setFill()
+                        pillPath.fill()
+
+                        if let row = entry.row, row.fillPercent > 0 {
+                            ctx.saveGState()
+                            pillPath.addClip()
+                            let fillW = pillW * CGFloat(row.fillPercent / 100.0)
+                            let fillRect = NSRect(x: pillX, y: ry, width: fillW, height: pillH)
+                            let fillColor: NSColor
+                            switch row.severity {
+                            case .hot: fillColor = isDark ? darkHotFill : lightHotFill
+                            case .warm: fillColor = isDark ? darkWarmFill : lightWarmFill
+                            case .normal:
+                                let alpha: CGFloat = isDark ? (row.isD7 ? 0.66 : 0.82) : (row.isD7 ? 0.52 : 0.68)
+                                fillColor = brand.withAlphaComponent(alpha)
+                            }
+                            let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 2.0, yRadius: 2.0)
+                            fillColor.setFill()
+                            fillPath.fill()
+                            ctx.restoreGState()
+                        }
+
+                        if !(isDark && sev == .hot) {
+                            let strokeRect = pillRect.insetBy(dx: 0.25, dy: 0.25)
+                            let strokePath = NSBezierPath(roundedRect: strokeRect, xRadius: max(0, pillR - 0.25), yRadius: max(0, pillR - 0.25))
+                            strokePath.lineWidth = 0.5
+                            (isDark ? NSColor(white: 1, alpha: 0.14) : NSColor(white: 0, alpha: 0.12)).setStroke()
+                            strokePath.stroke()
+                        }
+
+                        if model.showReset && entry.row != nil {
+                            entry.pct.draw(at: NSPoint(x: pillX + 3.5, y: ry + (pillH - entry.pctSize.height) / 2))
+                            if let rst = entry.rst {
+                                rst.draw(at: NSPoint(x: pillRect.maxX - 3.5 - entry.rstSize.width, y: ry + (pillH - entry.rstSize.height) / 2))
+                            }
+                        } else {
+                            entry.pct.draw(at: NSPoint(x: pillX + (pillW - entry.pctSize.width) / 2, y: ry + (pillH - entry.pctSize.height) / 2))
+                        }
+                    }
+                }
+            }
+        }
+
+        let contentW = itemWidths.reduce(0, +) + itemGap * CGFloat(max(0, itemWidths.count - 1))
+        let totalW = max(24, ceil(padX * 2 + contentW))
+        return NSImage(size: NSSize(width: totalW, height: barH), flipped: true) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            var x = padX
+            for (idx, block) in drawBlocks.enumerated() {
+                block(x, ctx)
+                x += itemWidths[idx] + itemGap
+            }
+            return true
+        }
+    }
+}
+
 final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     let options: Options
     let scheme: FileScheme
     let collector = UsageCollector()
-    let item = NSStatusBar.system.statusItem(withLength: 80)
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
-    var bar: WKWebView!
-    var barWindow: NSWindow!
-    var barWidth: CGFloat = 80
-    var snapping = false
-    var snapAgain = false
     var clickPoint: NSPoint?
     var panel: KeyPanel?
     var panelView: WKWebView?
@@ -575,15 +1239,13 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var dragOrigin: NSPoint?
     var outsideClicks: Any?
     var toneWatch: NSKeyValueObservation?
-    var lastTone: String?
     var panelUnloadTask: DispatchWorkItem?
-    var barPushTask: DispatchWorkItem?
-    var snapTask: DispatchWorkItem?
     var ready: Set<ObjectIdentifier> = []
     var refreshTimer: Timer?
     var minuteTimer: Timer?
     var lastRefreshDate: Date?
-    let barHome = NSPoint(x: -20000, y: -20000)
+    var screensSleeping = false
+    var lastBarModel: AiBarRenderer.BarModel?
 
     var state: AiState!
 
@@ -601,18 +1263,15 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         )
     }
 
-    func makeWebView(_ view: String) -> WKWebView {
+    func makePanelWebView() -> WKWebView {
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(scheme, forURLScheme: FileScheme.name)
         config.userContentController.add(Relay { [weak self] in self?.received($0) }, name: "aibar")
-        if view == "bar" {
-            config.preferences.inactiveSchedulingPolicy = .none
-        }
         let web = WKWebView(frame: .zero, configuration: config)
         web.setValue(false, forKey: "drawsBackground")
         web.underPageBackgroundColor = .clear
         web.navigationDelegate = self
-        web.load(URLRequest(url: URL(string: "\(FileScheme.name)://app/ai-bar.html?view=\(view)")!))
+        web.load(URLRequest(url: URL(string: "\(FileScheme.name)://app/ai-bar.html?view=panel")!))
         watchReady(web)
         return web
     }
@@ -630,24 +1289,13 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         item.autosaveName = "aibar"
         guard let button = item.button else { return }
-        bar = makeWebView("bar")
-        barWindow = NSWindow(contentRect: NSRect(origin: barHome, size: NSSize(width: 900, height: 22)),
-                             styleMask: .borderless, backing: .buffered, defer: false)
-        barWindow.isOpaque = false
-        barWindow.backgroundColor = .clear
-        barWindow.ignoresMouseEvents = true
-        barWindow.contentView = bar
-        barWindow.orderBack(nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(sendBarHome),
-                                               name: NSWindow.didMoveNotification, object: barWindow)
-        NotificationCenter.default.addObserver(self, selector: #selector(sendBarHome),
-                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
         button.imagePosition = .imageOnly
         button.target = self
         button.action = #selector(clicked)
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        toneWatch = button.observe(\.effectiveAppearance, options: [.initial, .new]) { [weak self] button, _ in
-            DispatchQueue.main.async { self?.sendTone(button) }
+        drawBar()
+        toneWatch = button.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.drawBar() }
         }
 
         let ws = NSWorkspace.shared.notificationCenter
@@ -659,6 +1307,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 
     func startTimers() {
+        guard !screensSleeping else { return }
         if refreshTimer == nil {
             let rt = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
                 self?.triggerRefresh()
@@ -666,14 +1315,24 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             rt.tolerance = 15
             refreshTimer = rt
         }
-        if minuteTimer == nil {
-            let mt = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                if self.panelView == nil && !self.state.settings.showReset { return }
-                self.pushState()
+        updateMinuteTimer()
+    }
+
+    func updateMinuteTimer() {
+        let needed = !screensSleeping && (state.settings.showReset || panelView != nil)
+        if needed {
+            if minuteTimer == nil {
+                let mt = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+                    guard let self else { return }
+                    if self.state.settings.showReset { self.drawBar() }
+                    if self.panelView != nil { self.pushPanel() }
+                }
+                mt.tolerance = 5
+                minuteTimer = mt
             }
-            mt.tolerance = 5
-            minuteTimer = mt
+        } else if let minuteTimer {
+            minuteTimer.invalidate()
+            self.minuteTimer = nil
         }
     }
 
@@ -685,32 +1344,34 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 
     @objc func screensDidSleep() {
+        screensSleeping = true
         stopTimers()
     }
 
     @objc func screensDidWake() {
+        screensSleeping = false
         startTimers()
         if lastRefreshDate == nil || Date().timeIntervalSince(lastRefreshDate!) > 180 {
             triggerRefresh()
-        } else if panelView != nil || state.settings.showReset {
-            pushState()
+        } else {
+            if state.settings.showReset { drawBar() }
+            if panelView != nil { pushPanel() }
         }
     }
 
-    @objc func sendBarHome() {
-        if barWindow.frame.origin != barHome { barWindow.setFrameOrigin(barHome) }
-    }
-
-    func sendTone(_ button: NSStatusBarButton, force: Bool = false) {
-        let tone = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
-        guard force || tone != lastTone else { return }
-        lastTone = tone
-        bar.evaluateJavaScript("window.aiTone?.('\(tone)')")
+    func drawBar() {
+        guard let button = item.button else { return }
+        let isDark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let model = AiBarRenderer.makeModel(state: state, isDark: isDark, collector: collector)
+        if model == lastBarModel, button.image != nil { return }
+        lastBarModel = model
+        let image = AiBarRenderer.render(model)
+        item.length = image.size.width
+        button.image = image
     }
 
     func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) {
-        if web === bar, let button = item.button { sendTone(button, force: true) }
-        pushState(to: web)
+        pushPanel()
     }
 
     private func encodeStateJS() -> String? {
@@ -719,44 +1380,15 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         return "window.aiRender?.(\(json))"
     }
 
-    func pushBar() {
-        barPushTask?.cancel()
-        barPushTask = nil
-        guard let bar, let js = encodeStateJS() else { return }
-        bar.evaluateJavaScript(js)
-    }
-
-    func schedulePushBar(delay: TimeInterval = 0.12) {
-        barPushTask?.cancel()
-        let task = DispatchWorkItem { [weak self] in
-            self?.pushBar()
-        }
-        barPushTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
-    }
-
     func pushPanel() {
         guard let panelView, let js = encodeStateJS() else { return }
         panelView.evaluateJavaScript(js)
-    }
-
-    func pushState(to target: WKWebView? = nil) {
-        guard let js = encodeStateJS() else { return }
-        if let target {
-            target.evaluateJavaScript(js)
-            return
-        }
-        barPushTask?.cancel()
-        barPushTask = nil
-        bar?.evaluateJavaScript(js)
-        panelView?.evaluateJavaScript(js)
     }
 
     func triggerRefresh() {
         let enabled = state.settings.enabled
         state.refreshing = true
         pushPanel()
-        schedulePushBar()
         collector.refreshAll(
             existing: state.providers,
             enabled: enabled,
@@ -765,8 +1397,8 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                 if let idx = self.state.providers.firstIndex(where: { $0.id == updated.id }) {
                     self.state.providers[idx] = updated
                 }
+                self.drawBar()
                 self.pushPanel()
-                self.schedulePushBar()
             },
             onComplete: { [weak self] ts, rerun in
                 guard let self else { return }
@@ -774,32 +1406,13 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                 self.state.lastRefreshAt = ts
                 self.lastRefreshDate = Date()
                 self.collector.saveCache(providers: self.state.providers, lastRefreshAt: ts)
-                self.pushState()
+                self.drawBar()
+                self.pushPanel()
                 if rerun {
                     self.triggerRefresh()
                 }
             }
         )
-    }
-
-    func snapBar() {
-        guard !snapping else { snapAgain = true; return }
-        snapping = true
-        snapAgain = false
-        let height = bar.bounds.height > 0 ? bar.bounds.height : 22
-        let config = WKSnapshotConfiguration()
-        config.rect = NSRect(x: 0, y: 0, width: barWidth, height: height)
-        config.snapshotWidth = NSNumber(value: Double(barWidth))
-        bar.takeSnapshot(with: config) { [weak self] image, _ in
-            guard let self else { return }
-            self.snapping = false
-            if let image {
-                image.size = NSSize(width: self.barWidth, height: height)
-                self.item.length = self.barWidth
-                self.item.button?.image = image
-            }
-            if self.snapAgain { self.snapBar() }
-        }
     }
 
     @objc func clicked() {
@@ -825,7 +1438,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         panelUnloadTask?.cancel()
         panelUnloadTask = nil
         if panel == nil {
-            let web = makeWebView("panel")
+            let web = makePanelWebView()
             let made = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 356, height: 460),
                                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             made.isOpaque = false
@@ -842,9 +1455,10 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         guard let panel else { return }
         if !pinned { anchorRight = nil }
         place(panel, size: panel.frame.size)
-        pushState(to: panelView)
+        pushPanel()
         panel.orderFrontRegardless()
         panel.makeKey()
+        updateMinuteTimer()
         watchOutside()
         if let last = lastRefreshDate, Date().timeIntervalSince(last) > 180 {
             triggerRefresh()
@@ -866,6 +1480,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             self.panel?.contentView = nil
             self.panelView = nil
             self.panel = nil
+            self.updateMinuteTimer()
         }
         panelUnloadTask = task
         DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: task)
@@ -903,15 +1518,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         switch type {
         case "ready":
             ready.insert(ObjectIdentifier(web))
-            if web === bar, let button = item.button { sendTone(button, force: true) }
-            pushState(to: web)
-        case "barChanged":
-            let width = max(24, ceil(number("width")))
-            barWidth = width
-            snapTask?.cancel()
-            let task = DispatchWorkItem { [weak self] in self?.snapBar() }
-            snapTask = task
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: task)
+            pushPanel()
         case "panelSize":
             guard let panel else { return }
             let w = max(320, ceil(number("width")))
@@ -939,7 +1546,9 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                 }
             }
             collector.saveSettings(state.settings)
-            pushState()
+            updateMinuteTimer()
+            drawBar()
+            pushPanel()
             if shouldRefresh {
                 triggerRefresh()
             }
