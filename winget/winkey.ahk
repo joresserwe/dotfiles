@@ -291,6 +291,9 @@ global macOptionStale := false, macCommandStale := false, macLAltCarryover := fa
 #HotIf
 
 SessionWindows() {
+    ; AHK v2 skips DWM-cloaked windows (GlazeWM hide_method: cloak on other workspaces)
+    ; unless DetectHiddenWindows is on; IsWindowVisible still filters truly hidden windows.
+    hidden := DetectHiddenWindows(true)
     list := []
     for hwnd in WinGetList("ahk_class DStation9_AccordD")
         if DllCall("IsWindowVisible", "Ptr", hwnd)
@@ -318,6 +321,7 @@ SessionWindows() {
         list.Push(hwnd)
     if list.Length > StrLen(SESSION_KEYS)
         list.Length := StrLen(SESSION_KEYS)
+    DetectHiddenWindows(hidden)
     return list
 }
 
@@ -623,6 +627,7 @@ CursorInto(hwnd) {
 }
 
 TopLocalWindow() {
+    hidden := DetectHiddenWindows(true)
     top := 0, elsewhere := 0
     for hwnd in WinGetList() {
         try {
@@ -639,6 +644,7 @@ TopLocalWindow() {
                 elsewhere := hwnd
         }
     }
+    DetectHiddenWindows(hidden)
     return top || elsewhere
 }
 
