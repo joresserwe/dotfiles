@@ -113,27 +113,35 @@ def tmux_bin() -> str | None:
     return find_bin("tmux")
 
 
-def tail_lines(path: Path, size: int = TAIL_BYTES) -> list[dict]:
+def tail_lines_with_seq(path: Path, size: int = TAIL_BYTES) -> list[tuple[int, dict]]:
     try:
         with path.open("rb") as f:
             f.seek(0, os.SEEK_END)
             end = f.tell()
-            f.seek(max(0, end - size))
+            start = max(0, end - size)
+            f.seek(start)
             data = f.read()
     except OSError:
         return []
-    lines = data.split(b"\n")
-    if end > size:
+    pos = start
+    lines = data.splitlines(keepends=True)
+    if start > 0 and lines:
+        pos += len(lines[0])
         lines = lines[1:]
-    out = []
-    for line in lines:
+    out: list[tuple[int, dict]] = []
+    for raw in lines:
+        pos += len(raw)
         try:
-            obj = json.loads(line)
+            obj = json.loads(raw)
         except ValueError:
             continue
         if isinstance(obj, dict):
-            out.append(obj)
+            out.append((pos, obj))
     return out
+
+
+def tail_lines(path: Path, size: int = TAIL_BYTES) -> list[dict]:
+    return [obj for _, obj in tail_lines_with_seq(path, size=size)]
 
 
 def clip(text: str, limit: int = TEXT_LIMIT) -> str:
@@ -455,34 +463,94 @@ def claude_text(content) -> str:
     return ""
 
 
+def find_claude_transcript(base_dir: Path, raw_cwd: str, sid: str) -> Path | None:
+    if not sid:
+        return None
+    projects_dir = base_dir / "projects"
+    if raw_cwd:
+        project = re.sub(r"[^A-Za-z0-9]", "-", raw_cwd)
+        direct = projects_dir / project / f"{sid}.jsonl"
+        if direct.is_file():
+            return direct
+    if not projects_dir.is_dir():
+        return None
+    best: Path | None = None
+    best_mtime = -1.0
+    try:
+        for child in projects_dir.iterdir():
+            cand = child / f"{sid}.jsonl"
+            if cand.is_file():
+                try:
+                    mtime = cand.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                if mtime > best_mtime:
+                    best_mtime = mtime
+                    best = cand
+    except OSError:
+        return None
+    return best
+
+
+def extract_claude_user_text(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if not text.startswith("<"):
+        return text
+    if "[세션 우편함 |" not in text:
+        return ""
+    body = re.sub(r"</system-reminder>\s*$", "", text).strip()
+    m = re.search(r"\[Telegram 원격 지시[^\]]*\]\s*\n(.*)", body, re.DOTALL)
+    if m:
+        extracted = m.group(1)
+    else:
+        m2 = re.search(r"^- #\d+\s+[^\n]*:\n(.*)", body, re.MULTILINE | re.DOTALL)
+        extracted = m2.group(1) if m2 else body
+    extracted = re.split(r"\n(?:답장이 필요하면|위 메시지를 확인해)", extracted, maxsplit=1)[0].strip()
+    return extracted or "[agent-mail]"
+
+
+def normalize_claude_status(raw_status: str, term: dict | None) -> str:
+    raw_st = (raw_status or "").strip().lower()
+    if raw_st in ("busy", "working", "running"):
+        return "busy"
+    if raw_st in ("waiting", "attention"):
+        return "waiting"
+    if raw_st in ("idle", "done"):
+        return "idle"
+    badge = state_from_badge(term.get("cc_state", "")) if term else ""
+    return badge or "idle"
+
+
 def claude_session(info: dict, base_dir: Path, terms: dict[int, dict], mail_pid: dict[int, dict], mail_native: dict[str, dict]) -> dict:
     pid = int(info["pid"])
     sid = str(info["sessionId"])
     raw_cwd = str(info["cwd"])
-    project = re.sub(r"[^A-Za-z0-9]", "-", raw_cwd)
-    entries = tail_lines(base_dir / "projects" / project / f"{sid}.jsonl")
+    tpath = find_claude_transcript(base_dir, raw_cwd, sid)
+    entries = tail_lines_with_seq(tpath) if tpath else []
     prompt = reply = activity = model = ""
     user_seq = reply_seq = 0
-    for idx, e in enumerate(entries, 1):
+    for seq, e in entries:
         if e.get("isSidechain") or e.get("isMeta"):
             continue
         msg = e.get("message") or {}
         if e.get("type") == "user":
-            text = claude_text(msg.get("content")).strip()
-            if text and not text.startswith("<"):
+            text = extract_claude_user_text(claude_text(msg.get("content")))
+            if text:
                 prompt, reply, activity = text, "", ""
-                user_seq = idx
+                user_seq = seq
         elif e.get("type") == "assistant":
             model = msg.get("model") or model
             for c in msg.get("content") or []:
                 if c.get("type") == "text" and c.get("text", "").strip():
                     reply, activity = c["text"], ""
-                    reply_seq = idx
+                    reply_seq = seq
                 elif c.get("type") == "tool_use":
                     activity = tool_summary(c.get("name", ""), c.get("input") or {})
     mail = mail_pid.get(pid) or mail_native.get(sid) or {}
     term = terms.get(pid)
-    status = info.get("status") or (state_from_badge(term["cc_state"]) if term else "") or "idle"
+    status = normalize_claude_status(str(info.get("status") or ""), term)
     return {
         "id": mail.get("session_id") or f"claude-{pid}",
         "pid": pid,
@@ -698,7 +766,7 @@ def build_codex_session(
     if rollout is None or not rollout.is_file():
         return s
     raw_reply = ""
-    for idx, e in enumerate(tail_lines(rollout), 1):
+    for seq, e in tail_lines_with_seq(rollout):
         p = e.get("payload") or {}
         kind = p.get("type", "")
         ts = iso_epoch(e.get("timestamp", ""))
@@ -722,11 +790,11 @@ def build_codex_session(
             if t == "UserMessage" and kind == "item_completed":
                 s["prompt"] = clip(codex_item_text(item.get("content")))
                 s["reply"] = raw_reply = ""
-                s["user_seq"] = idx
+                s["user_seq"] = seq
             elif t == "AgentMessage" and kind == "item_completed":
                 raw_reply = codex_item_text(item.get("content"))
                 s["reply"] = clip(raw_reply)
-                s["reply_seq"] = idx
+                s["reply_seq"] = seq
             elif t == "CommandExecution":
                 cmd = item.get("command")
                 cmd = cmd[-1] if isinstance(cmd, list) and cmd else cmd
@@ -895,8 +963,8 @@ def agy_sessions(procs: dict[int, dict], terms: dict[int, dict], mail_pid: dict[
 
         if native_id:
             tpath = AGY_APP_DIR / "brain" / native_id / ".system_generated/logs/transcript.jsonl"
-            entries = tail_lines(tpath)
-            for idx, e in enumerate(entries, 1):
+            entries = tail_lines_with_seq(tpath)
+            for seq, e in entries:
                 etype = e.get("type") or ""
                 last_type = etype
                 ts = iso_epoch(e.get("created_at") or "")
@@ -906,7 +974,7 @@ def agy_sessions(procs: dict[int, dict], terms: dict[int, dict], mail_pid: dict[
                     req = extract_agy_user_request(str(e.get("content") or ""))
                     if req:
                         prompt, reply, full_reply, activity = clip(req), "", "", ""
-                        user_seq = idx
+                        user_seq = seq
                         last_has_tools = False
                 elif etype == "PLANNER_RESPONSE":
                     model = str(e.get("model") or model)
@@ -916,7 +984,7 @@ def agy_sessions(procs: dict[int, dict], terms: dict[int, dict], mail_pid: dict[
                     if content:
                         reply = clip(content)
                         full_reply = clip_multiline(content)
-                        reply_seq = idx
+                        reply_seq = seq
                         if not tcalls:
                             activity = ""
                     if tcalls:
@@ -1920,12 +1988,62 @@ def cmd_close(target: str) -> int:
     return 0
 
 
-def cmd_get(target: str) -> int:
+def find_mail_reply(target_sid: str, reply_to_id: int, *, mark_read: bool = True) -> dict | None:
+    if reply_to_id <= 0 or not MAIL_DB.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(str(MAIL_DB), timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute(
+            """
+            SELECT m.id, m.from_session, m.from_name, m.from_agent, m.body, m.created_at
+            FROM messages m
+            LEFT JOIN receipts r
+              ON r.message_id = m.id AND r.session_id = 'telegram-bot'
+            WHERE r.message_id IS NULL
+              AND m.id > ?
+              AND (
+                m.to_session = 'telegram-bot'
+                OR (m.to_session IS NULL AND lower(COALESCE(m.to_name, '')) = 'telegram')
+              )
+              AND (m.reply_to = ? OR (? != '' AND m.from_session = ?))
+            ORDER BY m.id DESC
+            LIMIT 1
+            """,
+            (reply_to_id, reply_to_id, target_sid, target_sid),
+        ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        if mark_read:
+            conn.execute(
+                "INSERT OR IGNORE INTO receipts (message_id, session_id, read_at) VALUES (?, 'telegram-bot', ?)",
+                (int(item["id"]), time.time()),
+            )
+        return item
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def cmd_get(target: str, reply_to: int = 0) -> int:
     s = get_session(target)
+    sid = str(s["id"]) if s else target
+    mail_reply = find_mail_reply(sid, reply_to) if reply_to > 0 else None
     if s is None:
-        print(json.dumps({"ok": False, "reason": "not_found", "error": f"세션을 못 찾았어요: {target}"}, ensure_ascii=False))
+        payload: dict[str, object] = {"ok": False, "reason": "not_found", "error": f"세션을 못 찾았어요: {target}"}
+        if mail_reply:
+            payload["mail_reply"] = mail_reply
+        print(json.dumps(payload, ensure_ascii=False))
         return 1
-    print(json.dumps({"ok": True, "session": s}, ensure_ascii=False))
+    payload = {"ok": True, "session": s}
+    if mail_reply:
+        payload["mail_reply"] = mail_reply
+    print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
@@ -1939,6 +2057,7 @@ def main() -> int:
     sub.add_parser("projects")
     p_get = sub.add_parser("get")
     p_get.add_argument("target")
+    p_get.add_argument("--reply-to", type=int, default=0)
     p_res = sub.add_parser("resolve")
     p_res.add_argument("target")
     p_wake = sub.add_parser("wake")
@@ -1956,7 +2075,7 @@ def main() -> int:
     if args.cmd == "projects":
         return cmd_projects()
     if args.cmd == "get":
-        return cmd_get(args.target)
+        return cmd_get(args.target, reply_to=args.reply_to)
     if args.cmd == "resolve":
         return cmd_resolve(args.target)
     if args.cmd == "wake":

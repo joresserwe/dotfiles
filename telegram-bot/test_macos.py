@@ -1128,6 +1128,161 @@ class MacCommands(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sess_mod.cmd_close("agy-88888"), 0)
             self.assertEqual(kill_calls[0], ["/usr/bin/tmux", "kill-pane", "-t", "%9"])
 
+    def test_claude_shell_status_moved_transcript_and_hook_wake(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("tg_sessions_claude", Path(__file__).parent / "sessions.py")
+        sess_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sess_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sid = "524da0ee-868d-4a5c-84c4-425de48a8ce0"
+            old_proj = base / "projects" / "-tmp-old-repo"
+            old_proj.mkdir(parents=True)
+            tpath = old_proj / f"{sid}.jsonl"
+
+            def append_jsonl(obj: dict) -> None:
+                with tpath.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+            append_jsonl({"type": "user", "message": {"content": "처음 질문"}})
+            append_jsonl({"type": "assistant", "message": {"model": "claude-opus", "content": [{"type": "text", "text": "처음 답변"}]}})
+            append_jsonl({"type": "user", "message": {"content": "<local-command-caveat>ignore me</local-command-caveat>"}})
+
+            info = {
+                "pid": 21707,
+                "sessionId": sid,
+                "cwd": "/tmp/moved/nested/repo",
+                "status": "shell",
+                "statusUpdatedAt": 1700000000000,
+                "startedAt": 1699999000000,
+                "name": "repo-session",
+            }
+            terms_done = {21707: {"backend": "kitty", "cc_state": "done", "target": "1"}}
+            terms_work = {21707: {"backend": "kitty", "cc_state": "working", "target": "1"}}
+
+            with patch.object(sess_mod, "TAIL_BYTES", 600):
+                first = sess_mod.claude_session(info, base, terms_done, {}, {})
+                self.assertEqual(first["status"], "idle")
+                self.assertEqual(first["prompt"], "처음 질문")
+                self.assertEqual(first["reply"], "처음 답변")
+                self.assertGreater(first["user_seq"], 0)
+                self.assertGreater(first["reply_seq"], first["user_seq"])
+
+                busy = sess_mod.claude_session(info, base, terms_work, {}, {})
+                self.assertEqual(busy["status"], "busy")
+
+                wake_body = (
+                    "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n"
+                    "<system-reminder>\n"
+                    'Stop hook blocking error from command "Stop": [세션 우편함 | 내 세션: repo (claude-21707)] 새 메시지 1건:\n'
+                    "- #40 [직접] telegram (session_id: telegram-bot, cli, 2026-12-14 04:34:38):\n"
+                    "  [Telegram 원격 지시 | 대상: repo (claude-21707)]\n"
+                    "  AWS 상태 확인해줘\n"
+                    "답장이 필요하면 mail_send로 보내줘.\n"
+                    "</system-reminder>"
+                )
+                append_jsonl({"type": "user", "message": {"content": wake_body}})
+                append_jsonl({"type": "user", "message": {"content": [{"type": "tool_result", "content": "x" * 700}]}})
+                append_jsonl({"type": "assistant", "message": {"model": "claude-opus", "content": [{"type": "text", "text": "AWS 8대 모두 휴식 중입니다."}]}})
+
+                second = sess_mod.claude_session(info, base, terms_done, {}, {})
+                self.assertEqual(second["status"], "idle")
+                self.assertEqual(second["prompt"], "AWS 상태 확인해줘")
+                self.assertEqual(second["reply"], "AWS 8대 모두 휴식 중입니다.")
+                self.assertGreater(second["user_seq"], first["user_seq"])
+                self.assertGreater(second["reply_seq"], first["reply_seq"])
+
+    async def test_agent_mail_reply_delivery_via_watcher(self):
+        import importlib.util
+        import subprocess
+        from types import SimpleNamespace
+        spec = importlib.util.spec_from_file_location("tg_sessions_mail_reply", Path(__file__).parent / "sessions.py")
+        sess_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sess_mod)
+
+        for task in list(bot.active_watches.values()):
+            task.cancel()
+        bot.active_watches.clear()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "mail.sqlite3"
+            env = dict(os.environ, AGENT_MAIL_DB=str(db_path), AGENT_MAIL_DISCOVER_LIVE="0")
+            fake_claude = {
+                "id": "claude-21707",
+                "pid": 21707,
+                "native_id": "524da0ee-868d-4a5c-84c4-425de48a8ce0",
+                "tool": "claude",
+                "name": "claude-restaurant-explorer",
+                "cwd": "~/Workspace/x2-theory/restaurant-explorer",
+                "raw_cwd": "/tmp/x2-theory/restaurant-explorer",
+                "status": "idle",
+                "since": 1000.0,
+                "user_seq": 0,
+                "reply_seq": 0,
+            }
+            with patch.object(sess_mod, "MAIL_DB", db_path), patch.dict(os.environ, env):
+                sent = sess_mod.send_to_mailbox(fake_claude, "AWS 상태 확인해줘")
+                mail_id = int(sent["id"])
+                self.assertIsNone(sess_mod.find_mail_reply("claude-21707", mail_id))
+
+                subprocess.check_output(
+                    [
+                        sys.executable,
+                        str(Path(__file__).resolve().parent.parent / "bin/agent-mail"),
+                        "send",
+                        "--agent", "claude",
+                        "--session", "claude-21707",
+                        "--name", "claude-restaurant-explorer",
+                        "--to", "telegram-bot",
+                        "--reply-to", str(mail_id),
+                        "--no-wake",
+                        "AWS 8대 모두 08:37까지 쉬는 중입니다.",
+                    ],
+                    text=True,
+                    env=env,
+                )
+
+                reply = sess_mod.find_mail_reply("claude-21707", mail_id)
+                self.assertIsNotNone(reply)
+                self.assertIn("08:37까지 쉬는 중", reply["body"])
+                self.assertIsNone(sess_mod.find_mail_reply("claude-21707", mail_id))
+
+            seen_argv = []
+            async def fake_run(*argv, **kwargs):
+                seen_argv.append(argv)
+                return 0, json.dumps({
+                    "ok": True,
+                    "session": fake_claude,
+                    "mail_reply": {
+                        "id": mail_id + 1,
+                        "from_session": "claude-21707",
+                        "from_name": "claude-restaurant-explorer",
+                        "from_agent": "claude",
+                        "body": "AWS 8대 모두 08:37까지 쉬는 중입니다.",
+                    },
+                }, ensure_ascii=False).encode(), b""
+
+            self.transport.calls.clear()
+            with patch.object(bot, "AGENT_POLL_SECONDS", 0.01), patch.object(bot, "run", fake_run):
+                bot.start_agent_watch(
+                    SimpleNamespace(bot=self.app.bot),
+                    42,
+                    "claude-21707",
+                    "woken",
+                    0,
+                    0,
+                    mail_id=mail_id,
+                )
+                watch_task = bot.active_watches.get((42, "claude-21707"))
+                self.assertIsNotNone(watch_task)
+                await watch_task
+
+            self.assertIn("--reply-to", seen_argv[0])
+            self.assertIn(str(mail_id), seen_argv[0])
+            sent_texts = [p["text"] for m, p in self.transport.calls if m == "sendMessage"]
+            self.assertTrue(any("08:37까지 쉬는 중" in t and "claude-21707" in t for t in sent_texts))
+
 
 if __name__ == "__main__":
     unittest.main()

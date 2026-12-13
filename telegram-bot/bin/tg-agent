@@ -61,6 +61,7 @@ def main() -> int:
                     res["state"],
                     str(res["session"].get("user_seq", 0)),
                     str(res["session"].get("reply_seq", 0)),
+                    str(res.get("mail_id") or 0),
                 ],
             }
             with open(actions_path, "a", encoding="utf-8") as fh:

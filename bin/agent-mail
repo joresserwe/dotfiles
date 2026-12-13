@@ -1042,10 +1042,30 @@ def discover_live_sessions(existing_rows):
                 else:
                     status = 'idle'
             title = clip_one_line(info.get('name') or '')
-            if not title and raw_cwd and native_id:
-                proj = re.sub(r'[^A-Za-z0-9]', '-', raw_cwd)
-                jpath = base_dir / 'projects' / proj / f'{native_id}.jsonl'
-                if jpath.is_file():
+            if not title and native_id:
+                jpath = None
+                projects_dir = base_dir / 'projects'
+                if raw_cwd:
+                    proj = re.sub(r'[^A-Za-z0-9]', '-', raw_cwd)
+                    cand = projects_dir / proj / f'{native_id}.jsonl'
+                    if cand.is_file():
+                        jpath = cand
+                if jpath is None and projects_dir.is_dir():
+                    best_mtime = -1.0
+                    try:
+                        for child in projects_dir.iterdir():
+                            cand = child / f'{native_id}.jsonl'
+                            if cand.is_file():
+                                try:
+                                    mt = cand.stat().st_mtime
+                                except OSError:
+                                    mt = 0.0
+                                if mt > best_mtime:
+                                    best_mtime = mt
+                                    jpath = cand
+                    except OSError:
+                        pass
+                if jpath and jpath.is_file():
                     for entry in reversed(tail_jsonl(jpath, max_bytes=131072)):
                         if entry.get('type') == 'user' and not entry.get('isMeta'):
                             content = (entry.get('message') or {}).get('content')

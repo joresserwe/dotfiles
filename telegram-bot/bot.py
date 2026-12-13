@@ -688,6 +688,8 @@ def start_agent_watch(
     initial_state: str,
     base_user_seq: int,
     base_reply_seq: int,
+    *,
+    mail_id: int = 0,
 ) -> None:
     key = (chat_id, session_id)
     prev = active_watches.pop(key, None)
@@ -699,17 +701,29 @@ def start_agent_watch(
         saw_turn = False
         u_base, r_base = base_user_seq, base_reply_seq
         deadline = time.monotonic() + AGENT_WATCH_TIMEOUT
+        get_args = ("get", session_id, "--reply-to", str(mail_id)) if mail_id > 0 else ("get", session_id)
         try:
             while time.monotonic() < deadline:
                 await asyncio.sleep(AGENT_POLL_SECONDS)
                 try:
-                    rc, out, _ = await run(*sessions_argv("get", session_id), timeout=15)
+                    rc, out, _ = await run(*sessions_argv(*get_args), timeout=15)
                 except (OSError, TimeoutError):
                     continue
                 try:
                     res = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
                 except (ValueError, IndexError):
                     res = {"ok": False}
+                mail_reply = res.get("mail_reply")
+                if isinstance(mail_reply, dict) and str(mail_reply.get("body") or "").strip():
+                    cur = res.get("session") or {}
+                    tool_key = str(cur.get("tool") or mail_reply.get("from_agent") or "")
+                    tool = TOOL_LABELS.get(tool_key, tool_key.upper() or "AGENT")
+                    name = str(cur.get("name") or mail_reply.get("from_name") or session_id)
+                    sid_label = str(cur.get("id") or mail_reply.get("from_session") or session_id)
+                    cwd_line = f"\n📁 {cur['cwd']}" if cur.get("cwd") else ""
+                    header = f"↩️ {tool} · {name}{cwd_line}\n🔗 세션: {sid_label}\n\n"
+                    await send_chat_long(ctx.bot, chat_id, header + str(mail_reply["body"]).strip())
+                    return
                 if rc != 0 or not res.get("ok"):
                     await ctx.bot.send_message(chat_id, f"ℹ️ {session_id} 세션이 종료되었어요.")
                     return
@@ -723,7 +737,7 @@ def start_agent_watch(
                             f"🟠 {tool} · {cur['name']} 세션이 터미널 승인 대기 상태로 멈췄어요.\n📁 {cur['cwd']}\n🔗 세션: {cur['id']}",
                         )
                         return
-                    if cur["status"] == "idle":
+                    if cur["status"] in ("idle", "shell"):
                         u_base = int(cur.get("user_seq") or 0)
                         r_base = int(cur.get("reply_seq") or 0)
                         await run(*sessions_argv("wake", session_id), timeout=15)
@@ -742,12 +756,18 @@ def start_agent_watch(
                         f"🟠 {tool} · {cur['name']} 세션이 터미널에서 승인/입력을 기다리고 있어요.{act}\n📁 {cur['cwd']}\n🔗 세션: {cur['id']}",
                     )
                     return
-                if cur["status"] == "idle" and r_seq > r_base and (u_seq > u_base or saw_turn):
+                if cur["status"] in ("idle", "shell") and r_seq > r_base and (u_seq > u_base or saw_turn):
                     await asyncio.sleep(0.4)
                     try:
-                        rc2, out2, _ = await run(*sessions_argv("get", session_id), timeout=15)
+                        rc2, out2, _ = await run(*sessions_argv(*get_args), timeout=15)
                         if rc2 == 0:
                             res2 = json.loads(out2.decode("utf-8", "replace").strip().splitlines()[-1])
+                            mail_reply2 = res2.get("mail_reply")
+                            if isinstance(mail_reply2, dict) and str(mail_reply2.get("body") or "").strip():
+                                cur2 = res2.get("session") or cur
+                                header = f"↩️ {tool} · {cur2['name']}\n📁 {cur2['cwd']}\n🔗 세션: {cur2['id']}\n\n"
+                                await send_chat_long(ctx.bot, chat_id, header + str(mail_reply2["body"]).strip())
+                                return
                             if res2.get("ok"):
                                 cur = res2["session"]
                     except (OSError, TimeoutError, ValueError, IndexError):
@@ -804,12 +824,13 @@ async def send_to_live_session(
     state = res["state"]
     tool = TOOL_LABELS.get(s["tool"], s["tool"].upper())
     footer = f"\n📁 {s['cwd']}\n🔗 세션: {s['id']}"
+    mail_id = int(res.get("mail_id") or 0)
     if state == "woken":
         await msg.reply_text(f"📨 {tool} · {s['name']} 세션에 전달했어요. 작업이 끝나면 답장을 보내드릴게요.{footer}")
-        start_agent_watch(ctx, msg.chat_id, s["id"], state, int(s.get("user_seq") or 0), int(s.get("reply_seq") or 0))
+        start_agent_watch(ctx, msg.chat_id, s["id"], state, int(s.get("user_seq") or 0), int(s.get("reply_seq") or 0), mail_id=mail_id)
     elif state == "queued_busy":
         await msg.reply_text(f"⏳ {tool} · {s['name']} 세션이 작업 중이라 우편함에 넣어뒀어요. 현재 턴이 끝나면 이어서 실행할게요.{footer}")
-        start_agent_watch(ctx, msg.chat_id, s["id"], state, int(s.get("user_seq") or 0), int(s.get("reply_seq") or 0))
+        start_agent_watch(ctx, msg.chat_id, s["id"], state, int(s.get("user_seq") or 0), int(s.get("reply_seq") or 0), mail_id=mail_id)
     elif state == "queued_waiting":
         await msg.reply_text(f"🟠 {tool} · {s['name']} 세션이 터미널 승인/입력 대기 중이라 우편함에 저장해뒀어요.{footer}")
     else:
@@ -1578,7 +1599,8 @@ async def run_chat_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE, cmd: s
         await handle_agent_subcommand(update, ctx, " ".join(args))
         return
     if cmd == "watch_agent" and len(args) >= 4:
-        start_agent_watch(ctx, update.effective_chat.id, args[0], args[1], int(args[2]), int(args[3]))
+        mail_id = int(args[4]) if len(args) >= 5 else 0
+        start_agent_watch(ctx, update.effective_chat.id, args[0], args[1], int(args[2]), int(args[3]), mail_id=mail_id)
         return
     handler = chat_actions().get(cmd)
     if not handler:
