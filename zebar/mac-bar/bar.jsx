@@ -173,6 +173,8 @@ const SYSTRAY_BLOCKLIST = [
   'sharex',
   'rustdesk',
   'telegram',
+  'bitwarden',
+  '1remote',
 ];
 function isBlockedTrayIcon(tooltip) {
   const t = (tooltip || '').toLowerCase();
