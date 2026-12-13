@@ -107,6 +107,8 @@ After the reboot, `wsl --install -d Ubuntu`, then run `install.linux.sh` from a 
 
 Selecting `bitwarden` in `install.linux.sh --select` installs the Windows desktop app through WinGet and the `bw` CLI in WSL through Homebrew.
 
+Windows setup hides all desktop icons, including the Recycle Bin. `winkey.ahk` keeps them hidden across display changes, session reconnects, unlocks, and Explorer restarts. Desktop files and shortcuts remain available in File Explorer.
+
 Still manual: set the Windows Terminal default profile to `wsl.exe -d Ubuntu`. The clipboard needs no setup: tmux uses OSC 52, and `_dotfiles_copy` falls back to `win32yank.exe`, then `clip.exe`.
 
 `fonts/DotfilesSymbols.ttf` is installed by `install.sh` / `install.linux.sh`. Its glyphs overflow the right cell edge, so follow each with a space: U+10F100 check, U+10F101 ellipsis, U+10F102 dot. Rebuild with `fonts/build.py`.

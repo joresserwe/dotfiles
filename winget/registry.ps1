@@ -15,6 +15,8 @@ Set-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer
   -Name 'DisabledHotkeys' -Value 'DUH' -Type String -Force
 Set-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced' `
   -Name 'TaskbarAnimations' -Value 0 -Type DWord -Force
+Set-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced' `
+  -Name 'HideIcons' -Value 1 -Type DWord -Force
 
 $serialize = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize'
 if (-not (Test-Path $serialize)) {

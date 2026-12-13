@@ -83,6 +83,27 @@ SetTimer(() => Rehook(), -5000)
 ; native display timeout from ever elapsing.
 SetTimer(() => (GameForeground() || hanjaHeld || macOptionHeld || macCommandHeld || vmWinHeld || GetKeyState("F13", "P") || GetKeyState("LAlt", "P") || AsyncKeyDown(0x7C) || AsyncKeyDown(0xA4)) || Rehook(), 60000)
 
+; Tilon can show the desktop list again after a resize or reconnect.
+HideDesktopIcons() {
+    static advanced := "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+    try {
+        if RegRead(advanced, "HideIcons", 0) != 1
+            RegWrite(1, "REG_DWORD", advanced, "HideIcons")
+    }
+    for cls in ["Progman", "WorkerW"] {
+        for host in WinGetList("ahk_class " cls " ahk_exe explorer.exe") {
+            view := DllCall("FindWindowEx", "Ptr", host, "Ptr", 0, "Str", "SHELLDLL_DefView", "Ptr", 0, "Ptr")
+            if !view
+                continue
+            icons := DllCall("FindWindowEx", "Ptr", view, "Ptr", 0, "Str", "SysListView32", "Ptr", 0, "Ptr")
+            if icons && DllCall("IsWindowVisible", "Ptr", icons)
+                DllCall("ShowWindowAsync", "Ptr", icons, "Int", 0)
+        }
+    }
+}
+OnMessage(0x007E, (*) => SetTimer(HideDesktopIcons, -500))  ; WM_DISPLAYCHANGE
+HideDesktopIcons()
+
 ; --- Windows taskbar suppression ---------------------------------
 ; Hide Shell_TrayWnd (primary) + Shell_SecondaryTrayWnd (per extra monitor)
 ; because zebar already owns the tray/clock/workspace surface — a visible
@@ -123,7 +144,7 @@ HideShellTaskbars()
 ; same signal so the same shell-settle race that motivates the 5s-post-init
 ; reinstall above also gets handled for mid-session Explorer restarts.
 OnMessage(DllCall("RegisterWindowMessage", "Str", "TaskbarCreated", "UInt"),
-    (*) => (HideShellTaskbars(), Rehook()))
+    (*) => (HideShellTaskbars(), SetTimer(HideDesktopIcons, -500), Rehook()))
 ; TaskbarCreated only covers RE-CREATION. Explorer also re-SHOWs the existing
 ; taskbar window without recreating it (attention flashes, focus changes,
 ; Start/Win interactions, monitor hotplug) — after that the SW_HIDE is undone
@@ -149,6 +170,10 @@ TaskbarShowHook(hHook, event, hwnd, idObject, idChild, idThread, dwmsTime) {
         if (cls = "Shell_TrayWnd" || cls = "Shell_SecondaryTrayWnd") {
             taskbarHwnds[hwnd] := true
             DllCall("ShowWindow", "Ptr", hwnd, "Int", 0)  ; SW_HIDE
+        } else if (cls = "SysListView32") {
+            root := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr")
+            if root && WinGetClass(root) ~= "^(Progman|WorkerW)$"
+                SetTimer(HideDesktopIcons, -1)
         }
     }
 }
@@ -167,6 +192,8 @@ DllCall("wtsapi32\WTSRegisterSessionNotification", "Ptr", A_ScriptHwnd,
 OnMessage(0x02B1, SessionChanged)  ; WM_WTSSESSION_CHANGE
 SessionChanged(wParam, lParam, msg, hwnd) {
     global isRemoteSession
+    if (wParam = 0x1 || wParam = 0x3 || wParam = 0x8)  ; console, remote, unlock
+        SetTimer(HideDesktopIcons, -500)
     if (wParam = 0x1 || wParam = 0x3)  ; WTS_CONSOLE_CONNECT / WTS_REMOTE_CONNECT
         isRemoteSession := DllCall("user32\GetSystemMetrics", "Int", 0x1000) != 0
     if (wParam = 0x3)  ; WTS_REMOTE_CONNECT
