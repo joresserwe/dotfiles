@@ -1,8 +1,9 @@
 #!/bin/sh
-# Usage: workspace-cycle.sh next|prev [move]
+# Usage: workspace-cycle.sh next|prev [move|focus] [window-id]
 set -f
 dir="$1"
 mode="$2"
+window="$3"
 aero=/opt/homebrew/bin/aerospace
 [ -x "$aero" ] || aero=aerospace
 
@@ -38,6 +39,9 @@ if [ "$idx" -ge 0 ]; then
   fi
   eval "target=\$w_$next_idx"
   if [ "$mode" = move ]; then
+    if [ -n "$window" ]; then
+      exec "$aero" move-node-to-workspace --window-id "$window" --focus-follows-window "$target"
+    fi
     exec "$aero" move-node-to-workspace --focus-follows-window "$target"
   else
     exec "$aero" workspace "$target"
@@ -45,6 +49,10 @@ if [ "$idx" -ge 0 ]; then
 fi
 
 if [ "$mode" = move ]; then
+  # AeroSpace rejects --window-id with relative next/prev targets.
+  if [ -n "$window" ]; then
+    [ "$("$aero" list-windows --focused --format '%{window-id}')" = "$window" ] || exit 1
+  fi
   printf '%s\n' "$list" | "$aero" move-node-to-workspace --stdin --focus-follows-window --wrap-around "$dir"
 else
   printf '%s\n' "$list" | "$aero" workspace --stdin --wrap-around "$dir"

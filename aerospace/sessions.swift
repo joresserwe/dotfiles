@@ -3,6 +3,9 @@ import ScreenCaptureKit
 import notify
 
 let sessionKeys = Array("asdfghjkl")
+let windowDirections: [Character: String] = ["h": "left", "j": "down", "k": "up", "l": "right"]
+let workspaceCommands = "np1234567890".flatMap { ["workspace-\($0)", "move-\($0)"] }
+    + windowDirections.keys.flatMap { ["focus-\($0)", "move-\($0)"] }
 let channel = "com.dotfiles.aerospace-sessions."
 let statePath = NSTemporaryDirectory() + "aerospace-sessions"
 let karabiner = "/Applications/Karabiner-Elements.app/Contents/Helpers/karabiner_cli"
@@ -67,6 +70,30 @@ func sessionEntries(_ listing: String) -> [Entry] {
         entries.append(Entry(key: String(sessionKeys[entries.count - 1]), window: fields[0], name: sessionName(fields[2])))
     }
     return entries
+}
+
+func sessionWorkspace(_ name: String) {
+    guard let listing = aerospace("list-windows", "--focused", "--format", "%{window-id}|%{app-bundle-id}|%{window-title}"),
+          let window = sessionEntries(listing).last?.window, let key = name.last else { return }
+    let move = name.hasPrefix("move-")
+    if let direction = windowDirections[key] {
+        if move {
+            aerospace("move", "--window-id", window, direction)
+        } else {
+            aerospace("focus", "--boundaries", "all-monitors-outer-frame", direction)
+        }
+    } else if key == "n" || key == "p" {
+        let config = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"] ?? NSHomeDirectory() + "/.config"
+        run(config + "/.dotfiles/aerospace/workspace-cycle.sh",
+            [key == "n" ? "next" : "prev", move ? "move" : "focus", window])
+    } else {
+        let target = key == "0" ? "10" : String(key)
+        if move {
+            aerospace("move-node-to-workspace", "--window-id", window, "--focus-follows-window", target)
+        } else {
+            aerospace("workspace", target)
+        }
+    }
 }
 
 func color(_ hex: Int) -> NSColor {
@@ -231,6 +258,10 @@ final class Picker {
     }
 
     func command(_ name: String) {
+        if workspaceCommands.contains(name) {
+            if panels.isEmpty { sessionWorkspace(name) }
+            return
+        }
         switch name {
         case "next": advance(1)
         case "prev": advance(-1)
@@ -285,7 +316,7 @@ application.setActivationPolicy(.accessory)
 let picker = Picker()
 if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
 let commands = ["next", "prev", "commit", "cancel", "pick-space"] + sessionKeys.map { "pick-\($0)" }
-for name in commands {
+for name in commands + workspaceCommands {
     var token: Int32 = 0
     notify_register_dispatch(channel + name, &token, .main) { _ in picker.command(name) }
 }

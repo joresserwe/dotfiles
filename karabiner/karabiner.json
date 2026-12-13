@@ -1940,6 +1940,395 @@
                         ]
                     },
                     {
+                        "description": "Control + left Option focuses local windows and workspaces in RustDesk, Shift moves the session",
+                        "manipulators": [
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "h", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-h" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "h", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.focus-h" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "j", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-j" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "j", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.focus-j" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "k", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-k" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "k", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.focus-k" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "l", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-l" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "l", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.focus-l" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "n", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-n" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "n", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.workspace-n" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "p", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-p" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "p", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.workspace-p" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "1", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-1" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "1", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.workspace-1" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "2", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-2" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "2", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.workspace-2" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "3", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-3" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "3", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.workspace-3" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "4", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-4" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "4", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.workspace-4" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "5", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-5" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "5", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.workspace-5" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "6", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-6" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "6", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.workspace-6" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "7", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-7" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "7", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.workspace-7" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "8", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-8" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "8", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.workspace-8" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "9", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-9" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "9", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.workspace-9" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "0", "modifiers": { "mandatory": ["control", "shift"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.move-0" }],
+                                "type": "basic"
+                            },
+                            {
+                                "conditions": [
+                                    { "type": "frontmost_application_if", "bundle_identifiers": ["^com\\.carriez\\.rustdesk$"] },
+                                    { "type": "variable_if", "name": "rustdesk_grab", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_option", "value": 1 },
+                                    { "type": "variable_if", "name": "rustdesk_picking", "value": 0 },
+                                    { "type": "variable_if", "name": "rustdesk_hyper", "value": 0 }
+                                ],
+                                "from": { "key_code": "0", "modifiers": { "mandatory": ["control"] } },
+                                "to": [{ "shell_command": "/usr/bin/notifyutil -p com.dotfiles.aerospace-sessions.workspace-0" }],
+                                "type": "basic"
+                            }
+                        ]
+                    },
+                    {
                         "description": "In RustDesk, left_option is F13, left_command is Alt, right_command is Hangul",
                         "manipulators": [
                             {
@@ -1965,6 +2354,13 @@
                                     }
                                 },
                                 "to": [
+                                    {
+                                        "set_variable": {
+                                            "key_up_value": 0,
+                                            "name": "rustdesk_option",
+                                            "value": 1
+                                        }
+                                    },
                                     {
                                         "key_code": "f13"
                                     }

@@ -424,8 +424,10 @@ IsOneRemote(hwnd) {
     return false
 }
 
-IsSession(hwnd) {
-    if IsTilon(hwnd) || IsOneRemote(hwnd)
+IsSession(hwnd) => IsWorkspaceSession(hwnd) || IsOneRemote(hwnd)
+
+IsWorkspaceSession(hwnd) {
+    if IsTilon(hwnd)
         return true
     try return WinGetProcessName(hwnd) = "rustdesk.exe" && InStr(WinGetTitle(hwnd), " - Remote Desktop")
     return false
@@ -532,19 +534,69 @@ SessionTrack(hwnd) {
     WriteSessionState()
 }
 
+ReleaseSessionModifiers() {
+    global vmWinHeld
+    ReleaseMacModifiers()
+    if vmWinHeld {
+        vmWinHeld := false
+        Send(GetKeyState("Ctrl") ? "{Blind}{vkE8}{LWin up}" : "{Blind}{LCtrl}{LWin up}")
+    }
+}
+
+SessionWorkspaceActive() {
+    if !fgIsSession || sessPicking || sessTrigger || sessForward || hanjaHeld || macCommandHeld
+        return false
+    if !(macOptionHeld || vmWinHeld || GetKeyState("F13") || GetKeyState("F13", "P"))
+        return false
+    if (!macOptionHeld && GetKeyState("Alt")) || (!vmWinHeld && GetKeyState("LWin")) || GetKeyState("RWin")
+        return false
+    return IsWorkspaceSession(WinExist("A"))
+}
+
+windowDirections := Map("h", "left", "j", "down", "k", "up", "l", "right")
+#HotIf SessionWorkspaceActive()
+*^h::
+*^j::
+*^k::
+*^l::
+*^n::
+*^p::
+*^1::
+*^2::
+*^3::
+*^4::
+*^5::
+*^6::
+*^7::
+*^8::
+*^9::
+*^0:: {
+    Critical
+    hwnd := WinExist("A")
+    if !hwnd || !IsWorkspaceSession(hwnd)
+        return
+    action := GetKeyState("Shift") ? "move" : "focus"
+    key := SubStr(ThisHotkey, -1)
+    MarkHotkey("Session-" action "-" key)
+    ReleaseSessionModifiers()
+    if windowDirections.Has(key) {
+        key := windowDirections[key]
+        if action = "focus" && FileExist(A_Temp "\glazewm-float-focus.flag") && FloatNav(key)
+            return
+    }
+    SendGlazeDaemon("session-workspace " hwnd " " action " " key (glazePausedByUs ? " raw" : ""))
+}
+#HotIf
+
 SessionTab() {
-    global sessPicking, sessTrigger, sessSel, vmWinHeld
+    global sessPicking, sessTrigger, sessSel
     Critical
     MarkHotkey("Session")
     entries := SessionEntries()
     if entries.Length < 2
         return
     if !sessPicking {
-        ReleaseMacModifiers()
-        if vmWinHeld {
-            vmWinHeld := false
-            Send("{Blind}{LCtrl}{LWin up}")
-        }
+        ReleaseSessionModifiers()
         sessPicking := true
         GlazeQuery(false)
         sessTrigger := hanjaHeld ? "VK19" : "F13"
@@ -943,7 +995,9 @@ CycleOnMonitor(dir) {
 ; here too: plain = geometric nearest-window focus, shift = glazewm
 ; `move --direction` via CLI (floating move works natively there), plus
 ; the recenter pass for cross-DPI landings.
-FloatNav(dx, dy) {
+FloatNav(dir) {
+    dx := (dir = "right") - (dir = "left")
+    dy := (dir = "down") - (dir = "up")
     active := WinExist("A")
     if !active
         return
@@ -985,7 +1039,7 @@ FloatNav(dx, dy) {
     }
     return false
 }
-FloatKey(dir, dx, dy) {
+FloatKey(dir) {
     MarkHotkey("Float-" dir)
     gw := '"C:\Program Files\glzr.io\GlazeWM\cli\glazewm.exe"'
     mode := ""
@@ -1000,16 +1054,16 @@ FloatKey(dir, dx, dy) {
             RunWait(gw ' command move --direction ' dir, , 'Hide')
         return
     }
-    if !FloatNav(dx, dy) {
+    if !FloatNav(dir) {
         if SendGlazeDaemon("glaze focus --workspace-in-direction " dir) = ""
             RunWait(gw ' command focus --workspace-in-direction ' dir, , 'Hide')
     }
 }
 #HotIf !HyperHeld() && !fgIsSession && FileExist(A_Temp "\glazewm-float-focus.flag")
-~F13 & h::FloatKey("left", -1, 0)
-~F13 & j::FloatKey("down", 0, 1)
-~F13 & k::FloatKey("up", 0, -1)
-~F13 & l::FloatKey("right", 1, 0)
+~F13 & h::FloatKey(windowDirections["h"])
+~F13 & j::FloatKey(windowDirections["j"])
+~F13 & k::FloatKey(windowDirections["k"])
+~F13 & l::FloatKey(windowDirections["l"])
 #HotIf
 
 ; --- Close window (Alt+Q, Cmd+Q muscle memory) -----------------------------

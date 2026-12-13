@@ -895,6 +895,41 @@ function Invoke-PipeCommand([WmPipeRequest]$Req) {
       break
     }
 
+    '^session-workspace (\d+) (focus|move) ([np0-9]|left|down|up|right)( raw)?$' {
+      $hwnd = [long]$Matches[1]
+      $action = $Matches[2]
+      $key = $Matches[3]
+      $raw = $Matches[4]
+
+      $f = (Invoke-GlazeReq 'query focused').data.focused
+      if ($f.type -ne 'window' -or [long]$f.handle -ne $hwnd) { return }
+
+      # GlazeWM ignores even IPC move/focus commands while raw F13 has it paused.
+      $resume = $raw -and (Invoke-GlazeReq 'query paused').data
+      if ($resume -and -not (Invoke-GlazeReq 'command wm-toggle-pause').success) { return }
+      try {
+        if ($key -in 'left', 'down', 'up', 'right') {
+          $flag = if ($action -eq 'focus' -and $f.state.type -eq 'floating') { '--workspace-in-direction' } else { '--direction' }
+          Invoke-GlazeReq "command --id $($f.id) $action $flag $key" | Out-Null
+          return
+        }
+        $target = switch ($key) {
+          'n' { '--next-active-workspace-on-monitor' }
+          'p' { '--prev-active-workspace-on-monitor' }
+          '0' { '--workspace 10' }
+          default { "--workspace $key" }
+        }
+        if ($action -eq 'move') {
+          $result = Invoke-GlazeReq "command --id $($f.id) move $target"
+          if (-not $result.success) { return }
+        }
+        Invoke-GlazeReq "command focus $target" | Out-Null
+      } finally {
+        if ($resume) { Invoke-GlazeReq 'command wm-toggle-pause' | Out-Null }
+      }
+      break
+    }
+
     '^focus-hwnd\s+(\d+)$' {
       $hwnd = [long]$Matches[1]
       $wsRes = Invoke-GlazeReq 'query workspaces'
