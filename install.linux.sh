@@ -647,11 +647,12 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
     # Captured, not piped: under pipefail, grep -q's early exit SIGPIPEs
     # winget.exe (141) and a match reads as "not installed".
     winget_installed="$(winget.exe list --accept-source-agreements </dev/null 2>/dev/null | tr -d '\0' || true)"
-    if grep -q "$pkg" <<<"$winget_installed"; then
+    if winget_has_package "$pkg" <<<"$winget_installed"; then
       log_skip "winget: $pkg"
     else
       log_step "winget: installing $pkg (source: $src${installer_type:+, type: $installer_type})"
       winget_install_args=(--id "$pkg" --source "$src" --accept-package-agreements --accept-source-agreements)
+      case "$pkg" in Perplexity.Comet|Google.Chrome) winget_install_args+=(--exact) ;; esac
       [[ -n "${installer_type:-}" ]] && winget_install_args+=(--installer-type "$installer_type")
       # Non-fatal: winget exits nonzero for "already installed, no upgrade".
       if winget.exe install "${winget_install_args[@]}" </dev/null; then
@@ -660,7 +661,12 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
           add_manual "Bitwarden: in Settings enable Unlock with Windows Hello, Allow browser integration (+ Require verification), short vault timeout, and clipboard clear; then enable Unlock with biometrics in the browser extension"
         fi
       else
-        log_skip "winget: $pkg (exit $? — already installed or no applicable version)"
+        winget_status=$?
+        case "$pkg" in
+          Perplexity.Comet|Google.Chrome)
+            log_manual "winget: $pkg (exit $winget_status) — check installation and retry with winget install --id $pkg --exact --source winget" ;;
+          *) log_skip "winget: $pkg (exit $winget_status — already installed or no applicable version)" ;;
+        esac
       fi
     fi
   done < <(apps_filter_list "$DOTFILES_PATH/winget/packages.txt")

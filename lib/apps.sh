@@ -349,6 +349,15 @@ apps_filter_list() {
     }' "$1"
 }
 
+winget_has_package() {
+  case "$1" in
+    # Chrome installed outside WinGet can appear as ARP\Machine\X86\Google Chrome.
+    Google.Chrome) grep -Eq '(^|[[:space:]])Google\.Chrome[[:space:]]|^Google Chrome[[:space:]]+ARP\\' ;;
+    Perplexity.Comet) grep -Eq '(^|[[:space:]])Perplexity\.Comet[[:space:]]' ;;
+    *) grep -q "$1" ;;
+  esac
+}
+
 _apps_orphans() {
   awk -v want="$2" -v on="$DOTFILES_APPS" '
     /^[[:space:]]*(#|$)/ { next }

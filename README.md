@@ -30,6 +30,7 @@
 | **Shell** | `zsh` `oh-my-zsh` `powerlevel10k` `fzf` `ripgrep` `fd` `zoxide` `atuin` `eza` `bat` |
 | **Terminal** | macOS: `kitty` (workspaces, splits, Git status bar) &middot; WinOS: `Windows Terminal` + `tmux` |
 | **Editor** | `neovim` (AstroNvim) &middot; `ideavim` |
+| **Browsers** | Both macOS and Windows install Perplexity Comet and Google Chrome regardless of optional app choices. |
 | **Files** | `yazi` &mdash; smart-enter, archive extract/compress, WSL `winopen` openers |
 | **Window manager** | macOS: `aerospace` &middot; WinOS: `glazewm` + `zebar` + `tacky-borders` |
 | **Menu bar** | macOS: `usage-bar` (CPU/RAM/GPU; click for the zebar system activity and process panel) &middot; optional: `market-bar` (market gauge) |
@@ -103,6 +104,8 @@ irm https://raw.githubusercontent.com/joresserwe/dotfiles/master/bootstrap.windo
 | **Registry** | Runs `winget/registry.ps1` elevated so the HKLM Scancode Map (CapsLock &rarr; Ctrl, LWin &rarr; F13) lands. `winkey.ahk` and the glazewm Hyper chain depend on it. |
 
 After the reboot, `wsl --install -d Ubuntu`, then run `install.linux.sh` from a terminal started **as Administrator**: the RunLevel=Highest scheduled tasks (glazewm, winkey, tacky-borders) are registered through WSL interop and inherit that token.
+
+Selecting `bitwarden` in `install.linux.sh --select` installs the Windows desktop app through WinGet and the `bw` CLI in WSL through Homebrew.
 
 Still manual: set the Windows Terminal default profile to `wsl.exe -d Ubuntu`. The clipboard needs no setup: tmux uses OSC 52, and `_dotfiles_copy` falls back to `win32yank.exe`, then `clip.exe`.
 
