@@ -176,8 +176,15 @@ const SYSTRAY_BLOCKLIST = [
   'bitwarden',
   '1remote',
 ];
-function isBlockedTrayIcon(tooltip) {
-  const t = (tooltip || '').toLowerCase();
+// Fallback for Electron apps (e.g. Bitwarden) that drop their tooltip on
+// TaskbarCreated, leaving icon.tooltip empty.
+const SYSTRAY_ICON_HASH_BLOCKLIST = new Set([
+  '519c4f0f5259e052', // Bitwarden
+]);
+function isBlockedTrayIcon(icon) {
+  if (!icon) return false;
+  if (icon.iconHash && SYSTRAY_ICON_HASH_BLOCKLIST.has(icon.iconHash)) return true;
+  const t = (icon.tooltip || '').toLowerCase();
   return SYSTRAY_BLOCKLIST.some(b => t.includes(b));
 }
 
@@ -221,7 +228,7 @@ function useDeadTrayIcons(idsKey) {
       if (!tray || Date.now() - lastTrayClick < TRAY_CLICK_QUIET_MS) return;
       lastProbedAt = Date.now();
       const found = await Promise.all(
-        tray.icons.filter(i => !isBlockedTrayIcon(i.tooltip)).map(i =>
+        tray.icons.filter(i => !isBlockedTrayIcon(i)).map(i =>
           tray.onHoverLeave(i.id).then(
             () => null,
             e => (String(e?.message ?? e).includes(TRAY_DEAD_ERROR) ? i.id : null),
@@ -1436,7 +1443,7 @@ const SystrayStrip = React.memo(function SystrayStrip({ systray }) {
   const idsKey = (systray?.icons || []).map(i => i.id).join(',');
   const deadTray = useDeadTrayIcons(idsKey);
   const visibleIcons = (systray?.icons || []).filter(
-    i => !isBlockedTrayIcon(i.tooltip) && !deadTray.has(i.id),
+    i => !isBlockedTrayIcon(i) && !deadTray.has(i.id),
   );
   if (!visibleIcons.length) return null;
   return (
