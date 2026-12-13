@@ -102,6 +102,7 @@ brew "arl/arl/gitmux"
 cask "gcloud-cli" if dotfiles_apps.include?("gcloud")
 brew "wrangler" if dotfiles_apps.include?("wrangler")
 brew "oci-cli" if dotfiles_apps.include?("oci")
+brew "awscli" if dotfiles_apps.include?("aws")
 
 # ====== macOS only ======
 if OS.mac?

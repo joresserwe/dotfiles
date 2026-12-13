@@ -3,7 +3,7 @@ DOTFILES_APPS=" "
 DOTFILES_SELECT=0
 
 apps_all() {
-  printf '%s\n' codex antigravity kiro telegram bitwarden gcloud wrangler oci
+  printf '%s\n' codex antigravity kiro telegram bitwarden gcloud wrangler oci aws
   if [ -n "${WSL_DISTRO_NAME:-}" ]; then printf '%s\n' ai-bar market guard; fi
   if [ "$(detect_os)" = darwin ]; then printf '%s\n' ai-bar market maccare rustdesk-lid guard; fi
 }
@@ -29,6 +29,7 @@ apps_describe() {
     gcloud) echo "Google Cloud CLI (gcloud, gsutil, bq)" ;;
     wrangler) echo "Cloudflare Wrangler CLI (logs in right after install)" ;;
     oci) echo "Oracle Cloud CLI (logs in right after install)" ;;
+    aws) echo "AWS CLI (logs in right after install)" ;;
     ai-bar)
       if [ "$(detect_os)" = darwin ]; then echo "AI usage menu bar app (Antigravity, Claude, Codex, Kiro; on by default)"
       else echo "AI usage bar & panel for zebar (Antigravity, Claude, Codex, Kiro; on by default)"; fi ;;
@@ -111,6 +112,7 @@ _apps_detect() {
     gcloud) command -v gcloud >/dev/null 2>&1 ;;
     wrangler) command -v wrangler >/dev/null 2>&1 ;;
     oci) command -v oci >/dev/null 2>&1 ;;
+    aws) command -v aws >/dev/null 2>&1 ;;
     ai-bar) return 0 ;;
     market) [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/market-gauge/key" ] ;;
     maccare) [ -L "$HOME/.local/bin/mac-care" ] || command -v mole >/dev/null 2>&1 ;;
@@ -262,7 +264,31 @@ apps_logins() {
       _apps_oci_relocate
     fi
   fi
+  if app_enabled aws; then
+    local aws_cfg aws_creds aws_cache
+    aws_cfg="$(_apps_aws_config)"
+    aws_creds="$(_apps_aws_credentials)"
+    aws_cache="$(_apps_aws_login_cache)"
+    if ! grep -Eq '^[[:space:]]*(login_session|sso_start_url|aws_access_key_id)[[:space:]]*=' "$aws_cfg" "$aws_creds" 2>/dev/null; then
+      mkdir -p "$(dirname "$aws_cfg")" "$(dirname "$aws_creds")" "$aws_cache" \
+        && chmod 700 "$(dirname "$aws_cfg")" "$(dirname "$aws_creds")" "$aws_cache"
+      AWS_CONFIG_FILE="$aws_cfg" AWS_SHARED_CREDENTIALS_FILE="$aws_creds" AWS_LOGIN_CACHE_DIRECTORY="$aws_cache" \
+        _apps_login AWS aws login
+    fi
+  fi
   return 0
+}
+
+_apps_aws_config() {
+  printf '%s\n' "${AWS_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/aws/config}"
+}
+
+_apps_aws_credentials() {
+  printf '%s\n' "${AWS_SHARED_CREDENTIALS_FILE:-${XDG_DATA_HOME:-$HOME/.local/share}/aws/credentials}"
+}
+
+_apps_aws_login_cache() {
+  printf '%s\n' "${AWS_LOGIN_CACHE_DIRECTORY:-${XDG_CACHE_HOME:-$HOME/.cache}/aws/login/cache}"
 }
 
 _apps_oci_config() {
@@ -534,6 +560,24 @@ _apps_remove_oci() {
     rm -rf "$HOME/.oci" "$(dirname "$(_apps_oci_config)")" "${XDG_DATA_HOME:-$HOME/.local/share}/oci"
   fi
   log_done "oci removed$([ "$1" = 1 ] && printf ' (its API key stays registered in the Oracle Cloud console)')"
+}
+
+_apps_remove_aws() {
+  if [ "$1" = 1 ] && command -v aws >/dev/null 2>&1; then
+    AWS_CONFIG_FILE="$(_apps_aws_config)" \
+    AWS_SHARED_CREDENTIALS_FILE="$(_apps_aws_credentials)" \
+    AWS_LOGIN_CACHE_DIRECTORY="$(_apps_aws_login_cache)" \
+      aws logout --all </dev/null || true
+  fi
+  _apps_brew_remove formula awscli "$1"
+  if [ "$1" = 1 ]; then
+    rm -rf "$HOME/.aws" \
+      "$(dirname "$(_apps_aws_config)")" \
+      "$(dirname "$(_apps_aws_credentials)")" \
+      "$(_apps_aws_login_cache)" \
+      "${XDG_CACHE_HOME:-$HOME/.cache}/aws"
+  fi
+  log_done "aws removed"
 }
 
 _apps_remove_ai-bar() {

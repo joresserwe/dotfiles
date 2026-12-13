@@ -87,7 +87,9 @@
       "Read(~/.ssh/id_*)",
       "Read(~/.netrc)",
       "Read(~/.git-credentials)",
-      "Read(~/.aws/credentials)"
+      "Read(~/.aws/credentials)",
+      "Read(~/.local/share/aws/credentials)",
+      "Read(~/.cache/aws/login/**)"
     ],
     "defaultMode": "auto"
   },

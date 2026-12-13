@@ -1,6 +1,9 @@
 ~/.ssh
 $GNUPGHOME
 ~/.aws
+$XDG_CONFIG_HOME/aws
+$XDG_DATA_HOME/aws
+$XDG_CACHE_HOME/aws
 ~/.kube
 ~/.docker
 ~/.netrc
