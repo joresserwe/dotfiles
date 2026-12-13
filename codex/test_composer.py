@@ -8,6 +8,21 @@ BG = b"\x1b]11;?\x1b\\"
 
 
 class ComposerTest(unittest.TestCase):
+    def test_standalone_codex_filter_byte_by_byte(self):
+        if __package__:
+            from .pty_output import filter_output
+        else:
+            from pty_output import filter_output
+
+        data = FG + BG + "\x1b[1m\x1b[39;49m›\x1b[22m 한글".encode()
+        output = bytearray()
+        pending = b""
+        for byte in data:
+            chunk, pending = filter_output(bytes([byte]), pending)
+            output.extend(chunk)
+        self.assertEqual(output, FG + "\x1b[1;96;49m❯\x1b[22;39m 한글".encode())
+        self.assertEqual(pending, b"")
+
     def test_mint_chevrons_across_pty_reads(self):
         plain = "한글 › a > b".encode()
         for style in (b"", b"\x1b[38;2;238;238;238;48;2;68;68;68m", b"\x1b[38;5;255;48;5;238m"):

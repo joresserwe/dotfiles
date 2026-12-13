@@ -6,7 +6,9 @@
 
 macOS와 WinOS(WSL) 모두 Catppuccin Mocha 테마와 [상태줄](statusline.py)을 쓴다. 실험 기능인 Custom status line과 로컬 Python MCP 서버 `mocha`로 모델·추론 수준, 현재 폴더, Git 브랜치, 컨텍스트 사용률과 토큰 수를 표시한다. 비용과 5시간·7일 사용률은 Codex가 값을 제공할 때만 보인다. 기본 상태줄은 `/statusline`에서 다시 선택할 수 있다.
 
-대화형 zsh의 `codex`는 [hangul-pty](../bin/hangul-pty)를 통해 입력창에 구분선을 표시하고 사용자 메시지의 회색 배경을 지운다. Codex 0.177의 RGB·256색 출력 형식을 기준으로 한다. WinOS에서는 Windows Terminal의 Ubuntu 프로필에서 WSL 쪽 dotfiles를 사용한다. 기존 설치를 갱신한 뒤에는 두 환경 모두 `bash "$DOTFILES_PATH/codex/install.sh"`로 설정을 동기화하고 Codex를 다시 실행한다.
+대화형 zsh에서 [hangul-pty](../bin/hangul-pty)는 한글 입력을 보정하고 `codex`를 실행할 때만 [화면 출력 필터](pty_output.py)를 불러온다. 필터는 Codex 0.177의 RGB·256색 출력에서 입력창 구분선과 민트색 `❯`를 표시하고 사용자 메시지의 회색 배경을 지운다.
+
+WinOS에서는 Windows Terminal의 Ubuntu 프로필에서 WSL 쪽 dotfiles를 사용한다. 기존 설치를 갱신한 뒤에는 두 환경 모두 `bash "$DOTFILES_PATH/codex/install.sh"`로 설정을 동기화하고 Codex를 다시 실행한다.
 
 프로필을 직접 실행할 때는 다음처럼 쓴다.
 
