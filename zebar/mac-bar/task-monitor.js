@@ -63,6 +63,8 @@
     if (/ app-server$/i.test(p.name) || p.ports?.length) return '서버';
     return '백그라운드';
   }
+  const hiddenProcesses = [/^bitwarden(?:\b|$)/i, /^1remote(?:\b|$)/i];
+  const isHiddenProcess = name => !!name && hiddenProcesses.some(re => re.test(name));
   const isVm = name => name.toLowerCase()==='vmmemwsl';
   const linuxMemory = data => data.guests.find(g=>g.data.memory?.MemTotal)?.data.memory;
   const isGroup = r => !!r&&!r.distro&&!r.pid&&!!r.members;
@@ -70,6 +72,7 @@
   function windowsGroups(rows) {
     const by = new Map();
     for(const [name,group,pid,kind,cpu,memory,gpu,birth,title,project,path,ports] of rows) {
+      if(isHiddenProcess(name))continue;
       const row={key:'win:'+pid+':'+birth,pid,birth,name,kind:kinds[kind],cpu,memory:memory*1024**3,gpu,title,project,path,ports:ports||[]};
       const groupKey='exe:'+(group??path).toLowerCase();
       if(!by.has(groupKey))by.set(groupKey,[]);
@@ -83,7 +86,7 @@
     });
   }
   function guestGroups(guests){
-    return guests.flatMap(({name:distro,data})=>data.groups.map(g=>{
+    return guests.flatMap(({name:distro,data})=>data.groups.filter(g=>!isHiddenProcess(g.name)).map(g=>{
       const member=p=>({...p,key:[distro,p.pid,p.birth].join(':'),distro,kind:role(p),memory:p.mem*1024**2,gpu:null});
       const root=member(g), all=g.members.map(member);
       return {...root,cpu:sumKnown(all.map(p=>p.cpu)),memory:sumKnown(all.map(p=>p.memory)),
