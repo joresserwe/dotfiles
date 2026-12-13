@@ -4,7 +4,9 @@
 
 기본 모델은 [config.toml](config.toml)의 `gpt-6.3-astra` + `high`다. `astra-readonly`는 `gpt-6.3-astra` + `medium`으로 실행하며 `read-only` 샌드박스, `approval_policy = "never"`, `agents.enabled = false`를 적용한다. 위임 기본값은 읽기 전용 조사용 Sol이다. 확정된 단순 수정에는 Luna를 쓰고 Terra는 명시 요청에만 쓴다. 역할별 모델과 추론 수준은 [agents/](agents/)에서 관리한다.
 
-기본 TUI는 Catppuccin Mocha 테마를 사용하고 하단에 현재 경로, 모델과 추론 수준, 남은 컨텍스트, 사용 토큰, 브랜치와 사용 한도를 표시한다.
+macOS와 WinOS(WSL) 모두 Catppuccin Mocha 테마와 [상태줄](statusline.py)을 쓴다. 실험 기능인 Custom status line과 로컬 Python MCP 서버 `mocha`로 모델·추론 수준, 현재 폴더, Git 브랜치, 컨텍스트 사용률과 토큰 수를 표시한다. 비용과 5시간·7일 사용률은 Codex가 값을 제공할 때만 보인다. 기본 상태줄은 `/statusline`에서 다시 선택할 수 있다.
+
+대화형 zsh의 `codex`는 [hangul-pty](../bin/hangul-pty)를 통해 입력창에 구분선을 표시하고 사용자 메시지의 회색 배경을 지운다. Codex 0.177의 RGB·256색 출력 형식을 기준으로 한다. WinOS에서는 Windows Terminal의 Ubuntu 프로필에서 WSL 쪽 dotfiles를 사용한다. 기존 설치를 갱신한 뒤에는 두 환경 모두 `bash "$DOTFILES_PATH/codex/install.sh"`로 설정을 동기화하고 Codex를 다시 실행한다.
 
 프로필을 직접 실행할 때는 다음처럼 쓴다.
 

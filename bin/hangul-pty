@@ -25,6 +25,25 @@ import tty
 
 PASTE_START = b"\x1b[200~"
 PASTE_END = b"\x1b[201~"
+HISTORY_RGB = b"\x1b[38;2;238;238;238;48;2;68;68;68m"
+HISTORY_256 = b"\x1b[38;5;255;48;5;238m"
+HISTORY_CHEVRON = "\x1b[1;96;49m❯ \x1b[22;38;5;255m".encode()
+
+# Without OSC 11 Codex draws composer rules, but 0.177 still gives history
+# and image labels a #444444 background in truecolor and ANSI-256 modes.
+CODEX_OUTPUT = {
+    b"\x1b]11;?\x1b\\": b"",
+    "\x1b[1m\x1b[39;49m›\x1b[22m".encode(): "\x1b[1;96;49m❯\x1b[22;39m".encode(),
+    # Inline history repeats the foreground and background inside the dim marker.
+    **{
+        b"\x1b[1m\x1b[2m" + style + "› \x1b[22m".encode(): HISTORY_CHEVRON
+        for style in (b"", HISTORY_RGB, HISTORY_256)
+    },
+    HISTORY_RGB: b"\x1b[38;2;238;238;238;49m",
+    b"\x1b[38;2;121;180;249;48;2;68;68;68m": b"\x1b[38;2;121;180;249;49m",
+    HISTORY_256: b"\x1b[38;5;255;49m",
+    b"\x1b[38;5;147;48;5;238m": b"\x1b[38;5;147;49m",
+}
 DEFAULT_DELAY_MS = 20.0
 UTF8_FLUSH_TIMEOUT_S = 0.05
 
@@ -45,6 +64,19 @@ def _trailing_prefix_len(data: bytes, marker: bytes) -> int:
         if data.endswith(marker[:size]):
             return size
     return 0
+
+
+def filter_output(command: str, data: bytes, pending: bytes) -> tuple[bytes, bytes]:
+    if command != "codex":
+        return data, b""
+    data = pending + data
+    if b"\x1b" not in data:
+        return data, b""
+    keep = max(_trailing_prefix_len(data, marker) for marker in CODEX_OUTPUT)
+    data, pending = (data[:-keep], data[-keep:]) if keep else (data, b"")
+    for marker, replacement in CODEX_OUTPUT.items():
+        data = data.replace(marker, replacement)
+    return data, pending
 
 
 def _scan_escape(buf: bytes, start: int) -> int:
@@ -277,6 +309,7 @@ def main(argv: list[str]) -> int:
         signal.signal(sig, _forward_sig)
 
     pacer = InputPacer(delay_s)
+    output_pending = b""
     pending = b""
     pending_since = 0.0
     in_paste = False
@@ -331,6 +364,7 @@ def main(argv: list[str]) -> int:
                     raise
                 if not out:
                     break
+                out, output_pending = filter_output(cmd[0], out, output_pending)
                 _write_all(stdout_fd, out)
 
             if stdin_fd in readable:
@@ -365,6 +399,8 @@ def main(argv: list[str]) -> int:
         except OSError:
             pass
 
+    if output_pending:
+        _write_all(stdout_fd, output_pending)
     _, status = os.waitpid(pid, 0)
     if os.WIFEXITED(status):
         return os.WEXITSTATUS(status)

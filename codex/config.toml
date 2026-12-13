@@ -6,6 +6,9 @@ model_verbosity = "low"
 tool_output_token_limit = 6000
 file_opener = "none"
 
+[features]
+tui_extensions_statusline = true
+
 [tui]
 animations = true
 notifications = true
@@ -21,12 +24,17 @@ status_line = [
   "weekly-limit",
 ]
 status_line_use_colors = true
+status_line_provider = { server = "mocha", tool = "statusline" }
 
 [agents]
 enabled = true
 max_concurrent_threads_per_session = 2
 default_subagent_model = "gpt-5.6-sol"
 default_subagent_reasoning_effort = "high"
+
+[mcp_servers.mocha]
+command = "sh"
+args = ["-c", 'exec python3 -u "${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/codex/statusline.py"']
 
 [mcp_servers.agent-mail]
 command = "sh"
