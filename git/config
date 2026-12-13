@@ -58,6 +58,9 @@
 	helper = !gh auth git-credential
 [feature]
 	manyFiles = true
+[index]
+	# Powerlevel10k's gitstatusd can reuse stale entries without the index checksum.
+	skipHash = false
 [fetch]
 	writeCommitGraph = true
 [gc]
