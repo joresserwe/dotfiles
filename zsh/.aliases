@@ -2,21 +2,30 @@
 
 # OS-portable clipboard copy (used by fzf bind functions below)
 case "$OSTYPE" in
-  darwin*) _dotfiles_copy() { pbcopy; } ;;
+  darwin*)
+    _dotfiles_copy_cmd='pbcopy'
+    _dotfiles_copy() { pbcopy; }
+    ;;
   linux*)
     if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v win32yank.exe >/dev/null 2>&1; then
       # WSL: win32yank is preferred over clip.exe — no CRLF mangling, supports paste
+      _dotfiles_copy_cmd='win32yank.exe -i --crlf'
       _dotfiles_copy() { win32yank.exe -i --crlf; }
     elif [[ -n "${WSL_DISTRO_NAME:-}" && -x /mnt/c/Windows/System32/clip.exe ]]; then
       # WSL fallback: pipe to Windows clipboard
+      _dotfiles_copy_cmd='/mnt/c/Windows/System32/clip.exe'
       _dotfiles_copy() { /mnt/c/Windows/System32/clip.exe; }
     elif [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v clip.exe >/dev/null 2>&1; then
+      _dotfiles_copy_cmd='clip.exe'
       _dotfiles_copy() { clip.exe; }
     elif command -v wl-copy >/dev/null 2>&1; then
+      _dotfiles_copy_cmd='wl-copy'
       _dotfiles_copy() { wl-copy; }
     elif command -v xclip >/dev/null 2>&1; then
+      _dotfiles_copy_cmd='xclip -selection clipboard'
       _dotfiles_copy() { xclip -selection clipboard; }
     else
+      _dotfiles_copy_cmd='cat >/dev/null'
       _dotfiles_copy() { cat >/dev/null; }
     fi
     ;;
@@ -185,7 +194,7 @@ ff() {
     --bind "ctrl-f:half-page-down,ctrl-b:half-page-up" \
     --bind "ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up" \
     --bind "ctrl-p:toggle-preview" \
-    --bind "ctrl-y:execute-silent(echo -n {} | _dotfiles_copy)+abort" \
+    --bind "ctrl-y:execute-silent(echo -n {} | $_dotfiles_copy_cmd)+abort" \
     --expect=ctrl-e,ctrl-o \
     < <(fd --type f --hidden --exclude .git))
   key=$(echo "$out" | head -1)
@@ -212,7 +221,7 @@ f/() {
     --bind "ctrl-f:half-page-down,ctrl-b:half-page-up" \
     --bind "ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up" \
     --bind "ctrl-p:toggle-preview" \
-    --bind "ctrl-y:execute-silent(echo -n {1} | _dotfiles_copy)+abort" \
+    --bind "ctrl-y:execute-silent(echo -n {1} | $_dotfiles_copy_cmd)+abort" \
     --expect=ctrl-e \
     --query "$*")
   key=$(echo "$out" | head -1)
@@ -238,7 +247,7 @@ fz() {
     --bind "ctrl-f:half-page-down,ctrl-b:half-page-up" \
     --bind "ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up" \
     --bind "ctrl-p:toggle-preview" \
-    --bind "ctrl-y:execute-silent(echo -n {2..} | _dotfiles_copy)+abort" \
+    --bind "ctrl-y:execute-silent(echo -n {2..} | $_dotfiles_copy_cmd)+abort" \
     --bind 'enter:become:echo {2..}' \
     < <(zoxide query --list --score))
   [ -n "$dir" ] && cd "$dir"
@@ -291,7 +300,7 @@ fa() {
     --bind "ctrl-f:half-page-down,ctrl-b:half-page-up" \
     --bind "ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up" \
     --bind "ctrl-p:toggle-preview" \
-    --bind "ctrl-y:execute-silent(echo -n {} | _dotfiles_copy)+abort" \
+    --bind "ctrl-y:execute-silent(echo -n {} | $_dotfiles_copy_cmd)+abort" \
     --expect=ctrl-e \
     < <(
       sed -nE 's/^[[:blank:]]*alias ([[:alnum:]_-]+)=.*/\1/p

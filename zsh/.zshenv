@@ -37,6 +37,7 @@ case "$OSTYPE" in
         typeset +x FPATH
       fi
       export PATH="$HOMEBREW_PREFIX/bin:$HOMEBREW_PREFIX/sbin${PATH+:$PATH}"
+      [ -d "$HOMEBREW_PREFIX/opt/macos-trash/bin" ] && export PATH="$HOMEBREW_PREFIX/opt/macos-trash/bin:$PATH"
       [ -z "${MANPATH-}" ] || { export MANPATH="${MANPATH%"${MANPATH##*[!:]}"}"; export MANPATH=":${MANPATH#"${MANPATH%%[!:]*}"}"; }
       export INFOPATH="$HOMEBREW_PREFIX/share/info:${INFOPATH:-}"
     fi
