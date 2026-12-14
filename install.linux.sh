@@ -634,42 +634,7 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
   }
 
   log_step "winget: install packages from winget/packages.txt"
-  while IFS= read -r line; do
-    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-    # Parse "<id> [source] [installer-type]". Source defaults to winget.
-    read -r pkg src installer_type <<<"$line"
-    src="${src:-winget}"
-    # Match installed packages by scanning full list: `winget list --id <id>`
-    # doesn't reliably match msstore-style IDs (e.g. 9PFXXSHC64H3).
-    # </dev/null on every winget.exe call: interop lets it drain our stdin,
-    # which is packages.txt — without it the loop dies after the first entry.
-    # tr -d '\0': winget emits UTF-16-ish output over interop; NULs break grep.
-    # Captured, not piped: under pipefail, grep -q's early exit SIGPIPEs
-    # winget.exe (141) and a match reads as "not installed".
-    winget_installed="$(winget.exe list --accept-source-agreements </dev/null 2>/dev/null | tr -d '\0' || true)"
-    if winget_has_package "$pkg" <<<"$winget_installed"; then
-      log_skip "winget: $pkg"
-    else
-      log_step "winget: installing $pkg (source: $src${installer_type:+, type: $installer_type})"
-      winget_install_args=(--id "$pkg" --source "$src" --accept-package-agreements --accept-source-agreements)
-      case "$pkg" in Perplexity.Comet|Google.Chrome) winget_install_args+=(--exact) ;; esac
-      [[ -n "${installer_type:-}" ]] && winget_install_args+=(--installer-type "$installer_type")
-      # Non-fatal: winget exits nonzero for "already installed, no upgrade".
-      if winget.exe install "${winget_install_args[@]}" </dev/null; then
-        log_done "winget: $pkg"
-        if [[ "$pkg" == "Bitwarden.Bitwarden" ]]; then
-          add_manual "Bitwarden: in Settings enable Unlock with Windows Hello, Allow browser integration (+ Require verification), short vault timeout, and clipboard clear; then enable Unlock with biometrics in the browser extension"
-        fi
-      else
-        winget_status=$?
-        case "$pkg" in
-          Perplexity.Comet|Google.Chrome)
-            log_manual "winget: $pkg (exit $winget_status) — check installation and retry with winget install --id $pkg --exact --source winget" ;;
-          *) log_skip "winget: $pkg (exit $winget_status — already installed or no applicable version)" ;;
-        esac
-      fi
-    fi
-  done < <(apps_filter_list "$DOTFILES_PATH/winget/packages.txt")
+  winget_install_packages "$DOTFILES_PATH/winget/packages.txt"
 
   win_localappdata_raw="$(cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r')"
   if [[ -n "$win_localappdata_raw" ]]; then
@@ -680,16 +645,7 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
     else
       log_skip "gdu.exe: dundee.gdu not found under WinGet/Packages"
     fi
-    btm_win=("$win_localappdata_wsl"/Microsoft/WinGet/Packages/Clement.Bottom_*/btm.exe)
-    if [[ -f "${btm_win[0]}" ]]; then
-      create_link "${btm_win[0]}" "$HOME/.local/bin/btm.exe"
-    elif [[ -f "$win_localappdata_wsl/Microsoft/WinGet/Links/btm.exe" ]]; then
-      create_link "$win_localappdata_wsl/Microsoft/WinGet/Links/btm.exe" "$HOME/.local/bin/btm.exe"
-    elif [[ -f "/mnt/c/Program Files/bottom/btm.exe" ]]; then
-      create_link "/mnt/c/Program Files/bottom/btm.exe" "$HOME/.local/bin/btm.exe"
-    else
-      log_skip "btm.exe: Clement.Bottom not found under WinGet/Packages"
-    fi
+    winget_link_bottom "$win_localappdata_wsl" "/mnt/c/Program Files"
   fi
 
   win_npm=""
@@ -1479,6 +1435,12 @@ EOF
   log_done "Registry tweaks applied (some require next login)"
 else
   log_skip "winget: not running under WSL or winget.exe unavailable"
+fi
+
+if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v powershell.exe >/dev/null 2>&1; then
+  log_step "1Remote: Windows desktop app"
+  bash "$DOTFILES_PATH/winget/1remote.sh" \
+    || log_manual "1Remote: install failed — retry in WSL: bash $DOTFILES_PATH/winget/1remote.sh"
 fi
 
 # trash-cli zsh completions — the Ubuntu package ships none, but each command

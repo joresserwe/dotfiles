@@ -375,13 +375,93 @@ apps_filter_list() {
     }' "$1"
 }
 
+winget_link_bottom() {
+  local appdata="$1" program_files="$2" candidate
+  for candidate in \
+    "$appdata"/Microsoft/WinGet/Packages/Clement.[Bb]ottom_*/btm.exe \
+    "$appdata/Microsoft/WinGet/Links/btm.exe" \
+    "$appdata/Apps/bottom/bin/btm.exe" \
+    "$program_files/bottom/bin/btm.exe" \
+    "$program_files/bottom/btm.exe"; do
+    if [[ -f "$candidate" ]]; then
+      create_link "$candidate" "$HOME/.local/bin/btm.exe"
+      return
+    fi
+  done
+  log_manual "btm.exe not found — check with winget list --id Clement.bottom --exact"
+}
+
+winget_install_failed() {
+  local pkg="$1" exit_code="$2" hint=""
+  shift 2
+  if [[ "$exit_code" == 231 ]]; then
+    hint="if 0x80072ee7, check Windows DNS/VPN first; "
+  fi
+  log_manual "winget: $pkg (exit $exit_code) — ${hint}check installation and retry with winget install $*"
+}
+
 winget_has_package() {
   case "$1" in
     # Chrome installed outside WinGet can appear as ARP\Machine\X86\Google Chrome.
     Google.Chrome) grep -Eq '(^|[[:space:]])Google\.Chrome[[:space:]]|^Google Chrome[[:space:]]+ARP\\' ;;
     Perplexity.Comet) grep -Eq '(^|[[:space:]])Perplexity\.Comet[[:space:]]' ;;
-    *) grep -q "$1" ;;
+    *) awk -v id="$1" '{ for (field=1; field<=NF; field++) if ($field == id) found=1 } END { exit !found }' ;;
   esac
+}
+
+winget_install_package() {
+  local pkg="$1" src="$2" installer_type="$3" output attempt exit_code errors
+  local args=(--id "$pkg" --source "$src" --no-upgrade --accept-package-agreements --accept-source-agreements)
+  case "$pkg" in Perplexity.Comet|Google.Chrome) args+=(--exact) ;; esac
+  [[ -z "$installer_type" ]] || args+=(--installer-type "$installer_type")
+  output="$(mktemp)" || return 1
+  for attempt in 1 2 3; do
+    if winget.exe install "${args[@]}" </dev/null 2>&1 | tee "$output"; then
+      rm -- "$output"
+      log_done "winget: $pkg"
+      if [[ "$pkg" == "Bitwarden.Bitwarden" ]]; then
+        add_manual "Bitwarden: in Settings enable Unlock with Windows Hello, Allow browser integration (+ Require verification), short vault timeout, and clipboard clear; then enable Unlock with biometrics in the browser extension"
+      fi
+      return 0
+    else
+      exit_code=${PIPESTATUS[0]}
+    fi
+    # WSL truncates HRESULTs to one byte; retry only explicit network errors.
+    errors="$(tr -d '\0' < "$output" | grep -aioE '0x[[:xdigit:]]{8}' || true)"
+    if grep -iq '0x8a15005e' <<<"$errors"; then
+      log_manual "winget: $pkg (0x8a15005e) — certificate mismatch; check the source with your network administrator"
+      rm -- "$output"
+      return 0
+    fi
+    if [[ "$attempt" == 3 ]] || ! grep -iEq '0x80072(ee7|ee2|efd|efe)' <<<"$errors"; then
+      break
+    fi
+    log_step "winget: $pkg temporary network error — retry $attempt/2"
+    sleep "$attempt"
+  done
+  rm -- "$output"
+  winget_install_failed "$pkg" "$exit_code" "${args[@]}"
+}
+
+winget_install_packages() {
+  local installed pkg src installer_type
+  # --source winget omits ARP-only installs such as Chrome; --id misses some Store IDs.
+  # Interop can drain the package list on stdin and emit embedded NULs.
+  if ! installed="$(winget.exe list --accept-source-agreements --disable-interactivity </dev/null | tr -d '\0\r')" ||
+     ! awk '/^-----+$/ { table=1; next } table && NF >= 3 { row=1 } END { exit !row }' <<<"$installed"; then
+    log_manual "winget: installed list unavailable — package installation deferred; check winget list"
+    return 0
+  fi
+  while read -r pkg src installer_type; do
+    [[ -n "$pkg" ]] || continue
+    src="${src:-winget}"
+    if winget_has_package "$pkg" <<<"$installed"; then
+      log_skip "winget: $pkg"
+    else
+      log_step "winget: installing $pkg (source: $src${installer_type:+, type: $installer_type})"
+      winget_install_package "$pkg" "$src" "$installer_type"
+    fi
+  done < <(apps_filter_list "$1")
 }
 
 _apps_orphans() {

@@ -107,6 +107,10 @@ After the reboot, `wsl --install -d Ubuntu`, then run `install.linux.sh` from a 
 
 Selecting `bitwarden` in `install.linux.sh --select` installs the Windows desktop app through WinGet and the `bw` CLI in WSL through Homebrew.
 
+Windows setup checks the installed WinGet list once and defers package installs if that lookup fails. It uses `--no-upgrade`, retries transient network errors at most twice, and reports certificate failures without retrying. Use `update winget` for upgrades.
+
+On WSL, setup installs [1Remote](https://github.com/1Remote/1Remote/releases) from the stable self-contained x64 ZIP after verifying its SHA-256 digest. Existing Store and other detected installations are left alone. To install just 1Remote from the repo root, run `bash winget/1remote.sh`. It prefers an existing GitHub CLI login for release metadata. Close 1Remote before running `update` or `update 1remote`; only the dotfiles-managed executable in `%LOCALAPPDATA%\Programs\1Remote` is replaced, not profiles or databases.
+
 Windows setup hides all desktop icons, including the Recycle Bin. `winkey.ahk` keeps them hidden across display changes, session reconnects, unlocks, and Explorer restarts. Desktop files and shortcuts remain available in File Explorer.
 
 Still manual: set the Windows Terminal default profile to `wsl.exe -d Ubuntu`. The clipboard needs no setup: tmux uses OSC 52, and `_dotfiles_copy` falls back to `win32yank.exe`, then `clip.exe`.

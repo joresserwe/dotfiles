@@ -8,6 +8,7 @@ ZSH="${ZSH:-$XDG_CONFIG_HOME/zsh/oh-my-zsh}"
 source "$DOTFILES_PATH/lib/common.sh"
 
 DEFAULT_STEPS="os brew mise pnpm uv web omz yazi tmux nvim fonts gcloud codex codex-plugins kiro claude agy codexbar"
+if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then DEFAULT_STEPS+=" 1remote"; fi
 EXTRA_STEPS="winget"
 
 usage() {
@@ -275,6 +276,11 @@ step_codexbar() {
     && run ln -sf "$dir/CodexBarCLI" "$HOME/.local/bin/codexbar" \
     || { rm -rf "$tmp"; return 1; }
   rm -rf "$tmp"
+}
+
+step_1remote() {
+  [[ -n "${WSL_DISTRO_NAME:-}" ]] && have powershell.exe || { log_skip "1Remote requires Windows interop"; return 0; }
+  run bash "$DOTFILES_PATH/winget/1remote.sh" -Update
 }
 
 # Trailing ".0" segments are dropped before comparing: winget reports the
