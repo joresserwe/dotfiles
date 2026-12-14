@@ -438,6 +438,11 @@ create_link "$DOTFILES_PATH/yazi/keymap.toml" "$XDG_CONFIG_HOME/yazi/keymap.toml
 create_link "$DOTFILES_PATH/yazi/init.lua" "$XDG_CONFIG_HOME/yazi/init.lua"
 create_link "$DOTFILES_PATH/yazi/plugins/svg-code.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/svg-code.yazi/main.lua"
 create_link "$DOTFILES_PATH/yazi/plugins/gdu-size.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/gdu-size.yazi/main.lua"
+create_link "$DOTFILES_PATH/yazi/plugins/mac-paste.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/mac-paste.yazi/main.lua"
+create_link "$DOTFILES_PATH/yazi/plugins/mac-copy.yazi/main.lua" "$XDG_CONFIG_HOME/yazi/plugins/mac-copy.yazi/main.lua"
+for stale_yazi_plugin in win-copy.yazi win-paste.yazi win-trash.yazi; do
+	rm -rf "$XDG_CONFIG_HOME/yazi/plugins/$stale_yazi_plugin"
+done
 ya_present=0
 ya_missing=()
 for pkg in \
