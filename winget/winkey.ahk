@@ -118,7 +118,11 @@ HideDesktopIcons() {
         }
     }
 }
-OnMessage(0x007E, (*) => SetTimer(HideDesktopIcons, -500))  ; WM_DISPLAYCHANGE
+QueueShellRefresh(*) {
+    SetTimer(HideDesktopIcons, -500)
+    SetTimer(HideShellTaskbars, -500)
+}
+OnMessage(0x007E, QueueShellRefresh)  ; WM_DISPLAYCHANGE
 HideDesktopIcons()
 
 ; --- Windows taskbar suppression ---------------------------------
@@ -133,35 +137,53 @@ HideDesktopIcons()
 ; stays as a safety net — if this script dies the taskbar falls back to
 ; auto-hide rather than always-visible.
 global taskbarHwnds := Map(), taskbarExplorerPid := 0
-HideShellTaskbars() {
-    global taskbarHwnds, taskbarExplorerPid
+EnsureTaskbarAutoHide(hwnd) {
     ; Explorer's live auto-hide state sticks at OFF across RDP reconnects
     ; (StuckRects3 is read only at shell startup), and a hidden taskbar in
     ; that state keeps its work-area reservation — hence the ABM_SETSTATE.
     abd := Buffer(A_PtrSize = 8 ? 48 : 36, 0)
     NumPut("UInt", abd.Size, abd)
-    NumPut("Int", 1, abd, A_PtrSize = 8 ? 40 : 32)   ; lParam = ABS_AUTOHIDE
+    NumPut("Ptr", hwnd, abd, A_PtrSize)
+    state := DllCall("shell32\SHAppBarMessage", "UInt", 0x4, "Ptr", abd, "UPtr")  ; ABM_GETSTATE
+    if state & 1
+        return
+    NumPut("UPtr", state | 1, abd, abd.Size - A_PtrSize)  ; lParam |= ABS_AUTOHIDE
     DllCall("shell32\SHAppBarMessage", "UInt", 0xA, "Ptr", abd)  ; ABM_SETSTATE
+}
+HideShellTaskbars() {
+    global taskbarHwnds, taskbarExplorerPid
     prevHidden := DetectHiddenWindows(true)
-    taskbarHwnds := Map()
-    taskbarExplorerPid := 0
-    for cls in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
-        for hwnd in WinGetList("ahk_class " cls) {
-            taskbarHwnds[hwnd] := true
-            if (!taskbarExplorerPid && cls = "Shell_TrayWnd")
-                try taskbarExplorerPid := WinGetPID(hwnd)
-            DllCall("ShowWindow", "Ptr", hwnd, "Int", 0)  ; SW_HIDE
+    try {
+        taskbarHwnds := Map()
+        taskbarExplorerPid := 0
+        ; Zebar's tray listener also uses Shell_TrayWnd and can be first in Z order.
+        for cls in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+            for hwnd in WinGetList("ahk_class " cls " ahk_exe explorer.exe") {
+                taskbarHwnds[hwnd] := true
+                if (!taskbarExplorerPid && cls = "Shell_TrayWnd") {
+                    try taskbarExplorerPid := WinGetPID(hwnd)
+                    EnsureTaskbarAutoHide(hwnd)
+                }
+                if DllCall("IsWindowVisible", "Ptr", hwnd)
+                    DllCall("ShowWindowAsync", "Ptr", hwnd, "Int", 0)  ; SW_HIDE
+            }
         }
+    } finally {
+        DetectHiddenWindows(prevHidden)
     }
-    DetectHiddenWindows(prevHidden)
 }
 HideShellTaskbars()
+TaskbarSettingsChanged(action, *) {
+    if action = 0x2F  ; SPI_SETWORKAREA
+        SetTimer(HideShellTaskbars, -500)
+}
+OnMessage(0x001A, TaskbarSettingsChanged)  ; WM_SETTINGCHANGE
 ; TaskbarCreated fires whenever Explorer (re)creates the shell — cold logon,
 ; explorer.exe restart, session switch. Reinstall the keyboard hook on the
 ; same signal so the same shell-settle race that motivates the 5s-post-init
 ; reinstall above also gets handled for mid-session Explorer restarts.
 OnMessage(DllCall("RegisterWindowMessage", "Str", "TaskbarCreated", "UInt"),
-    (*) => (HideShellTaskbars(), SetTimer(HideDesktopIcons, -500), Rehook()))
+    (*) => (HideShellTaskbars(), QueueShellRefresh(), Rehook()))
 ; TaskbarCreated only covers RE-CREATION. Explorer also re-SHOWs the existing
 ; taskbar window without recreating it (attention flashes, focus changes,
 ; Start/Win interactions, monitor hotplug) — after that the SW_HIDE is undone
@@ -174,24 +196,26 @@ TaskbarShowHook(hHook, event, hwnd, idObject, idChild, idThread, dwmsTime) {
     global taskbarHwnds, taskbarExplorerPid
     if (idObject != 0 || !hwnd)  ; OBJID_WINDOW only; ignore child accessibility objects
         return
-    if taskbarHwnds.Has(hwnd) {
-        DllCall("ShowWindow", "Ptr", hwnd, "Int", 0)  ; SW_HIDE
-        return
-    }
     pid := 0
     DllCall("user32\GetWindowThreadProcessId", "Ptr", hwnd, "UInt*", &pid)
     if (taskbarExplorerPid && pid != taskbarExplorerPid)
         return
     try {
-        cls := WinGetClass(hwnd)
-        if (cls = "Shell_TrayWnd" || cls = "Shell_SecondaryTrayWnd") {
+        if !taskbarHwnds.Has(hwnd) {
+            cls := WinGetClass(hwnd)
+            if (cls = "SysListView32") {
+                root := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr")
+                if root && WinGetClass(root) ~= "^(Progman|WorkerW)$"
+                    SetTimer(HideDesktopIcons, -1)
+                return
+            }
+            if (cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd") || WinGetProcessName(hwnd) != "explorer.exe"
+                return
             taskbarHwnds[hwnd] := true
-            DllCall("ShowWindow", "Ptr", hwnd, "Int", 0)  ; SW_HIDE
-        } else if (cls = "SysListView32") {
-            root := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr")
-            if root && WinGetClass(root) ~= "^(Progman|WorkerW)$"
-                SetTimer(HideDesktopIcons, -1)
         }
+        DllCall("ShowWindowAsync", "Ptr", hwnd, "Int", 0)  ; SW_HIDE
+        ; Switching auto-hide on can show the secondary taskbar again after SW_HIDE.
+        SetTimer(HideShellTaskbars, -500)
     }
 }
 DllCall("SetWinEventHook", "UInt", 0x8002, "UInt", 0x8002, "Ptr", 0,
@@ -210,7 +234,7 @@ OnMessage(0x02B1, SessionChanged)  ; WM_WTSSESSION_CHANGE
 SessionChanged(wParam, lParam, msg, hwnd) {
     global isRemoteSession
     if (wParam = 0x1 || wParam = 0x3 || wParam = 0x8)  ; console, remote, unlock
-        SetTimer(HideDesktopIcons, -500)
+        QueueShellRefresh()
     if (wParam = 0x1 || wParam = 0x3)  ; WTS_CONSOLE_CONNECT / WTS_REMOTE_CONNECT
         isRemoteSession := DllCall("user32\GetSystemMetrics", "Int", 0x1000) != 0
     if (wParam = 0x3)  ; WTS_REMOTE_CONNECT

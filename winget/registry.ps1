@@ -100,6 +100,14 @@ if (-not (Test-Path $trayNotify)) {
 Set-ItemProperty -Path $trayNotify `
   -Name 'SystemTrayChevronVisibility' -Value 0 -Type DWord -Force
 
+$taskbarPolicy = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+if (-not (Test-Path $taskbarPolicy)) {
+  New-Item -Path $taskbarPolicy -Force | Out-Null
+}
+$refreshTaskbar = (Get-ItemProperty -Path $taskbarPolicy).TaskbarNoMultimon -ne 1
+Set-ItemProperty -Path $taskbarPolicy `
+  -Name 'TaskbarNoMultimon' -Value 1 -Type DWord -Force
+
 # Taskbar auto-hide. StuckRects3.Settings is a binary blob; byte[8] controls
 # visibility (0x03 = auto-hide, 0x02 = always show). Read-modify-write so the
 # rest of the blob (position, alignment, etc.) is preserved across versions.
@@ -199,5 +207,15 @@ if (-not $curPolicy -or $curPolicy -in @('Restricted', 'Undefined', 'AllSigned')
 Add-Type -Namespace Win32 -Name ShellNotify -MemberDefinition @'
 [DllImport("shell32.dll")]
 public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr wParam, string lParam,
+    uint flags, uint timeout, IntPtr result);
 '@ -ErrorAction SilentlyContinue
 [Win32.ShellNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+if ($refreshTaskbar) {
+  # Explorer kept the secondary taskbar after the policy notification until TraySettings changed.
+  foreach ($area in 'Policy', 'TraySettings') {
+    [void][Win32.ShellNotify]::SendMessageTimeout(
+      [IntPtr]0xFFFF, 0x001A, [IntPtr]::Zero, $area, 0x0002, 100, [IntPtr]::Zero)
+  }
+}
