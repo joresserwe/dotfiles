@@ -119,7 +119,6 @@ window_rules:
         window_class: { equals: 'R2Beat' }
       - window_process: { equals: 'ShareX' }
       - window_process: { equals: 'AccordD64' }
-        window_class: { not_equals: 'DStation9_AccordD' }
       - window_process: { equals: 'CloudWidget' }
       - window_process: { equals: 'DN' }
       - window_process: { equals: 'CapCut' }
@@ -158,8 +157,6 @@ window_rules:
   # Float utility windows (mirrors AeroSpace floating rules)
   - commands: ['set-floating']
     match:
-      - window_process: { equals: 'AccordD64' }
-        window_class: { equals: 'DStation9_AccordD' }
       - window_process: { equals: 'CalculatorApp' }
       - window_process: { equals: 'KakaoTalk' }
       - window_process: { equals: 'Telegram' }
