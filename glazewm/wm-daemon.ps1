@@ -65,7 +65,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
-public static class ShowDesk {
+public static class WindowApi {
   delegate bool EnumProc(IntPtr h, IntPtr lp);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lp);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
@@ -119,7 +119,7 @@ public static class ShowDesk {
     }
   }
 
-  public static List<long> Candidates() {
+  public static List<long> DesktopCandidates() {
     List<long> list = new List<long>();
     EnumWindows(delegate(IntPtr h, IntPtr lp) {
       if (!IsWindowVisible(h) || IsIconic(h)) return true;
@@ -761,14 +761,14 @@ function Invoke-ShowDesktop {
   }
   if ($script:showDeskList -and $script:showDeskList.Count -gt 0) {
     foreach ($h in $script:showDeskList) {
-      [ShowDesk]::ShowWindow([IntPtr][long]$h, 9) | Out-Null
+      [WindowApi]::ShowWindow([IntPtr][long]$h, 9) | Out-Null
     }
     $script:showDeskList = $null
     Remove-Item -LiteralPath $showDeskFile -Force -ErrorAction SilentlyContinue
   } else {
     $minimized = New-Object System.Collections.Generic.List[long]
-    foreach ($h in [ShowDesk]::Candidates()) {
-      if ([ShowDesk]::ShowWindow([IntPtr]$h, 6)) { $minimized.Add($h) }
+    foreach ($h in [WindowApi]::DesktopCandidates()) {
+      if ([WindowApi]::ShowWindow([IntPtr]$h, 6)) { $minimized.Add($h) }
     }
     if ($minimized.Count -gt 0) {
       $script:showDeskList = $minimized.ToArray()
@@ -801,6 +801,22 @@ function Find-AdjacentMonitor($Monitors, $CurMon, [string]$Dir) {
   $best = $cands | Sort-Object Primary, Secondary | Select-Object -First 1
   if ($best) { return $best.Mon }
   return $null
+}
+
+function Get-DisplayedWorkspace($Monitor) {
+  $Monitor.children | Where-Object { $_.type -eq 'workspace' -and $_.isDisplayed } | Select-Object -First 1
+}
+
+function Find-WindowMonitor($Monitors, [long]$Hwnd) {
+  $rect = [DpiFix]::Frame([IntPtr]$Hwnd)
+  $cx = [int](($rect.L + $rect.R) / 2)
+  $cy = [int](($rect.T + $rect.B) / 2)
+  foreach ($mon in $Monitors) {
+    if ($cx -ge $mon.x -and $cx -lt ($mon.x + $mon.width) -and $cy -ge $mon.y -and $cy -lt ($mon.y + $mon.height)) {
+      return $mon
+    }
+  }
+  return $Monitors[0]
 }
 
 function Find-MonitorForWorkspace($Monitors, [string]$WsName) {
@@ -844,11 +860,98 @@ function Focus-WorkspaceNoToggle($Monitors, [string]$WsName) {
     $win = Find-FocusedOrFirstWindow $ws
     if ($win) {
       Invoke-GlazeReq "command focus --container-id $($win.id)" | Out-Null
-      [ShowDesk]::FocusWindow([IntPtr][long]$win.handle)
+      [WindowApi]::FocusWindow([IntPtr][long]$win.handle)
     }
     return
   }
   Invoke-GlazeReq "command focus --workspace $WsName" | Out-Null
+}
+
+function Get-CycledWorkspace($Monitor, [string]$Key) {
+  $active = @($Monitor.children | Where-Object { $_.type -eq 'workspace' } | Sort-Object {
+    $n = 0; if ([int]::TryParse("$($_.name)", [ref]$n)) { $n } else { 999 }
+  })
+  if ($active.Count -lt 2) { return }
+  $current = 0
+  for ($i = 0; $i -lt $active.Count; $i++) {
+    if ($active[$i].isDisplayed) { $current = $i; break }
+  }
+  $step = if ($Key -eq 'n') { 1 } else { -1 }
+  return $active[($current + $step + $active.Count) % $active.Count]
+}
+
+function Invoke-ManagedSessionWorkspace($Window, [string]$Action, [string]$Key) {
+  if ($Key -in 'left', 'down', 'up', 'right') {
+    $flag = if ($Action -eq 'focus' -and $Window.state.type -eq 'floating') { '--workspace-in-direction' } else { '--direction' }
+    Invoke-GlazeReq "command --id $($Window.id) $Action $flag $Key" | Out-Null
+    return
+  }
+  $target = switch ($Key) {
+    'n' { '--next-active-workspace-on-monitor' }
+    'p' { '--prev-active-workspace-on-monitor' }
+    default { "--workspace $Key" }
+  }
+  if ($Action -eq 'move') {
+    $result = Invoke-GlazeReq "command --id $($Window.id) move $target"
+    if (-not $result.success) { return }
+  }
+  Invoke-GlazeReq "command focus $target" | Out-Null
+}
+
+function Invoke-IgnoredSessionWorkspace([long]$Hwnd, [string]$Action, [string]$Key) {
+  $mRes = Invoke-GlazeReq 'query monitors'
+  if (-not $mRes -or -not $mRes.success) { return }
+  $mons = @($mRes.data.monitors | Sort-Object x)
+  if (-not $mons.Count) { return }
+  $curMon = Find-WindowMonitor $mons $Hwnd
+
+  if ($Key -in 'left', 'down', 'up', 'right') {
+    $targetMon = Find-AdjacentMonitor $mons $curMon $Key
+    if (-not $targetMon) { return }
+    $wsName = (Get-DisplayedWorkspace $targetMon).name
+  } elseif ($Key -in 'n', 'p') {
+    if ($Action -eq 'move') { return }
+    $next = Get-CycledWorkspace $curMon $Key
+    if (-not $next) { return }
+    $targetMon = $curMon
+    $wsName = $next.name
+  } else {
+    $targetMon = Find-MonitorForWorkspace $mons $Key
+    $wsName = $Key
+  }
+
+  if ($Action -eq 'focus') {
+    if ($targetMon -and $targetMon.id -eq $curMon.id) {
+      [WindowApi]::ShowWindow([IntPtr]$Hwnd, 6) | Out-Null
+    }
+    if ($wsName) { Focus-WorkspaceNoToggle $mons $wsName }
+    return
+  }
+
+  if (-not $targetMon -or $targetMon.id -eq $curMon.id) { return }
+  if ($wsName) { Focus-WorkspaceNoToggle $mons $wsName }
+  [DpiFix]::Place([IntPtr]$Hwnd, $targetMon.x, $targetMon.y, $targetMon.width, $targetMon.height)
+  [WindowApi]::FocusWindow([IntPtr]$Hwnd)
+}
+
+function Invoke-SessionWorkspace([long]$Hwnd, [string]$Action, [string]$Key, [bool]$Raw) {
+  $focused = (Invoke-GlazeReq 'query focused').data.focused
+  $managed = $focused -and $focused.type -eq 'window' -and [long]$focused.handle -eq $Hwnd
+  if (-not $managed -and [long][WindowApi]::GetForegroundWindow() -ne $Hwnd) { return }
+  if ($Key -eq '0') { $Key = '10' }
+
+  # GlazeWM ignores even IPC move/focus commands while raw F13 has it paused.
+  $resume = $Raw -and (Invoke-GlazeReq 'query paused').data
+  if ($resume -and -not (Invoke-GlazeReq 'command wm-toggle-pause').success) { return }
+  try {
+    if ($managed) {
+      Invoke-ManagedSessionWorkspace $focused $Action $Key
+    } else {
+      Invoke-IgnoredSessionWorkspace $Hwnd $Action $Key
+    }
+  } finally {
+    if ($resume) { Invoke-GlazeReq 'command wm-toggle-pause' | Out-Null }
+  }
 }
 
 function Invoke-PipeCommand([WmPipeRequest]$Req) {
@@ -984,8 +1087,8 @@ function Invoke-PipeCommand([WmPipeRequest]$Req) {
       if ($null -eq $curIdx) { return }
       $adjIdx = if ($dir -eq 'left') { $curIdx - 1 } else { $curIdx + 1 }
       if ($adjIdx -lt 0 -or $adjIdx -ge $mons.Count) { return }
-      $wsCur = $mons[$curIdx].children | Where-Object { $_.type -eq 'workspace' -and $_.isDisplayed } | Select-Object -First 1
-      $wsAdj = $mons[$adjIdx].children | Where-Object { $_.type -eq 'workspace' -and $_.isDisplayed } | Select-Object -First 1
+      $wsCur = Get-DisplayedWorkspace $mons[$curIdx]
+      $wsAdj = Get-DisplayedWorkspace $mons[$adjIdx]
       if (-not $wsCur -or -not $wsAdj) { return }
       $curWins = @(Get-WindowIds $wsCur)
       $adjWins = @(Get-WindowIds $wsAdj)
@@ -1022,103 +1125,7 @@ function Invoke-PipeCommand([WmPipeRequest]$Req) {
     }
 
     '^session-workspace (\d+) (focus|move) ([np0-9]|left|down|up|right)( raw)?$' {
-      $hwnd = [long]$Matches[1]
-      $action = $Matches[2]
-      $key = $Matches[3]
-      $raw = $Matches[4]
-
-      $f = (Invoke-GlazeReq 'query focused').data.focused
-      $managed = $f -and $f.type -eq 'window' -and [long]$f.handle -eq $hwnd
-      if (-not $managed -and [long][ShowDesk]::GetForegroundWindow() -ne $hwnd) { return }
-
-      # GlazeWM ignores even IPC move/focus commands while raw F13 has it paused.
-      $resume = $raw -and (Invoke-GlazeReq 'query paused').data
-      if ($resume -and -not (Invoke-GlazeReq 'command wm-toggle-pause').success) { return }
-      try {
-        if ($managed) {
-          if ($key -in 'left', 'down', 'up', 'right') {
-            $flag = if ($action -eq 'focus' -and $f.state.type -eq 'floating') { '--workspace-in-direction' } else { '--direction' }
-            Invoke-GlazeReq "command --id $($f.id) $action $flag $key" | Out-Null
-            return
-          }
-          $target = switch ($key) {
-            'n' { '--next-active-workspace-on-monitor' }
-            'p' { '--prev-active-workspace-on-monitor' }
-            '0' { '--workspace 10' }
-            default { "--workspace $key" }
-          }
-          if ($action -eq 'move') {
-            $result = Invoke-GlazeReq "command --id $($f.id) move $target"
-            if (-not $result.success) { return }
-          }
-          Invoke-GlazeReq "command focus $target" | Out-Null
-          return
-        }
-
-        $mRes = Invoke-GlazeReq 'query monitors'
-        if (-not $mRes -or -not $mRes.success) { return }
-        $mons = @($mRes.data.monitors | Sort-Object x)
-        if (-not $mons.Count) { return }
-        $rect = [DpiFix]::Frame([IntPtr]$hwnd)
-        $cx = [int](($rect.L + $rect.R) / 2)
-        $cy = [int](($rect.T + $rect.B) / 2)
-        $curMon = $mons | Where-Object {
-          $cx -ge $_.x -and $cx -lt ($_.x + $_.width) -and $cy -ge $_.y -and $cy -lt ($_.y + $_.height)
-        } | Select-Object -First 1
-        if (-not $curMon) { $curMon = $mons[0] }
-
-        if ($action -eq 'focus') {
-          if ($key -in 'left', 'down', 'up', 'right') {
-            $targetMon = Find-AdjacentMonitor $mons $curMon $key
-            if ($targetMon) {
-              $ws = $targetMon.children | Where-Object { $_.type -eq 'workspace' -and $_.isDisplayed } | Select-Object -First 1
-              if ($ws) { Focus-WorkspaceNoToggle $mons $ws.name }
-            }
-            return
-          }
-          if ($key -in 'n', 'p') {
-            $activeWs = @($curMon.children | Where-Object { $_.type -eq 'workspace' } | Sort-Object {
-              $n = 0; if ([int]::TryParse("$($_.name)", [ref]$n)) { $n } else { 999 }
-            })
-            if ($activeWs.Count -lt 2) { return }
-            $curIdx = 0
-            for ($i = 0; $i -lt $activeWs.Count; $i++) {
-              if ($activeWs[$i].isDisplayed) { $curIdx = $i; break }
-            }
-            $step = if ($key -eq 'n') { 1 } else { -1 }
-            $ws = $activeWs[($curIdx + $step + $activeWs.Count) % $activeWs.Count]
-            [ShowDesk]::ShowWindow([IntPtr]$hwnd, 6) | Out-Null
-            Focus-WorkspaceNoToggle $mons $ws.name
-            return
-          }
-          $wsName = if ($key -eq '0') { '10' } else { $key }
-          $targetMon = Find-MonitorForWorkspace $mons $wsName
-          if ($targetMon -and $targetMon.id -eq $curMon.id) {
-            [ShowDesk]::ShowWindow([IntPtr]$hwnd, 6) | Out-Null
-          }
-          Focus-WorkspaceNoToggle $mons $wsName
-          return
-        }
-
-        $wsName = $null
-        $targetMon = $null
-        if ($key -in 'left', 'down', 'up', 'right') {
-          $targetMon = Find-AdjacentMonitor $mons $curMon $key
-        } elseif ($key -match '^[0-9]$') {
-          $wsName = if ($key -eq '0') { '10' } else { $key }
-          $targetMon = Find-MonitorForWorkspace $mons $wsName
-        }
-        if ($targetMon -and $targetMon.id -ne $curMon.id) {
-          $focusWs = if ($wsName) { $wsName } else {
-            ($targetMon.children | Where-Object { $_.type -eq 'workspace' -and $_.isDisplayed } | Select-Object -First 1).name
-          }
-          if ($focusWs) { Focus-WorkspaceNoToggle $mons $focusWs }
-          [DpiFix]::Place([IntPtr]$hwnd, $targetMon.x, $targetMon.y, $targetMon.width, $targetMon.height)
-          [ShowDesk]::FocusWindow([IntPtr]$hwnd)
-        }
-      } finally {
-        if ($resume) { Invoke-GlazeReq 'command wm-toggle-pause' | Out-Null }
-      }
+      Invoke-SessionWorkspace $Matches[1] $Matches[2] $Matches[3] ([bool]$Matches[4])
       break
     }
 
@@ -1155,9 +1162,9 @@ function Sync-IgnoredSessionFocus($Focused) {
   $changedMon = ($null -ne $script:lastFocusedMonId -and $mon.id -ne $script:lastFocusedMonId)
   $script:lastFocusedMonId = $mon.id
   if (($Focused -and $Focused.type -eq 'workspace') -or $changedMon) {
-    $tilon = [ShowDesk]::FindVisibleTilonOnMonitor($mon.x, $mon.y, $mon.width, $mon.height)
-    if ($tilon -ne [IntPtr]::Zero -and [ShowDesk]::GetForegroundWindow() -ne $tilon) {
-      [ShowDesk]::FocusWindow($tilon)
+    $tilon = [WindowApi]::FindVisibleTilonOnMonitor($mon.x, $mon.y, $mon.width, $mon.height)
+    if ($tilon -ne [IntPtr]::Zero -and [WindowApi]::GetForegroundWindow() -ne $tilon) {
+      [WindowApi]::FocusWindow($tilon)
     }
   }
 }

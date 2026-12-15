@@ -72,6 +72,20 @@ if EnvGet("WINKEY_DEBUG") = "1"
 ; integrity predecessor), and a built-in API turns out to be enough.
 SetTimer(() => Rehook(), -5000)
 
+global hyper := {held: false, mac: false, stale: false}
+global macMods := {
+    optionHeld: false, optionStale: false,
+    commandHeld: false, commandStale: false, lAltCarryover: false
+}
+global sessionMods := {
+    ctrlHeld: false, shiftHeld: false, vmWinHeld: false,
+    f13Held: false, f13Stale: false, lastFocusTick: 0
+}
+
+TrackedF13() => sessionMods.f13Held || sessionMods.f13Stale || macMods.optionHeld || sessionMods.vmWinHeld
+F13HeldAcrossRehook() => GetKeyState("F13", "P") || sessionMods.f13Stale
+PhysicalOrAsyncDown(key, vk) => GetKeyState(key, "P") || AsyncKeyDown(vk)
+
 ; Windows drops a WH_KEYBOARD_LL hook whose callback stalls past
 ; LowLevelHooksTimeout — the process stays healthy while every hook hotkey
 ; goes deaf. InstallKeybdHook(true, true) repositions the hook at the top of
@@ -81,7 +95,7 @@ SetTimer(() => Rehook(), -5000)
 ; A liveness probe would have to inject a keystroke, and injected input resets
 ; the system idle timer — powering a blanked display back on and keeping the
 ; native display timeout from ever elapsing.
-ModifierHeld() => hanjaHeld || macOptionHeld || macCommandHeld || vmWinHeld || sessionF13Held || sessCtrlHeld || sessShiftHeld || f13Stale
+ModifierHeld() => hyper.held || macMods.commandHeld || TrackedF13() || sessionMods.ctrlHeld || sessionMods.shiftHeld
     || GetKeyState("F13", "P") || GetKeyState("LAlt", "P") || GetKeyState("Ctrl", "P") || GetKeyState("Shift", "P")
     || AsyncKeyDown(0x7C) || AsyncKeyDown(0xA4) || AsyncKeyDown(0x11) || AsyncKeyDown(0x10)
 SetTimer(() => (GameForeground() || ModifierHeld()) || Rehook(), 60000)
@@ -236,17 +250,15 @@ ReviveZebar() {
 ; that virtual code. Shift is kept OUT of hyper so `hyper+<k>` and
 ; `hyper+shift+<k>` are distinct bindings. F13 instead of LWin keeps the
 ; hyper chord Win-free (glazewm binds ctrl+alt+f13+<k>).
-global hanjaHeld := false, hyperMac := false, hyperStale := false
 *VK19:: {
-    global hanjaHeld, hyperMac, hyperStale
-    hyperStale := false
-    if !hanjaHeld {
-        hyperMac := MacRustDeskActive()
+    hyper.stale := false
+    if !hyper.held {
+        hyper.mac := MacRustDeskActive()
         SetTimer(HyperWatch, 250)
     }
-    hanjaHeld := true
+    hyper.held := true
     MarkHotkey("VK19")
-    if hyperMac
+    if hyper.mac
         SendEvent("{Blind}{LCtrl down}{LAlt down}{LWin down}")
     else
         Send("{Blind}{LCtrl down}{LAlt down}{F13 down}")
@@ -254,11 +266,10 @@ global hanjaHeld := false, hyperMac := false, hyperStale := false
 *VK19 Up::HyperUp()
 
 HyperUp() {
-    global hanjaHeld, hyperMac, hyperStale
-    hanjaHeld := false, hyperStale := false
+    hyper.held := false, hyper.stale := false
     SetTimer(HyperWatch, 0)
-    if hyperMac {
-        hyperMac := false
+    if hyper.mac {
+        hyper.mac := false
         SendEvent("{Blind}{vkE8}{LCtrl up}{LAlt up}{LWin up}")
     } else
         Send("{Blind}{LCtrl up}{LAlt up}{F13 up}")
@@ -266,11 +277,11 @@ HyperUp() {
 
 HyperWatch() {
     static missed := 0
-    if !hanjaHeld {
+    if !hyper.held {
         SetTimer(HyperWatch, 0)
         return missed := 0
     }
-    if hyperStale || GetKeyState("VK19", "P") || (isRemoteSession && AsyncKeyDown(0x19))
+    if hyper.stale || GetKeyState("VK19", "P") || (isRemoteSession && AsyncKeyDown(0x19))
         return missed := 0
     if ++missed < 4
         return
@@ -284,13 +295,12 @@ HyperWatch() {
 ; (the picker over Tilon committed itself mid-cycle). Only a rehook for input
 ; the hook missed may have swallowed the real release.
 Rehook(missed := false) {
-    global hyperStale, macOptionStale, macCommandStale, f13Stale
-    f13WasHeld := sessionF13Held || f13Stale || macOptionHeld || vmWinHeld || GetKeyState("F13", "P")
+    f13WasHeld := TrackedF13() || GetKeyState("F13", "P")
     InstallKeybdHook(true, true)
-    hyperStale := hanjaHeld && !missed
-    macOptionStale := macOptionHeld && !missed
-    macCommandStale := macCommandHeld && !missed
-    f13Stale := f13WasHeld && !missed
+    hyper.stale := hyper.held && !missed
+    macMods.optionStale := macMods.optionHeld && !missed
+    macMods.commandStale := macMods.commandHeld && !missed
+    sessionMods.f13Stale := f13WasHeld && !missed
 }
 
 SESSION_KEYS := "asdfghjkl"
@@ -298,11 +308,8 @@ global sessPicking := false, sessForward := false, sessSel := 1
 global sessCur := 0, sessPrev := 0, sessLastLocal := 0, sessStateLast := ""
 global sessOverlays := []
 sessionStateFile := A_ScriptDir "\..\zebar\mac-bar\session-state.txt"
-global macOptionHeld := false, macCommandHeld := false
-global macOptionStale := false, macCommandStale := false, macLAltCarryover := false
-global sessionF13Held := false, sessCtrlHeld := false, sessShiftHeld := false, f13Stale := false, lastSessionExitTick := 0
 
-#HotIf sessPicking || (!sessForward && (hanjaHeld || (GetKeyState("Ctrl") && GetKeyState("Alt") && GetKeyState("F13"))))
+#HotIf sessPicking || (!sessForward && (hyper.held || (GetKeyState("Ctrl") && GetKeyState("Alt") && GetKeyState("F13"))))
 *Tab::SessionTab()
 #HotIf
 
@@ -540,48 +547,45 @@ SessionTrack(hwnd) {
 }
 
 ReleaseSessionModifiers() {
-    global vmWinHeld
     ReleaseMacModifiers()
-    if vmWinHeld {
-        vmWinHeld := false
+    if sessionMods.vmWinHeld {
+        sessionMods.vmWinHeld := false
         SendEvent(GetKeyState("Ctrl") ? "{Blind}{vkE8}{LWin up}" : "{Blind}{LCtrl}{LWin up}")
     }
 }
 
 #HotIf fgIsSession
 ~*LCtrl::
-~*RCtrl:: {
-    global sessCtrlHeld
-    sessCtrlHeld := true
-}
+~*RCtrl::sessionMods.ctrlHeld := true
 ~*LShift::
-~*RShift:: {
-    global sessShiftHeld
-    sessShiftHeld := true
-}
+~*RShift::sessionMods.shiftHeld := true
 #HotIf
 ~*LCtrl up::
 ~*RCtrl up:: {
-    global sessCtrlHeld
     if !GetKeyState("LCtrl", "P") && !GetKeyState("RCtrl", "P")
-        sessCtrlHeld := false
+        sessionMods.ctrlHeld := false
 }
 ~*LShift up::
 ~*RShift up:: {
-    global sessShiftHeld
     if !GetKeyState("LShift", "P") && !GetKeyState("RShift", "P")
-        sessShiftHeld := false
+        sessionMods.shiftHeld := false
 }
 
+SessionModifierDown(held, key, vk) => held || GetKeyState(key, "P") || GetKeyState(key) || AsyncKeyDown(vk)
+SessionF13Down() => TrackedF13() || GetKeyState("F13") || PhysicalOrAsyncDown("F13", 0x7C)
+
 SessionWorkspaceActive() {
-    if !fgIsSession || sessPicking || sessForward || hanjaHeld || macCommandHeld
+    if !fgIsSession || sessPicking || sessForward || hyper.held || macMods.commandHeld
         return false
-    if !(sessCtrlHeld || GetKeyState("Ctrl", "P") || GetKeyState("Ctrl") || AsyncKeyDown(0x11))
+    if !SessionModifierDown(sessionMods.ctrlHeld, "Ctrl", 0x11) || !SessionF13Down()
         return false
-    if !(macOptionHeld || vmWinHeld || sessionF13Held || f13Stale || GetKeyState("F13") || GetKeyState("F13", "P") || AsyncKeyDown(0x7C))
-        return false
-    altDown := isRemoteSession ? (!macOptionHeld && GetKeyState("Alt")) : ((!macOptionHeld && GetKeyState("LAlt", "P")) || GetKeyState("RAlt", "P"))
-    lwinDown := isRemoteSession ? (!vmWinHeld && GetKeyState("LWin")) : ((!vmWinHeld && GetKeyState("LWin", "P")))
+    if isRemoteSession {
+        altDown := !macMods.optionHeld && GetKeyState("Alt")
+        lwinDown := !sessionMods.vmWinHeld && GetKeyState("LWin")
+    } else {
+        altDown := (!macMods.optionHeld && GetKeyState("LAlt", "P")) || GetKeyState("RAlt", "P")
+        lwinDown := !sessionMods.vmWinHeld && GetKeyState("LWin", "P")
+    }
     if altDown || lwinDown || GetKeyState("RWin")
         return false
     return IsWorkspaceSession(WinExist("A"))
@@ -605,18 +609,17 @@ windowDirections := Map("h", "left", "j", "down", "k", "up", "l", "right")
 *8::
 *9::
 *0:: {
-    global sessionF13Held, lastSessionExitTick
     Critical
     hwnd := WinExist("A")
     if !hwnd || !IsWorkspaceSession(hwnd)
         return
-    action := (sessShiftHeld || GetKeyState("Shift", "P") || GetKeyState("Shift") || AsyncKeyDown(0x10)) ? "move" : "focus"
+    action := SessionModifierDown(sessionMods.shiftHeld, "Shift", 0x10) ? "move" : "focus"
     key := SubStr(ThisHotkey, -1)
     MarkHotkey("Session-" action "-" key)
-    if macOptionHeld || vmWinHeld || GetKeyState("F13", "P") || f13Stale || AsyncKeyDown(0x7C)
-        sessionF13Held := true
+    if macMods.optionHeld || sessionMods.vmWinHeld || F13HeldAcrossRehook() || AsyncKeyDown(0x7C)
+        sessionMods.f13Held := true
     if action = "focus"
-        lastSessionExitTick := A_TickCount
+        sessionMods.lastFocusTick := A_TickCount
     ReleaseSessionModifiers()
     if windowDirections.Has(key) {
         key := windowDirections[key]
@@ -1319,14 +1322,14 @@ OnSecretCopyData(wParam, lParam, msg, hwnd) {
     return 1
 }
 SecretType() {
-    global secretBuf, secretSize, hanjaHeld
+    global secretBuf, secretSize
     MarkHotkey("SecretType")
     loop 60 {
-        if !(hanjaHeld || GetKeyState("F13") || GetKeyState("Ctrl") || GetKeyState("Alt") || GetKeyState("v", "P"))
+        if !(hyper.held || GetKeyState("F13") || GetKeyState("Ctrl") || GetKeyState("Alt") || GetKeyState("v", "P"))
             break
         Sleep(50)
     }
-    if !secretBuf || hanjaHeld || GetKeyState("F13") || GetKeyState("Ctrl") || GetKeyState("Alt")
+    if !secretBuf || hyper.held || GetKeyState("F13") || GetKeyState("Ctrl") || GetKeyState("Alt")
         return
     SendText(StrGet(secretBuf, secretSize, "UTF-8"))
 }
@@ -1371,7 +1374,7 @@ RehookUnderSession() {
     static last := 0
     if !fgIsSession
         return
-    if hanjaHeld
+    if hyper.held
         return
     missed := A_TimeIdle <= 1000 && A_TimeIdleKeyboard - A_TimeIdle >= 150
     if !missed && ModifierHeld()
@@ -1416,23 +1419,20 @@ try FileDelete(A_Temp "\vm-raw-f13.flag")
 
 AsyncKeyDown(vk) => (DllCall("GetAsyncKeyState", "Int", vk, "Short") & 0x8000) != 0
 
-global vmWinHeld := false
 #HotIf !sessPicking && !sessForward && fgIsMacRustDesk
 *F13:: {
-    global macOptionHeld, macOptionStale, sessionF13Held, f13Stale
-    macOptionStale := false, sessionF13Held := true, f13Stale := false
-    if !macOptionHeld {
-        macOptionHeld := true
+    macMods.optionStale := false, sessionMods.f13Held := true, sessionMods.f13Stale := false
+    if !macMods.optionHeld {
+        macMods.optionHeld := true
         SetTimer(MacModWatch, 250)
         SendEvent("{Blind}{LAlt down}")
     }
 }
 *LAlt:: {
-    global macCommandHeld, macCommandStale, macLAltCarryover
-    macCommandStale := false
-    if !macCommandHeld {
-        macLAltCarryover := !macOptionHeld && AsyncKeyDown(0xA4)
-        macCommandHeld := true
+    macMods.commandStale := false
+    if !macMods.commandHeld {
+        macMods.lAltCarryover := !macMods.optionHeld && AsyncKeyDown(0xA4)
+        macMods.commandHeld := true
         SetTimer(MacModWatch, 250)
         SendEvent("{Blind}{LWin down}")
     }
@@ -1441,38 +1441,37 @@ global vmWinHeld := false
 *vk15::SendEvent("{Blind}{F18}")
 *RAlt up::return
 
-#HotIf macCommandHeld
+#HotIf macMods.commandHeld
 *LAlt up::ReleaseMacModifiers(false, true)
 #HotIf
 
 ReleaseMacModifiers(option := true, command := true) {
-    global macOptionHeld, macCommandHeld, macOptionStale, macCommandStale, macLAltCarryover
-    if option && macOptionHeld {
-        macOptionHeld := false, macOptionStale := false
+    if option && macMods.optionHeld {
+        macMods.optionHeld := false, macMods.optionStale := false
         SendEvent("{Blind}{LAlt up}")
     }
-    if command && macCommandHeld {
-        macCommandHeld := false, macCommandStale := false
+    if command && macMods.commandHeld {
+        macMods.commandHeld := false, macMods.commandStale := false
         SendEvent("{Blind}{vkE8}{LWin up}")
-        if macLAltCarryover {
-            macLAltCarryover := false
-            if !macOptionHeld && !hanjaHeld && AsyncKeyDown(0xA4)
+        if macMods.lAltCarryover {
+            macMods.lAltCarryover := false
+            if !macMods.optionHeld && !hyper.held && AsyncKeyDown(0xA4)
                 SendEvent("{Blind}{LAlt up}")
         }
     }
-    if !macOptionHeld && !macCommandHeld
+    if !macMods.optionHeld && !macMods.commandHeld
         SetTimer(MacModWatch, 0)
 }
 
 MacModWatch() {
     static optMissed := 0, cmdMissed := 0
-    if !macOptionHeld && !macCommandHeld {
+    if !macMods.optionHeld && !macMods.commandHeld {
         SetTimer(MacModWatch, 0)
         optMissed := 0, cmdMissed := 0
         return
     }
-    if macOptionHeld {
-        if macOptionStale || GetKeyState("F13", "P")
+    if macMods.optionHeld {
+        if macMods.optionStale || GetKeyState("F13", "P")
             optMissed := 0
         else if ++optMissed >= 4 {
             optMissed := 0
@@ -1481,8 +1480,8 @@ MacModWatch() {
         }
     } else
         optMissed := 0
-    if macCommandHeld {
-        if macCommandStale || GetKeyState("LAlt", "P")
+    if macMods.commandHeld {
+        if macMods.commandStale || GetKeyState("LAlt", "P")
             cmdMissed := 0
         else if ++cmdMissed >= 4 {
             cmdMissed := 0
@@ -1494,32 +1493,94 @@ MacModWatch() {
 }
 
 ReleaseStuckF13(force := false) {
-    if hanjaHeld || sessForward || macOptionHeld || vmWinHeld
+    if hyper.held || sessForward || macMods.optionHeld || sessionMods.vmWinHeld
         return
     if !AsyncKeyDown(0x7C)
         return
-    if !force && (GetKeyState("F13", "P") || f13Stale)
+    if !force && F13HeldAcrossRehook()
         return
     DbgLog("F13 released (stuck" (force ? " transition" : "") ")")
     SendEvent("{Blind}{F13 up}")
 }
+
+ReleaseStuckLAlt(transition := false) {
+    if !macMods.optionHeld && AsyncKeyDown(0xA4) && !GetKeyState("LAlt", "P") {
+        DbgLog("LALT released (stuck" (transition ? " transition" : "") ")")
+        SendEvent("{Blind}{LAlt up}")
+    }
+}
+
+UpdateSessionModifiers(prevGrab, isGrab) {
+    if (macMods.optionHeld || macMods.commandHeld) && !fgIsMacRustDesk
+        ReleaseMacModifiers()
+    if (!prevGrab && isGrab) {
+        if F13HeldAcrossRehook()
+            sessionMods.f13Held := true
+        if !(fgIsVm && vmRawF13)
+            ReleaseStuckF13(true)
+    } else if (prevGrab && !isGrab && !hyper.held && !sessForward) {
+        restoreF13 := sessionMods.lastFocusTick && A_TickCount - sessionMods.lastFocusTick < 1500 && F13HeldAcrossRehook()
+        sessionMods.lastFocusTick := 0
+        sessionMods.f13Held := false
+        if restoreF13 {
+            if !AsyncKeyDown(0x7C)
+                SendEvent("{Blind}{F13 down}")
+        } else {
+            sessionMods.f13Stale := false
+            if AsyncKeyDown(0x7C) || GetKeyState("F13", "P") {
+                ReleaseStuckF13(true)
+                Rehook()
+            }
+        }
+        ReleaseStuckLAlt(true)
+    }
+    if !isGrab
+        sessionMods.f13Held := false
+    if !fgIsSession
+        sessionMods.ctrlHeld := false, sessionMods.shiftHeld := false
+}
+
+RecoverStuckModifiers() {
+    ; In RDP/Tilon remote sessions every forwarded key is injected so physical
+    ; GetKeyState("...", "P") is always false while held; skip stuck-key releases there.
+    if isRemoteSession
+        return
+    if !fgIsSession {
+        ReleaseStuckF13()
+        if !hyper.held && !sessForward
+            ReleaseStuckLAlt()
+        return
+    }
+    if A_TimeIdleKeyboard < 1000
+        return
+    if sessionMods.vmWinHeld && !sessionMods.f13Stale && !PhysicalOrAsyncDown("F13", 0x7C) {
+        sessionMods.vmWinHeld := false
+        SendEvent("{Blind}{vkE8}{LWin up}")
+    }
+    if sessionMods.f13Held && !sessionMods.f13Stale && !macMods.optionHeld && !sessionMods.vmWinHeld
+        && !PhysicalOrAsyncDown("F13", 0x7C)
+        sessionMods.f13Held := false
+    if sessionMods.ctrlHeld && !PhysicalOrAsyncDown("Ctrl", 0x11)
+        sessionMods.ctrlHeld := false
+    if sessionMods.shiftHeld && !PhysicalOrAsyncDown("Shift", 0x10)
+        sessionMods.shiftHeld := false
+}
+
 OnExit((*) => (ReleaseMacModifiers(), ReleaseStuckF13()))
 
 #HotIf fgIsVm && !vmRawF13 && !sessPicking && !sessForward
 *F13:: {
-    global vmWinHeld, sessionF13Held, f13Stale
     MarkHotkey("VmWin")
-    vmWinHeld := true, sessionF13Held := true, f13Stale := false
+    sessionMods.vmWinHeld := true, sessionMods.f13Held := true, sessionMods.f13Stale := false
     SendEvent("{Blind}{LWin down}")
 }
 #HotIf
 ~*F13 up:: {
-    global vmWinHeld, sessionF13Held, f13Stale, lastSessionExitTick
-    sessionF13Held := false, f13Stale := false, lastSessionExitTick := 0
-    if macOptionHeld
+    sessionMods.f13Held := false, sessionMods.f13Stale := false, sessionMods.lastFocusTick := 0
+    if macMods.optionHeld
         ReleaseMacModifiers(true, false)
-    if vmWinHeld {
-        vmWinHeld := false
+    if sessionMods.vmWinHeld {
+        sessionMods.vmWinHeld := false
         SendEvent("{Blind}{LWin up}")
     }
 }
@@ -1597,7 +1658,7 @@ GameForeground(hwnd := 0) {
 }
 
 UpdateForegroundState(hwnd := 0) {
-    global fgIsVm, fgIsSession, fgIsMacRustDesk, fgAltQExcluded, fgIsZebar, sessionF13Held, sessCtrlHeld, sessShiftHeld, f13Stale, lastSessionExitTick
+    global fgIsVm, fgIsSession, fgIsMacRustDesk, fgAltQExcluded, fgIsZebar
     static sessionTimerArmed := false, prevGrab := false, prevHookSession := false, prevSessionHwnd := 0
     if !hwnd
         hwnd := WinExist("A")
@@ -1624,36 +1685,8 @@ UpdateForegroundState(hwnd := 0) {
             || (exe = "League of Legends.exe") || (exe = "LeagueClientUx.exe") || (exe = "RiotClientUx.exe")
         isGrab := fgIsSession || (exe = "1Remote.exe") || (exe = "mstsc.exe")
     }
-    if (macOptionHeld || macCommandHeld) && !fgIsMacRustDesk
-        ReleaseMacModifiers()
-    if (!prevGrab && isGrab) {
-        if GetKeyState("F13", "P") || f13Stale
-            sessionF13Held := true
-        if !(fgIsVm && vmRawF13)
-            ReleaseStuckF13(true)
-    } else if (prevGrab && !isGrab && !hanjaHeld && !sessForward) {
-        if lastSessionExitTick && A_TickCount - lastSessionExitTick < 1500 && (GetKeyState("F13", "P") || f13Stale) {
-            lastSessionExitTick := 0
-            sessionF13Held := false
-            if !AsyncKeyDown(0x7C)
-                SendEvent("{Blind}{F13 down}")
-        } else {
-            lastSessionExitTick := 0
-            sessionF13Held := false, f13Stale := false
-            if AsyncKeyDown(0x7C) || GetKeyState("F13", "P") {
-                ReleaseStuckF13(true)
-                Rehook()
-            }
-        }
-        if !macOptionHeld && AsyncKeyDown(0xA4) && !GetKeyState("LAlt", "P") {
-            DbgLog("LALT released (stuck transition)")
-            SendEvent("{Blind}{LAlt up}")
-        }
-    }
-    if !isGrab
-        sessionF13Held := false
-    if !fgIsSession
-        sessCtrlHeld := false, sessShiftHeld := false
+    UpdateSessionModifiers(prevGrab, isGrab)
+
     isHookSession := isRdSession || isOneRem
     if (!prevHookSession && isHookSession) {
         for delay in [120, 400, 1000]
@@ -1698,36 +1731,12 @@ UpdateImeOnly(hwnd := 0) {
 }
 
 MonitorImeState() {
-    global sessionF13Held, vmWinHeld, sessCtrlHeld, sessShiftHeld
     ; WinExist, not WinGetID — the timer fires during focus transitions
     ; (e.g. mid-Win+U cycle) when no window has "A" yet, and v2's WinGetID
     ; throws TargetError in that case while WinExist returns 0 cleanly.
     hwnd := WinExist("A")
     UpdateForegroundState(hwnd)
-    if (macOptionHeld || macCommandHeld) && !fgIsMacRustDesk
-        ReleaseMacModifiers()
-    ; In RDP/Tilon remote sessions every forwarded key is injected so physical
-    ; GetKeyState("...", "P") is always false while held; skip stuck-key releases there.
-    if fgIsSession && !isRemoteSession {
-        if A_TimeIdleKeyboard >= 1000 {
-            if vmWinHeld && !f13Stale && !GetKeyState("F13", "P") && !AsyncKeyDown(0x7C) {
-                vmWinHeld := false
-                SendEvent("{Blind}{vkE8}{LWin up}")
-            }
-            if sessionF13Held && !f13Stale && !macOptionHeld && !vmWinHeld && !GetKeyState("F13", "P") && !AsyncKeyDown(0x7C)
-                sessionF13Held := false
-            if sessCtrlHeld && !GetKeyState("Ctrl", "P") && !AsyncKeyDown(0x11)
-                sessCtrlHeld := false
-            if sessShiftHeld && !GetKeyState("Shift", "P") && !AsyncKeyDown(0x10)
-                sessShiftHeld := false
-        }
-    } else if !fgIsSession && !isRemoteSession {
-        ReleaseStuckF13(false)
-        if !hanjaHeld && !sessForward && !macOptionHeld && AsyncKeyDown(0xA4) && !GetKeyState("LAlt", "P") {
-            DbgLog("LALT released (stuck)")
-            SendEvent("{Blind}{LAlt up}")
-        }
-    }
+    RecoverStuckModifiers()
     if !hwnd
         return
     ; Keep previous-window history for ~F13 & z even when the foreground game skips IME queries.
