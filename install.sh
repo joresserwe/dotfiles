@@ -69,6 +69,7 @@ fi
 
 source "$DOTFILES_PATH/lib/common.sh"
 source "$DOTFILES_PATH/lib/apps.sh"
+source "$DOTFILES_PATH/lib/menubar-app.sh"
 for arg in "$@"; do
 	if ! apps_parse_arg "$arg"; then
 		echo "Usage: install.sh [--select]" >&2
@@ -529,21 +530,20 @@ if [ ! -x "$HOME/.local/bin/aerospace-cycle" ] \
 	/usr/bin/swiftc -O "$DOTFILES_PATH/aerospace/cycle.swift" -o "$HOME/.local/bin/aerospace-cycle.tmp" || exit 1
 	mv -f "$HOME/.local/bin/aerospace-cycle.tmp" "$HOME/.local/bin/aerospace-cycle"
 fi
-sessions_rebuilt=0
-if [ ! -x "$HOME/.local/bin/aerospace-sessions" ] \
-	|| [ "$DOTFILES_PATH/aerospace/sessions.swift" -nt "$HOME/.local/bin/aerospace-sessions" ]; then
-	/usr/bin/swiftc -O "$DOTFILES_PATH/aerospace/sessions.swift" -o "$HOME/.local/bin/aerospace-sessions.tmp" || exit 1
-	mv -f "$HOME/.local/bin/aerospace-sessions.tmp" "$HOME/.local/bin/aerospace-sessions"
-	sessions_rebuilt=1
-fi
 sessions_label=com.dotfiles.aerospace-sessions
 sessions_plist="$HOME/Library/LaunchAgents/$sessions_label.plist"
+menubar_app_build AeroSpaceSessions "$sessions_label" "$DOTFILES_PATH/aerospace/sessions.swift" || exit 1
+rm -f "$HOME/.local/bin/aerospace-sessions"
+if [ "$menubar_app_rebuilt" = 1 ]; then
+	tccutil reset ScreenCapture "$sessions_label" >/dev/null 2>&1 || true
+fi
 if ! cmp -s "$DOTFILES_PATH/aerospace/$sessions_label.plist" "$sessions_plist"; then
 	launchctl bootout "gui/$(id -u)/$sessions_label" 2>/dev/null || true
+	launchd_wait_gone "gui/$(id -u)/$sessions_label"
 	install -m 644 "$DOTFILES_PATH/aerospace/$sessions_label.plist" "$sessions_plist"
 fi
 if launchctl print "gui/$(id -u)/$sessions_label" >/dev/null 2>&1; then
-	if [ "$sessions_rebuilt" = 1 ]; then
+	if [ "$menubar_app_rebuilt" = 1 ]; then
 		launchctl kickstart -k "gui/$(id -u)/$sessions_label"
 	fi
 else

@@ -4,7 +4,7 @@
 <dict>
     <key>Label</key><string>com.dotfiles.aerospace-sessions</string>
     <key>ProgramArguments</key>
-    <array><string>/bin/sh</string><string>-c</string><string>exec "$HOME/.local/bin/aerospace-sessions"</string></array>
+    <array><string>/Applications/AeroSpaceSessions.app/Contents/MacOS/AeroSpaceSessions</string></array>
     <key>LimitLoadToSessionType</key><string>Aqua</string>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>

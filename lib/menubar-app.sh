@@ -18,6 +18,7 @@ menubar_app_paths() {
 menubar_app_build() {
 	name=$1 label=$2 source=$3
 	menubar_app_paths "$name" "$label"
+	menubar_app_rebuilt=0
 	stamp=$(shasum -a 256 <"$source" | cut -d' ' -f1)
 	if [ -x "$menubar_app/Contents/MacOS/$name" ] && [ "$(cat "$menubar_state/build.sha256" 2>/dev/null)" = "$stamp" ]; then
 		return 0
@@ -49,6 +50,7 @@ PLIST
 	mv "$tmp/$name.app" "$menubar_app"
 	rm -rf "$tmp"
 	printf '%s\n' "$stamp" >"$menubar_state/build.sha256"
+	menubar_app_rebuilt=1
 }
 
 menubar_app_install() {
