@@ -1073,7 +1073,11 @@ FloatKey(dir) {
 ; real foreground window — polite WM_CLOSE, same net effect as Alt+F4.
 ; League/Riot are excluded: Alt+Q/W/E/R level abilities in-game.
 #HotIf !fgAltQExcluded
-!q::(MarkHotkey("AltQ"), WinClose("A"))
+!q:: {
+    MarkHotkey("AltQ")
+    if hwnd := WinExist("A")
+        try WinClose(hwnd)
+}
 #HotIf
 
 ; --- Previous window back-and-forth (Win+Z) -------------------------------
