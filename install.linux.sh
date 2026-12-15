@@ -777,10 +777,13 @@ if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v winget.exe >/dev/null 2>&1; the
       [[ -f "$cand" ]] && { wt_settings="$cand"; break; }
     done
     if [[ -n "$wt_settings" ]]; then
-      python3 "$DOTFILES_PATH/wt/apply-settings.py" "$wt_settings" "$DOTFILES_PATH/wt/tmux-profile.json"
+      wt_fragments=("$DOTFILES_PATH/wt/tmux-profile.json")
+      if [[ "$DOTFILES_PROFILE" == "light" ]]; then
+        wt_fragments+=("$DOTFILES_PATH/wt/light-globals.json")
+      fi
+      python3 "$DOTFILES_PATH/wt/apply-settings.py" "$wt_settings" "${wt_fragments[@]}"
       log_done "Windows Terminal: tmux profile and scheme applied"
       if [[ "$DOTFILES_PROFILE" == "light" ]]; then
-        python3 "$DOTFILES_PATH/wt/apply-settings.py" "$wt_settings" "$DOTFILES_PATH/wt/light-globals.json"
         log_done "Windows Terminal: light-profile globals applied"
       fi
     else
