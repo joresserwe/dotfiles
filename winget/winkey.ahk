@@ -554,9 +554,11 @@ ReleaseSessionModifiers() {
     }
 }
 
-#HotIf fgIsSession
+; AHK counts activations before the handler runs, so filter key-repeat in #HotIf.
+#HotIf fgIsSession && !sessionMods.ctrlHeld
 ~*LCtrl::
 ~*RCtrl::sessionMods.ctrlHeld := true
+#HotIf fgIsSession && !sessionMods.shiftHeld
 ~*LShift::
 ~*RShift::sessionMods.shiftHeld := true
 #HotIf
