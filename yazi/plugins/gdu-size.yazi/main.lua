@@ -2,6 +2,8 @@
 --- @sync entry
 
 local M = {}
+local os_name = ya.target_os()
+local is_wsl = os_name == "linux" and os.getenv("WSL_DISTRO_NAME") ~= nil
 
 local function to_windows(path)
 	local drive, rest = path:match("^/mnt/(%a)(.*)$")
@@ -24,7 +26,6 @@ local function resolve(path)
 end
 
 local function gdu(cmd, path)
-	local os_name = ya.target_os()
 	return Command(cmd)
 		:arg({
 			"--non-interactive",
@@ -33,7 +34,7 @@ local function gdu(cmd, path)
 			"--show-apparent-size",
 			"--no-prefix",
 			"--depth",
-			"2",
+			is_wsl and cmd == "gdu-go" and "1" or "2",
 		})
 		:arg(cmd == "gdu-go" and (os_name == "linux" or os_name == "macos") and { "--no-cross" } or {})
 		:arg(path)
@@ -55,7 +56,7 @@ local function emit_sizes(stdout, from, to)
 		if parent then
 			local key = tostring(parent)
 			groups[key] = groups[key] or { url = parent, sizes = {} }
-			groups[key].sizes[url.urn] = tonumber(size)
+			groups[key].sizes[url.key or url.urn] = tonumber(size)
 		end
 	end
 	for _, op in pairs(groups) do
@@ -72,14 +73,19 @@ function M:scan(done)
 		return done and done()
 	end
 
+	local size_sorted = cx.active.pref.sort_by == "size"
 	self.scans[key] = "running"
 	ya.async(function()
 		local output, from
-		if ya.target_os() == "linux" then
+		if os_name == "linux" then
 			local real = resolve(path)
 			local windows = to_windows(real)
 			if windows then
 				output, from = gdu("gdu.exe", windows), real
+			elseif is_wsl and size_sorted then
+				-- A second scan on cd walked the entire WSL home alongside Yazi's size tasks.
+				self.scans[key] = nil
+				return done and done()
 			end
 		end
 		if not output then
