@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Local SOCKS5 + HTTP proxy bridge for V2Box's mixed port.
+
+V2Box's shared SOCKS port closes 3-byte SOCKS5 greetings (sent by libcurl/git)
+and aborts HTTP CONNECT requests. This bridge accepts standard SOCKS5 and HTTP
+proxy traffic on localhost and opens upstream connections using a 4-byte SOCKS5
+greeting.
+"""
+
+import asyncio
+import ipaddress
+import signal
+import struct
+import sys
+from urllib.parse import urlsplit
+
+
+UPSTREAM_HOST = sys.argv[1] if len(sys.argv) > 1 else "172.20.10.1"
+UPSTREAM_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 10808
+LISTEN_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 10818
+
+
+async def open_upstream_socks5():
+    last_err = None
+    delays = (0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0)
+    for attempt in range(len(delays) + 1):
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(UPSTREAM_HOST, UPSTREAM_PORT),
+                timeout=5,
+            )
+            writer.write(b"\x05\x01\x00")
+            await writer.drain()
+            resp = await asyncio.wait_for(reader.readexactly(2), timeout=5)
+            if resp == b"\x05\x00":
+                return reader, writer
+            raise OSError(f"unexpected upstream socks5 reply: {resp!r}")
+        except Exception as exc:
+            last_err = exc
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+            if attempt < len(delays):
+                await asyncio.sleep(delays[attempt])
+    raise last_err
+
+
+async def upstream_connect(host: str, port: int):
+    reader, writer = await open_upstream_socks5()
+    try:
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.version == 4:
+                addr = b"\x01" + ip.packed
+            else:
+                addr = b"\x04" + ip.packed
+        except ValueError:
+            raw = host.encode("idna")
+            addr = b"\x03" + bytes([len(raw)]) + raw
+        writer.write(b"\x05\x01\x00" + addr + struct.pack("!H", port))
+        await writer.drain()
+        hdr = await asyncio.wait_for(reader.readexactly(4), timeout=10)
+        if hdr[0] != 5 or hdr[1] != 0:
+            raise OSError(f"upstream socks5 connect failed: {hdr[1]}")
+        atyp = hdr[3]
+        if atyp == 1:
+            await reader.readexactly(6)
+        elif atyp == 3:
+            alen = (await reader.readexactly(1))[0]
+            await reader.readexactly(alen + 2)
+        elif atyp == 4:
+            await reader.readexactly(18)
+        else:
+            raise OSError(f"unknown upstream atyp: {atyp}")
+        return reader, writer
+    except Exception:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        raise
+
+
+async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter):
+    try:
+        while True:
+            data = await src.read(65536)
+            if not data:
+                break
+            dst.write(data)
+            await dst.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            dst.write_eof()
+        except Exception:
+            pass
+
+
+async def relay(c_r, c_w, u_r, u_w):
+    await asyncio.gather(pipe(c_r, u_w), pipe(u_r, c_w))
+
+
+async def handle_socks5(c_r: asyncio.StreamReader, c_w: asyncio.StreamWriter):
+    nmethods = (await c_r.readexactly(1))[0]
+    await c_r.readexactly(nmethods)
+    u_r, u_w = await open_upstream_socks5()
+    try:
+        c_w.write(b"\x05\x00")
+        await c_w.drain()
+        await relay(c_r, c_w, u_r, u_w)
+    finally:
+        u_w.close()
+
+
+def parse_host_port(authority: str, default_port: int):
+    if authority.startswith("["):
+        end = authority.index("]")
+        host = authority[1:end]
+        rest = authority[end + 1 :]
+        port = int(rest[1:]) if rest.startswith(":") else default_port
+        return host, port
+    if ":" in authority:
+        host, p = authority.rsplit(":", 1)
+        return host, int(p)
+    return authority, default_port
+
+
+async def handle_http(first: bytes, c_r: asyncio.StreamReader, c_w: asyncio.StreamWriter):
+    rest = await asyncio.wait_for(c_r.readuntil(b"\r\n\r\n"), timeout=10)
+    raw = first + rest
+    lines = raw.split(b"\r\n")
+    parts = lines[0].decode("latin-1").split(" ", 2)
+    if len(parts) < 3:
+        c_w.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        await c_w.drain()
+        return
+    method, target, version = parts
+    if method.upper() == "CONNECT":
+        host, port = parse_host_port(target, 443)
+        u_r, u_w = await upstream_connect(host, port)
+        try:
+            c_w.write(f"{version} 200 Connection Established\r\n\r\n".encode("latin-1"))
+            await c_w.drain()
+            await relay(c_r, c_w, u_r, u_w)
+        finally:
+            u_w.close()
+    else:
+        parsed = urlsplit(target)
+        host = parsed.hostname
+        if not host:
+            c_w.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            await c_w.drain()
+            return
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        out_lines = [f"{method} {path} {version}".encode("latin-1")]
+        for line in lines[1:]:
+            if not line:
+                continue
+            if line.lower().startswith(b"proxy-connection:"):
+                continue
+            out_lines.append(line)
+        payload = b"\r\n".join(out_lines) + b"\r\n\r\n"
+        u_r, u_w = await upstream_connect(host, port)
+        try:
+            u_w.write(payload)
+            await u_w.drain()
+            await relay(c_r, c_w, u_r, u_w)
+        finally:
+            u_w.close()
+
+
+async def handle_client(c_r: asyncio.StreamReader, c_w: asyncio.StreamWriter):
+    try:
+        first = await asyncio.wait_for(c_r.readexactly(1), timeout=10)
+        if first == b"\x05":
+            await handle_socks5(c_r, c_w)
+        else:
+            await handle_http(first, c_r, c_w)
+    except Exception:
+        pass
+    finally:
+        c_w.close()
+        try:
+            await c_w.wait_closed()
+        except Exception:
+            pass
+
+
+async def main():
+    server = await asyncio.start_server(handle_client, "127.0.0.1", LISTEN_PORT)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+    await stop.wait()
+    server.close()
+    for task in asyncio.all_tasks():
+        if task is not asyncio.current_task():
+            task.cancel()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

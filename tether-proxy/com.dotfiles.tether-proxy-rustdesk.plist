@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.dotfiles.tether-proxy-rustdesk</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/PrivilegedHelperTools/com.dotfiles.tether-proxy-rustdesk</string>
+        <string>0</string>
+    </array>
+    <key>Sockets</key>
+    <dict>
+        <key>Control</key>
+        <dict>
+            <key>SockPathName</key><string>/var/run/com.dotfiles.tether-proxy-rustdesk.sock</string>
+            <key>SockPathOwner</key><integer>0</integer>
+            <key>SockPathMode</key><integer>384</integer>
+        </dict>
+    </dict>
+    <key>ThrottleInterval</key><integer>1</integer>
+    <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>

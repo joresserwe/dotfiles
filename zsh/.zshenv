@@ -28,6 +28,9 @@ skip_global_compinit=1
 case "$OSTYPE" in
   darwin*)
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/Runtime}"
+    if [ -n "${ZSH_VERSION:-}" ] && [[ ! -o interactive ]] && [ -r "$DOTFILES_PATH/tether-proxy/env.zsh" ]; then
+      . "$DOTFILES_PATH/tether-proxy/env.zsh"
+    fi
     export HOMEBREW_PREFIX="/opt/homebrew"
     if [ -x "$HOMEBREW_PREFIX/bin/brew" ]; then
       export HOMEBREW_CELLAR="$HOMEBREW_PREFIX/Cellar"

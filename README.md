@@ -67,6 +67,31 @@ curl -fsSL https://raw.githubusercontent.com/joresserwe/dotfiles/master/install.
 
 Creates XDG directories, installs Homebrew and the `Brewfile`, sets up Node (mise + pnpm), clones oh-my-zsh / powerlevel10k / AstroNvim, then applies symlinks and macOS defaults.
 
+#### Tethering proxy on macOS
+
+Run `tp status` to check Wi-Fi, RustDesk and automatic detection. The user LaunchAgent checks the Wi-Fi router every 10 seconds. On the iPhone hotspot (`172.20.10.1`) it looks for the shared SOCKS and HTTP ports, normally `9876` and `9877`. When the hotspot or proxy disappears, it restores the settings it owns. Existing proxies and subsequent manual edits are preserved.
+
+If `tp status` shows `Tether: CONNECTED` and a phone port is `UNREACHABLE`, check the proxy app on the phone or reconnect to the hotspot. Status tests TCP reachability on the selected ports (the defaults when idle) without changing settings. It skips these checks on other Wi-Fi networks and while paused.
+
+| Command | Effect |
+| --- | --- |
+| `tp off` | Restore direct use and pause automatic detection across reconnects and logins. Use this when you have enough hotspot data. |
+| `tp auto` | Resume detection and check the current network now. The Mac cannot read your carrier's remaining allowance. |
+| `tp on` | Resume detection. Enable the proxy only when the hotspot and its ports are available. An explicit `tp on HOST SOCKS_PORT HTTP_PORT` overrides detection. |
+| `tp` | Toggle between on and paused. |
+
+The installer links the commands in `~/.local/bin` and loads `com.dotfiles.tether-proxy`. The shell reads its endpoint from `$XDG_STATE_HOME/dotfiles/tether-proxy`. If RustDesk is installed, `sh tether-proxy/setup-rustdesk.sh install` installs or updates a socket-activated helper with administrator authorization. It only handles the installing user's RustDesk proxy and checks the requested endpoint against the active gateway and macOS proxy settings. It leaves existing RustDesk proxies alone. With RustDesk running, use `tp off` before `sh tether-proxy/setup-rustdesk.sh uninstall` to remove the helper.
+
+An open RustDesk client can retain the previous proxy. After a change, the user agent waits for an idle background window with no active network sockets before asking it to quit and reopening it in the background. It leaves the server running. `tp status` shows when a window refresh is pending. If you close the window yourself, it stays closed.
+
+##### Keeping the iPhone proxy running in iSH
+
+If you use iSH with a foreground Python proxy in `~/tether.sh`, run `tp ish | pbcopy` on the Mac. Paste the copied installer into iSH once. It creates `~/tether-guard.py` without replacing an existing file or starting the proxy. Stop the original proxy with Ctrl+C before starting the guard.
+
+Run `python3 ~/tether-guard.py --location` in iSH, grant location access, and wait for `iSH location active` before switching apps. This uses [iSH background location updates](https://github.com/ish-app/ish/wiki/Running-in-background) and discards the coordinates. It can increase battery use. Ctrl+C stops the guard, the proxy it started, and its location reader.
+
+With `--location`, the guard keeps one reader across proxy restarts. It skips the original three-line `cat /dev/location`, `loc=$!`, and `trap` block in memory and leaves the rest of `~/tether.sh` unchanged. For other location setups, omit `--location` to run the entire original script. The guard restarts the proxy only when Python logs a bad file descriptor while accepting connections on stderr. It stops after three rapid retries. It cannot run while iOS suspends or terminates iSH. Check `tp status` on the Mac after switching apps.
+
 ### WSL2 / Ubuntu
 
 ```bash

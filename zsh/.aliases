@@ -391,6 +391,19 @@ if [[ $OSTYPE == darwin* ]]; then
       launchctl bootstrap "$domain" "$agt_plist" || return 1
     fi
   }
+
+  source "$DOTFILES_PATH/tether-proxy/env.zsh"
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd _tether_proxy_sync
+  add-zsh-hook preexec _tether_proxy_sync
+
+  tether-proxy() {
+    local rc=0
+    command tether-proxy "$@" || rc=$?
+    _tether_proxy_sync
+    return $rc
+  }
+  alias tp="tether-proxy"
 fi
 
 if [[ $OSTYPE == darwin* || -n "$WSL_DISTRO_NAME" || -n "$WSL_INTEROP" ]]; then

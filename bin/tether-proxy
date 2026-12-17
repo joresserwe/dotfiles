@@ -1,0 +1,397 @@
+#!/bin/sh
+set -eu
+
+SERVICE="${TETHER_PROXY_SERVICE:-Wi-Fi}"
+DEFAULT_HOST="${TETHER_PROXY_HOST:-172.20.10.1}"
+DEFAULT_SOCKS_PORT="${TETHER_PROXY_SOCKS_PORT:-9876}"
+BRIDGE_PORT="${TETHER_PROXY_BRIDGE_PORT:-10818}"
+BRIDGE_BIN="${TETHER_PROXY_BRIDGE_BIN:-$HOME/.local/bin/tether-proxy-bridge}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles"
+STATE_FILE="$STATE_DIR/tether-proxy"
+SYSTEM_FILE="$STATE_FILE.system"
+PAUSE_FILE="$STATE_FILE.paused"
+BRIDGE_PID_FILE="$STATE_DIR/tether-proxy-bridge.pid"
+RUSTDESK_SOCKET="${TETHER_PROXY_RUSTDESK_SOCKET:-/var/run/com.dotfiles.tether-proxy-rustdesk.sock}"
+RUSTDESK_STATE="${TETHER_PROXY_RUSTDESK_STATE:-/var/db/com.dotfiles.tether-proxy-rustdesk}"
+RUSTDESK_CLIENT="$HOME/.local/bin/tether-proxy-rustdesk-client"
+CLIENT_PENDING="$STATE_FILE.rustdesk-client"
+
+rustdesk_request() {
+  local reply
+  if [ ! -S "$RUSTDESK_SOCKET" ]; then
+    echo "helper not installed"
+    return
+  fi
+  reply="$(printf '%s\n' "$1" | /usr/bin/nc -U -w 5 "$RUSTDESK_SOCKET" 2>/dev/null)" || reply=
+  echo "${reply:-UNAVAILABLE}"
+}
+
+sync_rustdesk() {
+  local host port rest saved= target=off reply before= original=
+  if [ -r "$RUSTDESK_STATE" ]; then
+    read -r saved < "$RUSTDESK_STATE" || return 0
+  fi
+  if [ -r "$STATE_FILE" ] && read -r host port rest < "$STATE_FILE"; then
+    target="socks5://$host:$port"
+    if [ "$saved" = "$target" ] || [ "$saved" = manual ]; then return 0; fi
+  elif [ -z "$saved" ]; then
+    return 0
+  fi
+  [ -S "$RUSTDESK_SOCKET" ] || return 0
+  if [ -x "$RUSTDESK_CLIENT" ] && [ "$saved" != manual ]; then
+    before="$(rustdesk_request status)"
+  fi
+  reply="$(rustdesk_request "$target")"
+  case "$reply" in
+    ON\ *|OFF) ;;
+    MANUAL*) return 0 ;;
+    *) echo "tether-proxy: RustDesk: $reply (will retry)" >&2; return 0 ;;
+  esac
+  case "$before" in
+    OFF|ON\ *) ;;
+    *) return 0 ;;
+  esac
+  [ "$before" != "$reply" ] || return 0
+  if [ -r "$CLIENT_PENDING" ]; then read -r original < "$CLIENT_PENDING" || original=; fi
+  if [ "$original" = "$reply" ]; then
+    rm -f "$CLIENT_PENDING"
+  else
+    printf '%s\n' "${original:-$before}" > "$CLIENT_PENDING"
+  fi
+}
+
+refresh_rustdesk_client() {
+  local session="${TETHER_PROXY_SESSION_BIN:-/Library/PrivilegedHelperTools/com.dotfiles.rustdesk-lid}" rc=0
+  [ -f "$CLIENT_PENDING" ] && [ -x "$RUSTDESK_CLIENT" ] || return 0
+  if [ -x "$session" ] && [ "$("$session" status 2>/dev/null)" != disconnected ]; then return 0; fi
+  "$RUSTDESK_CLIENT" "$CLIENT_PENDING" || rc=$?
+  if [ "$rc" != 1 ]; then rm -f "$CLIENT_PENDING"; fi
+  if [ "$rc" = 2 ]; then echo "tether-proxy: reopen the RustDesk window manually" >&2; fi
+}
+
+wifi_is_tethered() {
+  info="$(networksetup -getinfo "$SERVICE" 2>/dev/null)" || return 1
+  router=${info#*Router: }
+  [ "${router%%[[:space:]]*}" = "$DEFAULT_HOST" ]
+}
+
+read_proxy() {
+  local data key value
+  data="$(networksetup "-get$1" "$SERVICE")" || return 1
+  enabled= server= port= auth=
+  while IFS=' ' read -r key value; do
+    case "$key" in
+      Enabled:) enabled=$value ;;
+      Server:) server=$value ;;
+      Port:) port=$value ;;
+      Authenticated) auth=${value##* } ;;
+    esac
+  done <<EOF
+$data
+EOF
+  [ "$enabled" = No ] || [ "$enabled" = Yes ]
+}
+
+plan_proxy() {
+  read_proxy "$1" || return 1
+  if [ "$enabled" = Yes ] && [ "$server" = "$2" ] && [ "$port" = "$3" ]; then
+    return 0
+  fi
+  if [ "$enabled" = Yes ] || [ "$auth" != 0 ]; then
+    echo "tether-proxy: preserving existing $SERVICE $1 settings" >&2
+    return 1
+  fi
+  printf '%s %s %s %s %s\n' "$1" "$2" "$3" "${server:--}" "${port:-0}"
+}
+
+restore_proxies() {
+  local kind target target_port previous previous_port failed=0
+  [ -f "$SYSTEM_FILE" ] || return 0
+  while read -r kind target target_port previous previous_port; do
+    case "$kind" in
+      socksfirewallproxy|webproxy|securewebproxy) ;;
+      *) continue ;;
+    esac
+    if ! read_proxy "$kind"; then
+      failed=1
+      continue
+    fi
+    [ "$server" = "$target" ] && [ "$port" = "$target_port" ] && [ "$auth" = 0 ] || continue
+    if [ "$previous" != - ] && [ "$previous_port" != 0 ] &&
+        [ "$previous:$previous_port" != "$target:$target_port" ]; then
+      networksetup "-set$kind" "$SERVICE" "$previous" "$previous_port" off || failed=1
+    fi
+    networksetup "-set${kind}state" "$SERVICE" off || failed=1
+  done < "$SYSTEM_FILE"
+  [ "$failed" = 0 ] || return 1
+  rm -f "$SYSTEM_FILE"
+}
+
+bridge_pid() {
+  [ -r "$BRIDGE_PID_FILE" ] && read -r pid < "$BRIDGE_PID_FILE" || return 1
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  case "$(ps -p "$pid" -o command= 2>/dev/null)" in
+    *"$BRIDGE_BIN "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+bridge_running() {
+  bridge_pid || return 1
+  nc -z -G 1 127.0.0.1 "$BRIDGE_PORT" >/dev/null 2>&1
+}
+
+stop_bridge() {
+  if [ -f "$BRIDGE_PID_FILE" ]; then
+    bridge_pid && kill "$pid" 2>/dev/null || true
+    rm -f "$BRIDGE_PID_FILE"
+  fi
+}
+
+ensure_bridge() {
+  local host="$1" port="$2"
+  [ -x "$BRIDGE_BIN" ] || return 1
+  if bridge_running; then
+    return 0
+  fi
+  stop_bridge
+  mkdir -p "$STATE_DIR"
+  nohup "$BRIDGE_BIN" "$host" "$port" "$BRIDGE_PORT" 9>&- </dev/null >/dev/null 2>&1 &
+  printf '%s\n' "$!" >"$BRIDGE_PID_FILE"
+  for _ in 1 2 3 4 5; do
+    if nc -z -G 1 127.0.0.1 "$BRIDGE_PORT" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  stop_bridge
+  return 1
+}
+
+http_port_for() {
+  case "$1" in
+    9876) echo "${TETHER_PROXY_HTTP_PORT:-9877}" ;;
+    4067|4066|4065|3067|3065|10808) echo "$1" ;;
+    *) echo "${TETHER_PROXY_HTTP_PORT:-10808}" ;;
+  esac
+}
+
+turn_off() {
+  if [ -f "$SYSTEM_FILE" ]; then
+    if ! restore_proxies; then
+      # A partial restore can already have disabled Wi-Fi. Keep only its retry record.
+      rm -f "$STATE_FILE"
+      return 1
+    fi
+  elif [ -f "$STATE_FILE" ]; then
+    # SOCKS-only installations wrote just the CLI endpoint, sometimes a loopback bridge.
+    local legacy_host= legacy_port= rest
+    read -r legacy_host legacy_port rest < "$STATE_FILE" || legacy_host=
+    if [ "$legacy_host:$legacy_port" = "127.0.0.1:$BRIDGE_PORT" ]; then
+      legacy_host="$DEFAULT_HOST"
+      legacy_port=10808
+    fi
+    read_proxy socksfirewallproxy || return 1
+    if [ "$enabled" = Yes ] && [ "$server:$port" = "$legacy_host:$legacy_port" ] && [ "$auth" = 0 ]; then
+      networksetup -setsocksfirewallproxystate "$SERVICE" off || return 1
+    fi
+  fi
+  stop_bridge
+  if [ -f "$STATE_FILE" ]; then rm -f "$STATE_FILE"; fi
+}
+
+turn_on() {
+  local host="$1" socks="$2" http="${3:-$(http_port_for "$2")}"
+  local cli_host="$1" cli_socks="$2" kind target target_port rest
+  turn_off || return 1
+  mkdir -p "$STATE_DIR"
+  if [ "$socks" = 10808 ] && ensure_bridge "$host" "$socks"; then
+    cli_host=127.0.0.1
+    cli_socks="$BRIDGE_PORT"
+    http="$BRIDGE_PORT"
+  fi
+  if ! {
+    plan_proxy socksfirewallproxy "$host" "$socks" &&
+    plan_proxy webproxy "$cli_host" "$http" &&
+    plan_proxy securewebproxy "$cli_host" "$http"
+  } > "$SYSTEM_FILE.$$"; then
+    rm -f "$SYSTEM_FILE.$$"
+    stop_bridge
+    return 1
+  fi
+  mv -f "$SYSTEM_FILE.$$" "$SYSTEM_FILE"
+  while read -r kind target target_port rest; do
+    if ! networksetup "-set$kind" "$SERVICE" "$target" "$target_port" off; then
+      turn_off
+      return 1
+    fi
+  done < "$SYSTEM_FILE"
+  printf '%s %s %s\n' "$cli_host" "$cli_socks" "$http" > "$STATE_FILE.$$"
+  mv -f "$STATE_FILE.$$" "$STATE_FILE"
+  echo "tether-proxy: ON ($SERVICE -> SOCKS $host:$socks, HTTP/HTTPS $cli_host:$http)"
+}
+
+port_open() {
+  nc -z -G 1 "$DEFAULT_HOST" "$1" >/dev/null 2>&1
+}
+
+show_tether_status() {
+  local host socks http missing
+  [ ! -f "$PAUSE_FILE" ] || return 0
+  if ! wifi_is_tethered; then
+    echo "Tether: NOT DETECTED ($SERVICE)"
+    return 0
+  fi
+  echo "Tether: CONNECTED ($DEFAULT_HOST)"
+  if [ -r "$STATE_FILE" ] && read -r host socks http < "$STATE_FILE"; then
+    if [ "$host:$socks" = "127.0.0.1:$BRIDGE_PORT" ]; then
+      socks=10808 http=10808
+    elif [ "$host" != "$DEFAULT_HOST" ]; then
+      return 0
+    fi
+  else
+    socks="$DEFAULT_SOCKS_PORT"
+    http="$(http_port_for "$socks")"
+  fi
+  if ! port_open "$socks"; then
+    missing="SOCKS: UNREACHABLE ($DEFAULT_HOST:$socks)"
+  elif [ "$socks" != "$http" ] && ! port_open "$http"; then
+    missing="HTTP: UNREACHABLE ($DEFAULT_HOST:$http)"
+  else
+    echo "Phone proxy ports: REACHABLE (SOCKS $socks, HTTP $http)"
+    return 0
+  fi
+  echo "Phone $missing"
+  echo "Check the phone's proxy app or reconnect to the hotspot."
+}
+
+run_auto() {
+  local candidate http current_host current_socks current_http
+  if ! wifi_is_tethered; then
+    turn_off
+    return
+  fi
+  for candidate in "$DEFAULT_SOCKS_PORT" 4067 4066 4065 3067 3065 10808; do
+    port_open "$candidate" || continue
+    http="$(http_port_for "$candidate")"
+    if [ "$candidate" != "$http" ] && ! port_open "$http"; then
+      break
+    fi
+    if [ -f "$SYSTEM_FILE" ] && [ -r "$STATE_FILE" ] &&
+        read -r current_host current_socks current_http < "$STATE_FILE"; then
+      if [ "$candidate" = 10808 ]; then
+        if [ "$current_host:$current_socks" = "127.0.0.1:$BRIDGE_PORT" ] && bridge_running; then return 0; fi
+      elif [ "$current_host $current_socks $current_http" = "$DEFAULT_HOST $candidate $http" ]; then
+        return 0
+      fi
+    fi
+    turn_on "$DEFAULT_HOST" "$candidate" "$http" >/dev/null
+    return
+  done
+  turn_off
+}
+
+pause_auto() {
+  : > "$PAUSE_FILE"
+  turn_off
+  echo "tether-proxy: OFF ($SERVICE), auto paused until 'tp auto' or 'tp on'"
+}
+
+resume_auto() {
+  local host socks http
+  rm -f "$PAUSE_FILE"
+  run_auto
+  if [ -r "$STATE_FILE" ] && read -r host socks http < "$STATE_FILE"; then
+    echo "tether-proxy: ON ($SERVICE -> SOCKS $host:$socks, HTTP/HTTPS $host:$http)"
+  else
+    echo "tether-proxy: OFF (waiting for a tether proxy on $SERVICE, check 'tp status')"
+  fi
+}
+
+action="${1:-toggle}"
+case "$action" in
+  on|off|toggle|auto|watch)
+    if [ "$action" = watch ] && [ -f "$PAUSE_FILE" ] &&
+        [ ! -f "$STATE_FILE" ] && [ ! -f "$SYSTEM_FILE" ] && [ ! -f "$RUSTDESK_STATE" ] &&
+        [ ! -f "$CLIENT_PENDING" ]; then
+      exit 0
+    fi
+    mkdir -p "$STATE_DIR"
+    exec 9>>"$STATE_FILE.lock"
+    /usr/bin/lockf -t 15 9
+    # A switch first restores the old Wi-Fi settings. Sync RustDesk only after success or rollback.
+    trap 'sync_rustdesk; refresh_rustdesk_client' EXIT
+    ;;
+esac
+
+case "$action" in
+  on)
+    if [ "$#" -gt 1 ]; then
+      turn_on "$2" "${3:-$DEFAULT_SOCKS_PORT}" "${4:-}"
+      rm -f "$PAUSE_FILE"
+    else
+      resume_auto
+    fi
+    ;;
+  off)
+    pause_auto
+    ;;
+  toggle)
+    if [ -f "$STATE_FILE" ] || [ -f "$SYSTEM_FILE" ]; then
+      pause_auto
+    else
+      resume_auto
+    fi
+    ;;
+  auto)
+    resume_auto
+    ;;
+  watch)
+    if [ -f "$PAUSE_FILE" ]; then turn_off; else run_auto; fi
+    ;;
+  ish)
+    source_file="${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/tether-proxy/ish.py"
+    [ -r "$source_file" ] || { echo "Missing $source_file" >&2; exit 1; }
+    # Long pastes can lose lines in iSH. Check the gzip stream before creating a file.
+    cat <<'START'
+python3 - <<'TP_ISH'
+import base64, gzip, pathlib
+data = gzip.decompress(base64.b64decode("""
+START
+    gzip -nc "$source_file" | base64 | fold -w 76
+    cat <<'END'
+
+"""))
+path = pathlib.Path.home() / "tether-guard.py"
+if not data or path.exists():
+    raise SystemExit("Empty paste or tether-guard.py already exists.")
+with path.open("xb") as output:
+    output.write(data)
+print("Installed. Run python3 ~/tether-guard.py --location for background use.")
+TP_ISH
+END
+    ;;
+  status)
+    if [ -f "$PAUSE_FILE" ]; then echo "Auto: PAUSED (tp auto to resume)"; else echo "Auto: ON"; fi
+    show_tether_status
+    for kind in socksfirewallproxy webproxy securewebproxy; do
+      read_proxy "$kind"
+      case "$kind" in
+        socksfirewallproxy) label=SOCKS ;;
+        webproxy) label=HTTP ;;
+        securewebproxy) label=HTTPS ;;
+      esac
+      if [ "$enabled" = Yes ]; then
+        echo "$SERVICE $label: ON ($server:$port)"
+      else
+        echo "$SERVICE $label: OFF"
+      fi
+    done
+    echo "RustDesk: $(rustdesk_request status)"
+    if [ -f "$CLIENT_PENDING" ]; then echo "RustDesk window: waiting until idle to reopen"; fi
+    ;;
+  *)
+    echo "Usage: tether-proxy [on [host] [socks_port] [http_port]|off|toggle|auto|status|ish]" >&2
+    exit 1
+    ;;
+esac

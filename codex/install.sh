@@ -127,6 +127,9 @@ try:
 except (OSError, tomllib.TOMLDecodeError) as exc:
     raise SystemExit(f"cannot parse managed config {managed_path}: {exc}")
 
+if sys.platform == "darwin":
+    managed.setdefault("features", {})["respect_system_proxy"] = True
+
 if profile == "light":
     tui = managed.setdefault("tui", {})
     tui["animations"] = False
