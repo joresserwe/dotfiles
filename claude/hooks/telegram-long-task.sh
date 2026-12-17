@@ -4,7 +4,8 @@ set -uo pipefail
 mode="${1:-}"
 input="$(cat)"
 session="$(jq -r '.session_id // empty' <<<"$input" 2>/dev/null)"
-[ -n "$session" ] || exit 0
+subagent="$(jq -r '.agent_id // .parent_session_id // empty' <<<"$input" 2>/dev/null)"
+[ -n "$session" ] && [ -z "$subagent" ] || exit 0
 
 dir="${XDG_STATE_HOME:-$HOME/.local/state}/claude-long-task"
 mark="$dir/$session"
