@@ -28,6 +28,18 @@ def keep_location_active(path):
     print("Location unavailable. Keep iSH in the foreground.", file=sys.stderr)
 
 
+def renew_location(path, stop, interval=600):
+    # iSH shares one location manager until the last reader closes. A read can block indefinitely.
+    while not stop.is_set():
+        with subprocess.Popen(["cat", path], stdout=subprocess.DEVNULL) as reader:
+            stopping = stop.wait(interval)
+            if reader.poll() is not None:
+                return
+            reader.kill()
+        if not stopping:
+            print(time.strftime("%H:%M:%S"), "Renewing iSH location reader.", flush=True)
+
+
 def signal_proxy(proxy, sig):
     if proxy.poll() is None:
         try:
@@ -74,20 +86,11 @@ def run(script, location):
                 signal_proxy(proxy, signal.SIGKILL)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--location", action="store_true", help="read and discard iSH location updates")
-    options = parser.parse_args()
-    script = Path.home() / "tether.sh"
-    if not script.is_file():
-        parser.error(f"Missing {script}")
-    if options.location:
-        print("Allow location in iSH and wait for 'iSH location active' before switching apps.", flush=True)
-        threading.Thread(target=keep_location_active, args=("/dev/location",), daemon=True).start()
+def supervise(script, location):
     retries = 0
     while True:
         started = time.monotonic()
-        status = run(script, options.location)
+        status = run(script, location)
         if status is not None:
             return status
         if time.monotonic() - started > 30:
@@ -97,6 +100,30 @@ def main():
         print("Lost proxy listener. Restarting tether.sh.", file=sys.stderr)
         time.sleep(2 ** retries)
         retries += 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--location", action="store_true", help="read and discard iSH location updates")
+    group.add_argument("--renew-location", action="store_true", help="renew the iSH reader every 10 minutes")
+    options = parser.parse_args()
+    script = Path.home() / "tether.sh"
+    if not script.is_file():
+        parser.error(f"Missing {script}")
+    if options.renew_location:
+        stop = threading.Event()
+        worker = threading.Thread(target=renew_location, args=("/dev/location", stop))
+        worker.start()
+        try:
+            return supervise(script, True)
+        finally:
+            stop.set()
+            worker.join()
+    if options.location:
+        print("Allow location in iSH and wait for 'iSH location active' before switching apps.", flush=True)
+        threading.Thread(target=keep_location_active, args=("/dev/location",), daemon=True).start()
+    return supervise(script, options.location)
 
 
 if __name__ == "__main__":

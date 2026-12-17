@@ -349,17 +349,19 @@ case "$action" in
   watch)
     if [ -f "$PAUSE_FILE" ]; then turn_off; else run_auto; fi
     ;;
-  ish)
-    source_file="${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/tether-proxy/ish.py"
-    [ -r "$source_file" ] || { echo "Missing $source_file" >&2; exit 1; }
+  ish|ish-button)
+    source_dir="${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/tether-proxy"
+    [ -r "$source_dir/ish.py" ] || { echo "Missing $source_dir/ish.py" >&2; exit 1; }
+    [ -r "$source_dir/$action.py" ] || { echo "Missing $source_dir/$action.py" >&2; exit 1; }
     # Long pastes can lose lines in iSH. Check the gzip stream before creating a file.
     cat <<'START'
 python3 - <<'TP_ISH'
 import base64, gzip, pathlib
 data = gzip.decompress(base64.b64decode("""
 START
-    gzip -nc "$source_file" | base64 | fold -w 76
-    cat <<'END'
+    if [ "$action" = ish ]; then
+      gzip -nc "$source_dir/ish.py" | base64 | fold -w 76
+      cat <<'END'
 
 """))
 path = pathlib.Path.home() / "tether-guard.py"
@@ -370,6 +372,46 @@ with path.open("xb") as output:
 print("Installed. Run python3 ~/tether-guard.py --location for background use.")
 TP_ISH
 END
+    else
+      { cat "$source_dir/ish.py"; printf '\000'; cat "$source_dir/ish-button.py"; } |
+        gzip -nc | base64 | fold -w 352
+      cat <<'END'
+
+"""))
+import hashlib, tempfile
+home = pathlib.Path.home()
+guard, button = home / "tether-guard.py", home / "tp-button.py"
+updates = dict(zip((guard, button), data.split(b"\0", 1)))
+key = home / ".tp-key"
+files = [guard, button, home / "tether.sh", key]
+if len(updates) != 2 or not all(p.is_file() for p in files) or not key.read_bytes().strip():
+    raise SystemExit("Expected an existing iSH shortcut setup.")
+prior = "b45947e9e14cb2f960c634fcd4a49704673da7c6b76d437cad0008f2c7ea1e66"
+if guard.read_bytes() != updates[guard] and hashlib.sha256(guard.read_bytes()).hexdigest() != prior:
+    raise SystemExit("Custom tether-guard.py. Left unchanged.")
+with tempfile.TemporaryDirectory(dir=home) as folder:
+    for path, source in updates.items():
+        if path.is_symlink() or not source:
+            raise SystemExit("Invalid script.")
+        compile(source, str(path), "exec")
+        old = path.read_bytes()
+        if old == source:
+            continue
+        backup = home / (path.name + ".bak")
+        if not backup.exists():
+            with backup.open("xb") as out:
+                out.write(old)
+        elif backup.is_symlink() or backup.read_bytes() != old:
+            raise SystemExit("Existing backup differs: " + backup.name)
+        (pathlib.Path(folder) / path.name).write_bytes(source)
+    for path in updates:
+        new = pathlib.Path(folder) / path.name
+        if new.exists():
+            new.replace(path)
+print("Installed. Quit iSH once and run the same shortcut.")
+TP_ISH
+END
+    fi
     ;;
   status)
     if [ -f "$PAUSE_FILE" ]; then echo "Auto: PAUSED (tp auto to resume)"; else echo "Auto: ON"; fi
@@ -391,7 +433,7 @@ END
     if [ -f "$CLIENT_PENDING" ]; then echo "RustDesk window: waiting until idle to reopen"; fi
     ;;
   *)
-    echo "Usage: tether-proxy [on [host] [socks_port] [http_port]|off|toggle|auto|status|ish]" >&2
+    echo "Usage: tether-proxy [on [host] [socks_port] [http_port]|off|toggle|auto|status|ish|ish-button]" >&2
     exit 1
     ;;
 esac

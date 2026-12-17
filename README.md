@@ -92,6 +92,19 @@ Run `python3 ~/tether-guard.py --location` in iSH, grant location access, and wa
 
 With `--location`, the guard keeps one reader across proxy restarts. It skips the original three-line `cat /dev/location`, `loc=$!`, and `trap` block in memory and leaves the rest of `~/tether.sh` unchanged. For other location setups, omit `--location` to run the entire original script. The guard restarts the proxy only when Python logs a bad file descriptor while accepting connections on stderr. It stops after three rapid retries. It cannot run while iOS suspends or terminates iSH. Check `tp status` on the Mac after switching apps.
 
+##### Updating an existing iSH shortcut
+
+Use this update if your iSH login profile starts `~/tp-button.py` and your shortcut sends a POST to `http://127.0.0.1:19876/<key>`. [Long terminal pastes can be truncated in iSH](https://github.com/ish-app/ish/issues/2092). Read the installer from the clipboard as a file instead.
+
+1. Cancel any partial paste with Ctrl+C in iSH. On the Mac, run `tp ish-button | pbcopy` and then `tp ish-button | shasum -a 256`.
+2. In iSH, **type** `cat /dev/clipboard > ~/tp.i && sha256sum ~/tp.i` and allow clipboard access. Copying the command would replace the installer. If Universal Clipboard is unavailable, save `tp ish-button > ~/Downloads/tp-ish-update.txt` on the Mac and transfer that file to the iSH home directory as `tp.i` instead.
+3. When the hashes match, run `sh ~/tp.i`. Wait for `Installed`. The installer updates `~/tether-guard.py` and `~/tp-button.py`, saving a `.bak` copy of each changed file. It leaves `~/tether.sh`, `~/.tp-key`, the shortcut URL, the profile and the running proxy unchanged.
+4. When ready to interrupt the connection, force-quit iSH once and run the same shortcut. Keep the shortcut's **Open iSH → Wait 3 seconds → POST** sequence.
+
+The button reopens its local listener after a failed accept or a long pause. On a tap, it checks HTTP CONNECT on port 9877 and a SOCKS5 greeting on port 9876 entirely within the phone. It stops a healthy proxy it started, restarts an unresponsive one, or starts a new one if idle. A start or recovery notification confirms both local protocols.
+
+While the shortcut's proxy runs, `--renew-location` replaces only its own `/dev/location` reader every ten minutes. Coordinates go to `/dev/null`. This is an experiment for repeated disconnects near fifteen minutes. [iOS may pause location updates](https://developer.apple.com/documentation/corelocation/cllocationmanager/pauseslocationupdatesautomatically) and can still suspend iSH. Renewing may increase battery use. If the shortcut cannot connect, open iSH and retry. To roll back, restore each saved file with `cp ~/tp-button.py.bak ~/tp-button.py` and, if present, `cp ~/tether-guard.py.bak ~/tether-guard.py`, then restart iSH.
+
 ### WSL2 / Ubuntu
 
 ```bash

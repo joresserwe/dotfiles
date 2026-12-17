@@ -1,10 +1,14 @@
+import errno
 import os
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 
 
@@ -92,6 +96,44 @@ class IshTest(unittest.TestCase):
             self.assertEqual(result.stdout.count("iSH location active"), int(bool(data)))
             self.assertNotIn("12.345678", result.stdout + result.stderr)
             self.assertIn("Location unavailable", result.stderr)
+
+    def test_renewal_releases_a_blocked_reader_and_stops_with_the_guard(self):
+        self.install()
+        renew = runpy.run_path(str(self.guard))["renew_location"]
+        path = self.home / "location"
+        os.mkfifo(path)
+        stop = threading.Event()
+        worker = threading.Thread(target=renew, args=(path, stop, 0.5), daemon=True)
+
+        def writer():
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as error:
+                    if error.errno != errno.ENXIO:
+                        raise
+                    time.sleep(0.01)
+                else:
+                    self.addCleanup(os.close, fd)
+                    return fd
+            self.fail("Location reader did not open")
+
+        worker.start()
+        try:
+            first = writer()
+            path.rename(self.home / "old")
+            os.mkfifo(path)
+            second = writer()
+            with self.assertRaises(BrokenPipeError):
+                os.write(first, b"x")
+            self.assertEqual(os.write(second, b"x"), 1)
+        finally:
+            stop.set()
+            worker.join(timeout=2)
+        self.assertFalse(worker.is_alive())
+        with self.assertRaises(BrokenPipeError):
+            os.write(second, b"x")
 
     @unittest.skipIf(Path("/dev/location").exists(), "never request real location in a test")
     def test_guard_replaces_only_the_existing_location_reader_during_execution(self):
