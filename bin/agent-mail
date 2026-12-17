@@ -504,6 +504,81 @@ def paths_equal(a, b):
         return os.path.abspath(a) == os.path.abspath(b)
 
 
+def is_project_root_dir(real_path):
+    if not real_path or real_path == os.sep:
+        return False
+    p = Path(real_path)
+    if (p / '.git').exists():
+        return True
+    try:
+        home_real = Path(os.path.realpath(str(Path.home())))
+    except OSError:
+        home_real = Path.home()
+    if p == home_real:
+        return False
+    try:
+        rel = p.relative_to(home_real)
+        return len(rel.parts) >= 2
+    except ValueError:
+        parts = [seg for seg in p.parts if seg not in (os.sep, '/', '\\')]
+        if len(parts) >= 4 and parts[0] == 'mnt' and len(parts[1]) == 1 and parts[2].lower() == 'users':
+            return len(parts) >= 6
+        return len(parts) >= 3
+
+
+def workspaces_related(a, b):
+    if not a or not b:
+        return False
+    try:
+        ra = os.path.realpath(os.path.expanduser(str(a)))
+        rb = os.path.realpath(os.path.expanduser(str(b)))
+    except OSError:
+        ra = os.path.abspath(str(a))
+        rb = os.path.abspath(str(b))
+    if ra == rb:
+        return True
+    sep = os.sep
+    if ra.startswith(rb.rstrip(sep) + sep):
+        return is_project_root_dir(rb)
+    if rb.startswith(ra.rstrip(sep) + sep):
+        return is_project_root_dir(ra)
+    return False
+
+
+def is_agy_child_conversation(native_id):
+    cid = (native_id or '').strip()
+    if not cid:
+        return False
+    db_file = agy_app_dir() / 'conversation_summaries.db'
+    if not db_file.is_file():
+        return False
+    try:
+        conn = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True, timeout=1.0)
+        try:
+            row = conn.execute(
+                'SELECT agent_name, parent_conversation_id, nesting_depth, raw_summary FROM conversation_summaries WHERE conversation_id = ?',
+                (cid,),
+            ).fetchone()
+            if row:
+                ag = (row[0] or '').strip()
+                pid = (row[1] or '').strip()
+                nd = int(row[2] or 0)
+                blob = row[3] or b''
+                m = re.search(rb'2\$([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', blob)
+                root_id = m.group(1).decode('ascii') if m else cid
+                if pid or nd > 0 or root_id != cid or ag in ('self', 'research', 'image-generator'):
+                    return True
+            prow = conn.execute(
+                'SELECT 1 FROM conversation_parents WHERE conversation_id = ?',
+                (cid,),
+            ).fetchone()
+            return prow is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
 def resolve_identity(agent=None, session_id=None, name=None, cwd=None, native_id=None):
     env_session = (os.environ.get('AGENT_MAIL_SESSION') or '').strip()
     env_agent = (os.environ.get('AGENT_MAIL_AGENT') or '').strip()
@@ -533,6 +608,8 @@ def resolve_identity(agent=None, session_id=None, name=None, cwd=None, native_id
     ephemeral = False
     if not explicit_session:
         if is_codexbar_probe_path(eff_cwd) or is_codexbar_probe_path(eff_name):
+            ephemeral = True
+        elif eff_agent == 'agy' and eff_native and is_agy_child_conversation(eff_native):
             ephemeral = True
         elif eff_agent in KNOWN_AGENTS and not is_codex_daemon and is_noninteractive_args(eff_agent, owner_args):
             ephemeral = True
@@ -1861,7 +1938,12 @@ def resolve_target(conn, target, sender_ident, snap=None):
             }
 
     if raw_low in KNOWN_AGENTS:
-        matches = [s for s in alive if s['agent'] == raw_low]
+        sender_cwd = (sender_ident or {}).get('cwd') or ''
+        all_agent_sessions = [s for s in alive if s['agent'] == raw_low]
+        matches = [
+            s for s in all_agent_sessions
+            if s.get('same_tab') or workspaces_related(sender_cwd, s.get('cwd'))
+        ]
         if matches:
             hit = pick_best_candidate(matches)
             return {
@@ -1877,8 +1959,9 @@ def resolve_target(conn, target, sender_ident, snap=None):
             'to_session': None,
             'to_agent': raw_low,
             'to_name': None,
-            'to_cwd_hint': None,
+            'to_cwd_hint': sender_cwd or None,
             'matched': None,
+            'skipped_unrelated': [s['session_id'] for s in all_agent_sessions],
         }
 
     all_known = list_sessions(conn, include_dead=True, caller_ident=sender_ident, snap=snap)
@@ -2017,7 +2100,8 @@ def send_message(conn, sender, to, body, reply_to=None, wake=None, wake_codex=Fa
                     woken.append({'session_id': f'codex:{candidate_tid}', 'method': 'codex_queue'})
                     wake_results.append({'session_id': f'codex:{candidate_tid}', 'state': 'woken', 'method': 'codex_queue'})
 
-    return {
+    queued_until_seen = resolved['broadcast'] == 0 and resolved['to_session'] is None
+    out = {
         'id': msg_id,
         'created_at': fmt_ts(now),
         'from_session': sender['session_id'],
@@ -2028,12 +2112,21 @@ def send_message(conn, sender, to, body, reply_to=None, wake=None, wake_codex=Fa
         'resolved_name': resolved['to_name'],
         'resolved_agent': resolved['to_agent'],
         'recipient_status': matched.get('status') if matched else None,
-        'queued_until_seen': resolved['broadcast'] == 0 and resolved['to_session'] is None,
+        'queued_until_seen': queued_until_seen,
         'broadcast': is_broadcast,
         'codex_queued': codex_queued,
         'woken': woken,
         'wake_results': wake_results,
     }
+    if queued_until_seen and resolved.get('to_agent') and resolved.get('to_cwd_hint'):
+        skipped = resolved.get('skipped_unrelated') or []
+        extra = f' (다른 프로젝트 세션 {", ".join(skipped)}은(는) 깨우지 않음)' if skipped else ''
+        out['hint'] = (
+            f'현재 작업 폴더({resolved["to_cwd_hint"]}) 또는 같은 탭에 열려 있는 {resolved["to_agent"]} 세션이 없어 '
+            f'대기열에 저장했습니다{extra}. 해당 폴더에서 새 {resolved["to_agent"]} 세션을 열거나, '
+            f'다른 프로젝트 세션에 명시적으로 보내려면 session_id 또는 {resolved["to_agent"]}:<폴더명>을 지정하세요.'
+        )
+    return out
 
 
 def message_matches_recipient(row, ident, unread_only=True):
@@ -2058,7 +2151,12 @@ def message_matches_recipient(row, ident, unread_only=True):
         return True
     if row['to_agent'] and row['to_agent'] == ident.get('agent'):
         hint = row['to_cwd_hint'] or ''
-        if not hint or hint.lower() in (ident.get('cwd') or '').lower():
+        ident_cwd = ident.get('cwd') or ''
+        if not hint:
+            return True
+        if os.path.isabs(hint):
+            return workspaces_related(hint, ident_cwd)
+        if hint.lower() in ident_cwd.lower():
             return True
     return False
 
@@ -2749,6 +2847,15 @@ def ask_peer(ident, to, body, timeout_seconds=120.0):
         conn.close()
 
     target_sid = sent.get('resolved_session') or ''
+    if not target_sid and not sent.get('codex_queued'):
+        return {
+            'sent': sent,
+            'replied': False,
+            'timed_out': False,
+            'replies': [],
+            'peer_status': None,
+            'hint': sent.get('hint') or f'현재 열려 있는 매칭 세션({to})이 없어 대기열에만 저장되었습니다.',
+        }
     updated, items, timed_out = wait_for_messages(
         eff_ident,
         timeout_seconds=timeout,
