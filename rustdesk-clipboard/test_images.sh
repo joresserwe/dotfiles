@@ -148,6 +148,75 @@ let small = bitmap(32, 32)
 unchanged([(.png, small.representation(using: .png, properties: [:])!), (.tiff, small.tiffRepresentation!)])
 let other = write(both, [(.string, Data("other".utf8))])
 check(!processChange(pb, count: other, windowsClipboard: true) && pb.changeCount == other, "multi-item copy changed")
+
+let notesType = NSPasteboard.PasteboardType("com.apple.notes.richtext")
+let remoteType = NSPasteboard.PasteboardType("com.apple.is-remote-clipboard")
+let assetType = NSPasteboard.PasteboardType("com.apple.mobileslideshow.asset.localidentifier")
+let jpeg = NSMutableData()
+let encoder = CGImageDestinationCreateWithData(jpeg, "public.jpeg" as CFString, 1, nil)!
+CGImageDestinationAddImage(encoder, bitmap(37, 19).cgImage!, [kCGImagePropertyOrientation: 6] as CFDictionary)
+check(CGImageDestinationFinalize(encoder), "encode JPEG")
+
+func notesPayload(_ bytes: Data, caption: String = "\n") -> Payload {
+    let wrapper = FileWrapper(regularFileWithContents: bytes)
+    wrapper.preferredFilename = "photo.jpeg"
+    let text = NSMutableAttributedString(attachment: NSTextAttachment(fileWrapper: wrapper))
+    text.append(NSAttributedString(string: caption))
+    let rtfd = text.rtfd(from: NSRange(location: 0, length: text.length), documentAttributes: [:])!
+    return [(notesType, Data([1, 2])), (.rtfd, rtfd), (.string, Data("\u{fffc}".utf8)),
+            (.fileURL, Data("file:///nonexistent/notes.jpeg".utf8))]
+}
+
+func checkPaste(_ payload: Payload) {
+    unchanged(payload, connected: false)
+    unchanged(payload, connected: true)
+    let before = pb.changeCount
+    check(normalizePasteboard(pb, expectedChangeCount: before), "missing PNG for \(payload.map { $0.0 })")
+    guard let data = pb.data(forType: .png), let image = NSBitmapImageRep(data: data) else {
+        fputs("FAIL: unreadable PNG\n", stderr)
+        exit(1)
+    }
+    check(image.pixelsWide == 19 && image.pixelsHigh == 37, "lost orientation or resolution")
+    check(pb.pasteboardItems?.count == 1 && pb.pasteboardItems?.first?.types.first == .png, "PNG not first")
+    for (type, original) in payload {
+        check(pb.pasteboardItems?.first?.data(forType: type) == original, "lost \(type) on paste")
+    }
+    let count = pb.changeCount
+    check(!normalizePasteboard(pb, expectedChangeCount: count) && pb.changeCount == count, "repeated conversion")
+}
+
+func skipPaste(_ payload: Payload, _ second: Payload? = nil) {
+    let count = second.map { write(payload, $0) } ?? write(payload)
+    check(!normalizePasteboard(pb, expectedChangeCount: count) && pb.changeCount == count, "unexpected image conversion")
+}
+
+let notes = notesPayload(jpeg as Data)
+checkPaste(notes)
+let photoURL = URL(fileURLWithPath: args[0]).deletingLastPathComponent().appendingPathComponent("사진 1.jpeg")
+try (jpeg as Data).write(to: photoURL)
+let photo: Payload = [(.fileURL, Data(photoURL.absoluteString.utf8)), (assetType, Data([7])), (remoteType, Data())]
+checkPaste(photo)
+let old = write(photo)
+let newerText = write([(.string, Data("new copy".utf8))])
+check(!normalizePasteboard(pb, expectedChangeCount: old) && pb.changeCount == newerText, "replaced new clipboard")
+check(!normalizePasteboard(pb, expectedChangeCount: write(notes) - 1), "accepted stale Notes attachment")
+skipPaste(notesPayload(jpeg as Data, caption: "caption"))
+skipPaste(notesPayload(Data([1, 2, 3])))
+skipPaste(notes + [(.png, png)])
+skipPaste(notes + [(.tiff, tiff)])
+skipPaste(notes, photo)
+skipPaste([(.string, Data("plain text".utf8))])
+skipPaste([photo[0]])
+skipPaste([photo[0], photo[1]])
+skipPaste([photo[0], photo[2]])
+skipPaste([(.fileURL, Data("https://invalid.invalid/f.jpeg".utf8)), photo[1], photo[2]])
+let symlink = photoURL.deletingLastPathComponent().appendingPathComponent("symlink.jpeg")
+try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: photoURL)
+skipPaste([(.fileURL, Data(symlink.absoluteString.utf8)), photo[1], photo[2]])
+try FileManager.default.removeItem(at: photoURL)
+skipPaste(photo)
+print("PASS: isolated Notes RTFD and Universal Clipboard photo paste")
+
 let incoming = write([(ownerType, Data([1]))], both)
 check(processChange(pb, count: incoming, windowsClipboard: true), "split RustDesk image not merged")
 check(pb.pasteboardItems?.count == 1 && pb.data(forType: .png) == png && pb.data(forType: .tiff) == tiff &&
@@ -156,3 +225,27 @@ print("PASS: isolated RustDesk image clipboard (1856×1222 → \(w)×\(h), origi
 SWIFT
 /usr/bin/swiftc -O -D CLIPBOARD_TEST "$build/main.swift" -o "$build/test"
 "$build/test"
+
+if command -v kitty >/dev/null; then
+	KITTY_TEST_CONFIG="$dir/../kitty" kitty +runpy '
+import os, runpy
+from pathlib import Path
+from kitty.config import load_config
+from kitty.options.utils import parse_shortcut
+
+root = Path(os.environ["KITTY_TEST_CONFIG"])
+bad = []
+config = load_config(str(root / "kitty.conf"), accumulate_bad_lines=bad)
+assert not bad, bad
+bindings = config.keyboard_modes[""].keymap[parse_shortcut("ctrl+v")]
+assert [binding.definition for binding in bindings] == ["kitten key_action.py paste"]
+target = runpy.run_path(str(root / "key_action.py"))["image_paste_pid"]
+for name in ("codex", "claude", "agy"):
+    assert target([dict(pid=1, cmdline=[name, "--model"])]) == 1
+for name in ("codex", "claude"):
+    assert target([dict(pid=2, cmdline=["Python", "bin/hangul-pty", name])]) == 2
+for args in ([], ["nvim"], ["zsh", "-c", "agy"], ["python3", "-m", "codex"], ["echo", "claude"]):
+    assert target([dict(pid=3, cmdline=args)]) is None
+print("PASS: kitty Ctrl+V and foreground CLI detection")
+'
+fi

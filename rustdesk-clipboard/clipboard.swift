@@ -1,6 +1,7 @@
 import AppKit
 import Compression
 import Foundation
+import UniformTypeIdentifiers
 
 // RustDesk writes remote clipboard payloads as two NSPasteboardItems:
 // item 0 holds only dyn.com.rustdesk.owner and item 1 holds the actual data.
@@ -10,11 +11,8 @@ import Foundation
 private let ownerType = NSPasteboard.PasteboardType("dyn.com.rustdesk.owner")
 
 @discardableResult
-func normalizePasteboard(_ pasteboard: NSPasteboard, expectedChangeCount: Int? = nil) -> Bool {
-    guard let items = pasteboard.pasteboardItems, items.count == 2 else {
-        return false
-    }
-
+private func mergeRustDeskItems(_ items: [NSPasteboardItem], on pasteboard: NSPasteboard, count: Int) -> Bool {
+    guard items.count == 2 else { return false }
     let first = items[0]
     let second = items[1]
     guard first.types == [ownerType],
@@ -35,18 +33,130 @@ func normalizePasteboard(_ pasteboard: NSPasteboard, expectedChangeCount: Int? =
         return false
     }
 
-    if let expected = expectedChangeCount, pasteboard.changeCount != expected {
-        return false
-    }
-
     let merged = NSPasteboardItem()
     for (type, data) in payload {
         merged.setData(data, forType: type)
     }
     merged.setData(ownerData, forType: ownerType)
 
+    guard pasteboard.changeCount == count else { return false }
     pasteboard.clearContents()
     return pasteboard.writeObjects([merged])
+}
+
+// Notes' file URL can be denied even though the original photo is embedded in the RTFD.
+private func notesImage(_ item: NSPasteboardItem) -> Data? {
+    guard let data = item.data(forType: .rtfd),
+          let text = NSAttributedString(rtfd: data, documentAttributes: nil),
+          text.string.trimmingCharacters(in: .whitespacesAndNewlines) == "\u{fffc}" else { return nil }
+    let index = (text.string as NSString).range(of: "\u{fffc}").location
+    guard let attachment = text.attribute(.attachment, at: index, effectiveRange: nil) as? NSTextAttachment,
+          let file = attachment.fileWrapper, file.isRegularFile else { return nil }
+    return file.regularFileContents
+}
+
+// Universal Clipboard may only offer a file in useractivityd's protected container.
+// Limit Finder's copy to one local photo in its UUID directory, never an arbitrary URL.
+private func copySharedPhoto(_ url: URL) -> Data? {
+    let fm = FileManager.default
+    let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(
+        "Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/items")
+    let folder = url.deletingLastPathComponent()
+    guard UUID(uuidString: folder.lastPathComponent) != nil,
+          folder.deletingLastPathComponent().path == root.path,
+          url.resolvingSymlinksInPath().path == url.path else { return nil }
+
+    let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    do {
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: tmp) }
+        let copy = Process()
+        copy.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        copy.arguments = ["-e", """
+            on run argv
+                set photo to POSIX file (item 1 of argv)
+                set dest to POSIX file (item 2 of argv)
+                with timeout of 90 seconds
+                    tell application id "com.apple.finder" to duplicate photo to dest
+                end timeout
+            end run
+            """, url.path, tmp.path]
+        copy.standardOutput = FileHandle.nullDevice
+        copy.standardError = FileHandle.nullDevice
+        try copy.run()
+        copy.waitUntilExit()
+        guard copy.terminationStatus == 0 else { return nil }
+        return try Data(contentsOf: tmp.appendingPathComponent(url.lastPathComponent))
+    } catch {
+        return nil
+    }
+}
+
+private func phoneImage(_ pasteboard: NSPasteboard) -> Data? {
+    guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+          urls.count == 1, let url = urls.first, url.isFileURL, (url.host ?? "").isEmpty,
+          UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true,
+          let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .isAliasFileKey]),
+          info.isRegularFile == true, info.isSymbolicLink == false, info.isAliasFile == false else { return nil }
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    return (try? Data(contentsOf: url)) ?? copySharedPhoto(url)
+}
+
+private func imageSize(_ source: CGImageSource) -> (width: Int, height: Int)? {
+    guard let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let width = info[kCGImagePropertyPixelWidth] as? Int, width > 0,
+          let height = info[kCGImagePropertyPixelHeight] as? Int, height > 0 else { return nil }
+    return (width, height)
+}
+
+private func orientedImage(_ source: CGImageSource, maxSize: Int) -> CGImage? {
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxSize,
+    ]
+    return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+}
+
+private func imagePNG(_ bytes: Data) -> Data? {
+    guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+          let type = CGImageSourceGetType(source) as String?, UTType(type)?.conforms(to: .image) == true,
+          let size = imageSize(source),
+          let image = orientedImage(source, maxSize: max(size.width, size.height)) else { return nil }
+    return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+}
+
+@discardableResult
+func normalizePasteboard(_ pasteboard: NSPasteboard, expectedChangeCount: Int) -> Bool {
+    guard pasteboard.changeCount == expectedChangeCount, let items = pasteboard.pasteboardItems else { return false }
+    guard items.count == 1, let item = items.first else {
+        return mergeRustDeskItems(items, on: pasteboard, count: expectedChangeCount)
+    }
+    let types = item.types
+    guard !types.contains(.png), !types.contains(.tiff), !types.contains(ownerType) else { return false }
+    let bytes: Data?
+    if types.contains(.init("com.apple.notes.richtext")), types.contains(.rtfd) {
+        bytes = notesImage(item)
+    } else if types.contains(.init("com.apple.is-remote-clipboard")),
+              types.contains(.init("com.apple.mobileslideshow.asset.localidentifier")), types.contains(.fileURL) {
+        bytes = phoneImage(pasteboard)
+    } else {
+        return false
+    }
+    guard let bytes, pasteboard.changeCount == expectedChangeCount, let png = imagePNG(bytes) else { return false }
+    let original = NSPasteboardItem()
+    let enriched = NSPasteboardItem()
+    guard enriched.setData(png, forType: .png) else { return false }
+    for type in types {
+        guard let data = item.data(forType: type), original.setData(data, forType: type),
+              enriched.setData(data, forType: type) else { return false }
+    }
+    guard pasteboard.changeCount == expectedChangeCount else { return false }
+    let count = pasteboard.prepareForNewContents(with: .currentHostOnly)
+    if pasteboard.writeObjects([enriched]) { return true }
+    if pasteboard.changeCount == count { pasteboard.writeObjects([original]) }
+    return false
 }
 
 // RustDesk 1.5.5 sends TIFF (decoded as RGBA) and PNG in one message.
@@ -83,19 +193,16 @@ private func transferTIFF(_ source: CGImageSource, width: Int, height: Int) -> D
             scale = 1
         }
     }
-    let options: [CFString: Any] = [
-        kCGImageSourceCreateThumbnailFromImageAlways: true,
-        kCGImageSourceCreateThumbnailWithTransform: true,
-        kCGImageSourceThumbnailMaxPixelSize: max(1, Int(Double(max(width, height)) * scale)),
-    ]
-    guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+    let maxSize = max(1, Int(Double(max(width, height)) * scale))
+    guard let image = orientedImage(source, maxSize: maxSize) else { return nil }
     return NSBitmapImageRep(cgImage: image).tiffRepresentation
 }
 
 @discardableResult
 func processChange(_ pasteboard: NSPasteboard, count: Int, windowsClipboard: Bool) -> Bool {
-    guard windowsClipboard, let items = pasteboard.pasteboardItems, items.count == 1 else {
-        return normalizePasteboard(pasteboard, expectedChangeCount: count)
+    guard let items = pasteboard.pasteboardItems else { return false }
+    guard windowsClipboard, items.count == 1 else {
+        return mergeRustDeskItems(items, on: pasteboard, count: count)
     }
     let item = items[0]
     guard !item.types.isEmpty, item.types.allSatisfy({ $0 == .png || $0 == .tiff }),
@@ -107,9 +214,7 @@ func processChange(_ pasteboard: NSPasteboard, count: Int, windowsClipboard: Boo
     let pngBytes = original.data(forType: .png)?.count ?? 0
     guard let data = original.data(forType: .tiff) ?? original.data(forType: .png),
           let source = CGImageSourceCreateWithData(data as CFData, nil),
-          let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-          let width = info[kCGImagePropertyPixelWidth] as? Int, width > 0,
-          let height = info[kCGImagePropertyPixelHeight] as? Int, height > 0 else { return false }
+          let (width, height) = imageSize(source) else { return false }
     let rgbaBytes = item.types.contains(.tiff) ? 4 * Double(width) * Double(height) : 0
     guard rgbaBytes + Double(pngBytes) > Double(transferBytes) else { return false }
 
@@ -160,10 +265,12 @@ func connectedWindowsPeer(_ log: String) -> String? {
 #if !CLIPBOARD_TEST
 let args = Array(CommandLine.arguments.dropFirst())
 if args == ["--once"] {
-    autoreleasepool {
-        _ = normalizePasteboard(.general)
+    let ready = autoreleasepool {
+        let pasteboard = NSPasteboard.general
+        let count = pasteboard.changeCount
+        return normalizePasteboard(pasteboard, expectedChangeCount: count) || pasteboard.changeCount == count
     }
-    exit(0)
+    exit(ready ? 0 : 1)
 } else if !args.isEmpty {
     fputs("Usage: rustdesk-clipboard [--once]\n", stderr)
     exit(2)
