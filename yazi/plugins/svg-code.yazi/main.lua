@@ -58,13 +58,14 @@ function M:peek(job)
 	local lines, total, eof = {}, 0, true
 	local file = io.open(tostring(job.file.url), "r")
 	if file then
-		for line in file:lines() do
+		for raw in file:lines() do
 			total = total + 1
 			if total > job.skip + limit then
 				eof = false
 				break
 			end
 			if total > job.skip then
+				local line = raw
 				if #line > 4096 and not (#line == 4097 and line:byte(4097) == 13) then
 					line = truncate_utf8(line, 4096)
 				else
