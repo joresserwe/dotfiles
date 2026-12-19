@@ -79,12 +79,21 @@ global macMods := {
 }
 global sessionMods := {
     ctrlHeld: false, shiftHeld: false, vmWinHeld: false,
-    f13Held: false, f13Stale: false, lastFocusTick: 0
+    f13Held: false, f13Stale: false, lastFocusTick: 0, rehookTick: 0
 }
 
 TrackedF13() => sessionMods.f13Held || sessionMods.f13Stale || macMods.optionHeld || sessionMods.vmWinHeld
 F13HeldAcrossRehook() => GetKeyState("F13", "P") || sessionMods.f13Stale
 PhysicalOrAsyncDown(key, vk) => GetKeyState(key, "P") || AsyncKeyDown(vk)
+ModifierDown(key, vk) => isRemoteSession ? (GetKeyState(key) || AsyncKeyDown(vk)) : PhysicalOrAsyncDown(key, vk)
+
+StaleExpired(idleMs := -1, now := 0) {
+    if idleMs < 0
+        idleMs := A_TimeIdleKeyboard
+    if !now
+        now := A_TickCount
+    return idleMs >= 2000 && (!sessionMods.rehookTick || now - sessionMods.rehookTick >= 2000)
+}
 
 ; Windows drops a WH_KEYBOARD_LL hook whose callback stalls past
 ; LowLevelHooksTimeout — the process stays healthy while every hook hotkey
@@ -297,6 +306,8 @@ HyperUp() {
         SendEvent("{Blind}{vkE8}{LCtrl up}{LAlt up}{LWin up}")
     } else
         Send("{Blind}{LCtrl up}{LAlt up}{F13 up}")
+    if !macMods.optionHeld && !sessionMods.vmWinHeld && !GetKeyState("F13", "P")
+        sessionMods.f13Stale := false
 }
 
 HyperWatch() {
@@ -305,6 +316,8 @@ HyperWatch() {
         SetTimer(HyperWatch, 0)
         return missed := 0
     }
+    if hyper.stale && !sessPicking && StaleExpired()
+        hyper.stale := false
     if hyper.stale || GetKeyState("VK19", "P") || (isRemoteSession && AsyncKeyDown(0x19))
         return missed := 0
     if ++missed < 4
@@ -325,6 +338,7 @@ Rehook(missed := false) {
     macMods.optionStale := macMods.optionHeld && !missed
     macMods.commandStale := macMods.commandHeld && !missed
     sessionMods.f13Stale := f13WasHeld && !missed
+    sessionMods.rehookTick := (hyper.stale || macMods.optionStale || macMods.commandStale || sessionMods.f13Stale) ? A_TickCount : 0
 }
 
 SESSION_KEYS := "asdfghjkl"
@@ -469,21 +483,44 @@ IsWorkspaceSession(hwnd) {
     return false
 }
 
-CheckMacRustDesk(hwnd) {
-    static lastPeer := "", lastRead := 0, isMac := false
+ResolveRustDeskSession(hwnd) {
     if !hwnd
+        return 0
+    for candidate in [hwnd, DllCall("GetWindow", "Ptr", hwnd, "UInt", 4, "Ptr")] {
+        if !candidate
+            continue
+        try {
+            if WinGetProcessName(candidate) = "rustdesk.exe" && InStr(WinGetTitle(candidate), " - Remote Desktop")
+                return candidate
+        }
+    }
+    return 0
+}
+
+CheckMacRustDesk(hwnd, configDir := "", now := 0) {
+    static lastPeer := "", lastRead := 0, isMac := false
+    target := ResolveRustDeskSession(hwnd) || hwnd
+    if !target
         return false
-    try title := WinGetTitle(hwnd)
+    try title := WinGetTitle(target)
     catch
         return false
-    if !RegExMatch(title, "^(\d+)@.+ - Remote Desktop\b", &peer)
+    if !RegExMatch(title, "^(\d+)(?:@.+)? - Remote Desktop\b", &peer)
         return false
-    if peer[1] != lastPeer || A_TickCount - lastRead >= 2000 {
-        lastPeer := peer[1], lastRead := A_TickCount, isMac := false
+    if configDir = ""
+        configDir := A_AppData "\RustDesk\config\peers"
+    if !now
+        now := A_TickCount
+    if peer[1] != lastPeer
+        lastPeer := peer[1], lastRead := 0, isMac := false
+    if !lastRead || now - lastRead >= 2000 {
+        lastRead := now || 1
         try {
-            config := FileRead(A_AppData "\RustDesk\config\peers\" lastPeer ".toml", "UTF-8")
+            config := FileRead(configDir "\" lastPeer ".toml", "UTF-8")
             if RegExMatch(config, "ms)^\[info\]\h*\R(.*?)(?:^\[|\z)", &info)
                 isMac := RegExMatch(info[1], "m)^platform\h*=\h*(['`"])Mac OS\1\h*\r?$") != 0
+            else
+                isMac := false
         }
     }
     return isMac
@@ -732,7 +769,7 @@ SessionPick(target, deeper := false) {
     }
 }
 
-FocusSessionControl(hwnd) {
+EnsureSessionControlFocus(hwnd) {
     if !hwnd || !WinActive(hwnd) || !IsSession(hwnd)
         return
     ctrl := IsTilon(hwnd) || IsOneRemote(hwnd) ? "IHWindowClass1" : "FLUTTERVIEW1"
@@ -740,6 +777,12 @@ FocusSessionControl(hwnd) {
     try focused := ControlGetClassNN(ControlGetFocus(hwnd))
     if focused != ctrl
         try ControlFocus(ctrl, hwnd)
+}
+
+FocusSessionControl(hwnd) {
+    if !hwnd || !WinActive(hwnd) || !IsSession(hwnd)
+        return
+    EnsureSessionControlFocus(hwnd)
     CursorInto(hwnd)
 }
 
@@ -774,7 +817,7 @@ SessionFocus(hwnd) {
     WinWaitActive(hwnd, , 1)
     FocusSessionControl(hwnd)
     CursorInto(hwnd)
-    if IsTilon(hwnd) || IsOneRemote(hwnd) {
+    if IsSession(hwnd) {
         Sleep(50)
         Rehook()
     }
@@ -1400,9 +1443,9 @@ RehookUnderSession() {
     static last := 0
     if !fgIsSession
         return
-    if hyper.held
-        return
     missed := A_TimeIdle <= 1000 && A_TimeIdleKeyboard - A_TimeIdle >= 150
+    if hyper.held && (sessPicking || !missed)
+        return
     if !missed && ModifierHeld()
         return
     if missed ? A_TickCount - last < 300 : A_TickCount - last < 1000 || A_TimeIdleKeyboard < 400
@@ -1496,8 +1539,11 @@ MacModWatch() {
         optMissed := 0, cmdMissed := 0
         return
     }
+    expired := StaleExpired()
     if macMods.optionHeld {
-        if macMods.optionStale || GetKeyState("F13", "P")
+        if expired && macMods.optionStale
+            macMods.optionStale := false
+        if macMods.optionStale || GetKeyState("F13", "P") || (isRemoteSession && AsyncKeyDown(0x7C))
             optMissed := 0
         else if ++optMissed >= 4 {
             optMissed := 0
@@ -1507,7 +1553,9 @@ MacModWatch() {
     } else
         optMissed := 0
     if macMods.commandHeld {
-        if macMods.commandStale || GetKeyState("LAlt", "P")
+        if expired && macMods.commandStale
+            macMods.commandStale := false
+        if macMods.commandStale || GetKeyState("LAlt", "P") || (isRemoteSession && AsyncKeyDown(0xA4))
             cmdMissed := 0
         else if ++cmdMissed >= 4 {
             cmdMissed := 0
@@ -1566,29 +1614,35 @@ UpdateSessionModifiers(prevGrab, isGrab) {
         sessionMods.ctrlHeld := false, sessionMods.shiftHeld := false
 }
 
-RecoverStuckModifiers() {
+RecoverStuckModifiers(idleMs := -1, now := 0) {
+    if idleMs < 0
+        idleMs := A_TimeIdleKeyboard
+    if !now
+        now := A_TickCount
+    if sessionMods.f13Stale && StaleExpired(idleMs, now) && !macMods.optionHeld && !sessionMods.vmWinHeld && !ModifierDown("F13", 0x7C)
+        sessionMods.f13Stale := false
     ; In RDP/Tilon remote sessions every forwarded key is injected so physical
     ; GetKeyState("...", "P") is always false while held; skip stuck-key releases there.
-    if isRemoteSession
-        return
     if !fgIsSession {
-        ReleaseStuckF13()
-        if !hyper.held && !sessForward
-            ReleaseStuckLAlt()
+        if !isRemoteSession {
+            ReleaseStuckF13()
+            if !hyper.held && !sessForward
+                ReleaseStuckLAlt()
+        }
         return
     }
-    if A_TimeIdleKeyboard < 1000
+    if idleMs < (isRemoteSession ? 2000 : 1000)
         return
-    if sessionMods.vmWinHeld && !sessionMods.f13Stale && !PhysicalOrAsyncDown("F13", 0x7C) {
+    if !isRemoteSession && sessionMods.vmWinHeld && !sessionMods.f13Stale && !PhysicalOrAsyncDown("F13", 0x7C) {
         sessionMods.vmWinHeld := false
         SendEvent("{Blind}{vkE8}{LWin up}")
     }
     if sessionMods.f13Held && !sessionMods.f13Stale && !macMods.optionHeld && !sessionMods.vmWinHeld
-        && !PhysicalOrAsyncDown("F13", 0x7C)
+        && !ModifierDown("F13", 0x7C)
         sessionMods.f13Held := false
-    if sessionMods.ctrlHeld && !PhysicalOrAsyncDown("Ctrl", 0x11)
+    if sessionMods.ctrlHeld && !ModifierDown("Ctrl", 0x11)
         sessionMods.ctrlHeld := false
-    if sessionMods.shiftHeld && !PhysicalOrAsyncDown("Shift", 0x10)
+    if sessionMods.shiftHeld && !ModifierDown("Shift", 0x10)
         sessionMods.shiftHeld := false
 }
 
@@ -1700,13 +1754,15 @@ UpdateForegroundState(hwnd := 0) {
         isTilon := (cls = "DStation9_AccordD")
         fgIsVm := (exe = "AccordD64.exe")
         fgIsZebar := (exe = "zebar.exe")
+        rdHwnd := 0
         if (exe = "rustdesk.exe") {
-            try isRdSession := InStr(WinGetTitle(hwnd), " - Remote Desktop") != 0
+            rdHwnd := ResolveRustDeskSession(hwnd)
+            isRdSession := rdHwnd != 0
         } else if (exe = "1Remote.exe") {
             try isOneRem := InStr(WinGetTitle(hwnd), " - 1Remote") != 0
         }
         fgIsSession := isTilon || isRdSession || isOneRem
-        fgIsMacRustDesk := isRdSession ? CheckMacRustDesk(hwnd) : false
+        fgIsMacRustDesk := isRdSession ? CheckMacRustDesk(rdHwnd) : false
         fgAltQExcluded := fgIsVm || fgIsMacRustDesk || isOneRem || fgIsZebar
             || (exe = "League of Legends.exe") || (exe = "LeagueClientUx.exe") || (exe = "RiotClientUx.exe")
         isGrab := fgIsSession || (exe = "1Remote.exe") || (exe = "mstsc.exe")
@@ -1718,7 +1774,7 @@ UpdateForegroundState(hwnd := 0) {
         for delay in [120, 400, 1000]
             SetTimer(() => fgIsSession && !ModifierHeld() && Rehook(), -delay)
     }
-    sessionHwnd := fgIsSession ? hwnd : 0
+    sessionHwnd := isRdSession ? rdHwnd : (fgIsSession ? hwnd : 0)
     if (sessionHwnd && sessionHwnd != prevSessionHwnd) {
         for delay in [1, 80]
             SetTimer(FocusSessionControl.Bind(sessionHwnd), -delay)
@@ -1765,6 +1821,8 @@ MonitorImeState() {
     RecoverStuckModifiers()
     if !hwnd
         return
+    if fgIsSession && !GetKeyState("LButton", "P") && !GetKeyState("RButton", "P")
+        EnsureSessionControlFocus(hwnd)
     ; Keep previous-window history for ~F13 & z even when the foreground game skips IME queries.
     global curActiveHwnd, prevActiveHwnd
     if (hwnd != curActiveHwnd) {
