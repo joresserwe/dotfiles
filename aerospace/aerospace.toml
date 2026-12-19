@@ -185,6 +185,7 @@ alt-comma = []
 alt-shift-semicolon = []
 alt-shift-comma = []
 alt-shift-period = []
+cmd-m = []
 
 # Focus window (hjkl) — fallback to monitor focus like yabai
 alt-h = 'focus --boundaries all-monitors-outer-frame left'
