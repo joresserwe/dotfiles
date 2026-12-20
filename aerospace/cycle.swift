@@ -110,10 +110,12 @@ func focusManagedEdge(_ index: Int) -> Bool {
     let fields = row.split(separator: " ")
     guard fields.count == 2, let id = CGWindowID(fields[0]), let pid = pid_t(fields[1]) else { return false }
     if focusedID() == id { return true }
-    guard let app = NSRunningApplication(processIdentifier: pid),
-          let windows = attribute(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement],
-          let window = windows.first(where: { windowID($0) == id }) else { return false }
-    return FocusableWindow(id: id, app: app, window: window).focus()
+    if let app = NSRunningApplication(processIdentifier: pid),
+       let windows = attribute(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement],
+       let window = windows.first(where: { windowID($0) == id }) {
+        _ = FocusableWindow(id: id, app: app, window: window).focus()
+    }
+    return true
 }
 
 guard let direction = CommandLine.arguments.dropFirst().first, ["prev", "next"].contains(direction) else { exit(2) }
