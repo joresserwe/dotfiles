@@ -34,8 +34,11 @@ base.TELEGRAM_CONFIG = Path(os.environ.get("TELEGRAM_BOT_CONFIG") or LOCAL / "te
 SYSMON_CHANNEL = "Microsoft-Windows-Sysmon/Operational"
 SYSMON_SERVICES = ("Sysmon", "Sysmon64")
 RULE_PREFIX = "dotfiles-guard-block-"
-RULE_CHUNK = 400
+RULE_CHUNK = 1000
+FIREWALL_SCHEMA = 2
 FIREWALL_RULES = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"
+FIREWALL_RULE_NAME_RE = re.compile(r"(?:^|\|)Name=(" + re.escape(RULE_PREFIX) + r"[^|]+)")
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 DEFENDER = r"SOFTWARE\Microsoft\Windows Defender"
 POWERSHELL = str(WINDIR / "System32/WindowsPowerShell/v1.0/powershell.exe")
 TOAST_APP = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
@@ -103,11 +106,14 @@ core.ALERT_KO = {
 }
 
 
-def run(cmd, timeout=30, env=None):
+def run(cmd, timeout=30, env=None, below_normal=False):
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if below_normal:
+        flags |= BELOW_NORMAL_PRIORITY_CLASS
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env,
                               encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
-                              creationflags=subprocess.CREATE_NO_WINDOW)
+                              creationflags=flags)
     except (OSError, subprocess.TimeoutExpired):
         return subprocess.CompletedProcess(cmd, 1, "", "")
 
@@ -115,10 +121,11 @@ def run(cmd, timeout=30, env=None):
 core.run = run
 
 
-def powershell(script, **variables):
+def powershell(script, timeout=60, below_normal=False, **variables):
     env = dict(os.environ, **{name: str(value) for name, value in variables.items()})
     return run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
-                "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script], timeout=60, env=env)
+                "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script],
+               timeout=timeout, env=env, below_normal=below_normal)
 
 
 def is_admin():
@@ -572,21 +579,128 @@ def registry_keys(root, key):
         return []
 
 
-def firewall_rules():
-    needle = f"Name={RULE_PREFIX}"
+def existing_firewall_rules():
+    counts = collections.Counter()
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, FIREWALL_RULES) as handle:
             for index in range(winreg.QueryInfoKey(handle)[1]):
                 _, data, _ = winreg.EnumValue(handle, index)
-                if isinstance(data, str) and needle in data:
-                    return True
+                if isinstance(data, str):
+                    match = FIREWALL_RULE_NAME_RE.search(data)
+                    if match:
+                        counts[match.group(1)] += 1
     except OSError:
         pass
-    return False
+    return counts
 
 
-def netsh(*arguments):
-    return run([str(WINDIR / "System32/netsh.exe"), "advfirewall", "firewall", *arguments], timeout=120)
+def firewall_rules():
+    return bool(existing_firewall_rules())
+
+
+def format_network(network):
+    if network.prefixlen == network.max_prefixlen:
+        return str(network.network_address)
+    return str(network)
+
+
+def build_firewall_buckets(entries, chunk=RULE_CHUNK):
+    v4_raw, v6_raw = [], []
+    for entry in entries:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            continue
+        if network.version == 4:
+            v4_raw.append(network)
+        else:
+            v6_raw.append(network)
+    grouped = collections.defaultdict(list)
+    collapsed = 0
+    for network in ipaddress.collapse_addresses(v4_raw):
+        bucket = int(network.network_address) >> 27
+        grouped[f"v4-{bucket:02d}"].append(format_network(network))
+        collapsed += 1
+    for network in ipaddress.collapse_addresses(v6_raw):
+        grouped["v6"].append(format_network(network))
+        collapsed += 1
+    buckets = {}
+    for key in sorted(grouped):
+        items = grouped[key]
+        if len(items) <= chunk:
+            buckets[f"{RULE_PREFIX}{key}"] = items
+        else:
+            for part, start in enumerate(range(0, len(items), chunk)):
+                buckets[f"{RULE_PREFIX}{key}-{part}"] = items[start:start + chunk]
+    return buckets, collapsed
+
+
+def plan_firewall_sync(buckets, state, existing):
+    bucket_digests = {
+        name: hashlib.sha256(",".join(items).encode()).hexdigest()
+        for name, items in buckets.items()
+    }
+    prev_buckets = state.get("buckets") if state.get("version") == FIREWALL_SCHEMA and isinstance(state.get("buckets"), dict) else {}
+    upsert = {}
+    for name, items in buckets.items():
+        if prev_buckets.get(name) != bucket_digests[name] or existing.get(name, 0) != 1:
+            upsert[name] = ",".join(items)
+    remove = sorted(name for name in existing if name not in buckets)
+    return upsert, remove, bucket_digests
+
+
+FIREWALL_SYNC_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$plan = Get-Content -LiteralPath $env:GUARD_FW_PLAN -Raw -Encoding UTF8 | ConvertFrom-Json
+$prefix = $env:GUARD_FW_PREFIX
+$fw = New-Object -ComObject HNetCfg.FwPolicy2
+$existing = @{}
+foreach ($rule in $fw.Rules) {
+    $rname = $rule.Name
+    if ($null -ne $rname -and $rname.StartsWith($prefix, [StringComparison]::Ordinal)) {
+        if (-not $existing.ContainsKey($rname)) {
+            $existing[$rname] = New-Object System.Collections.ArrayList
+        }
+        [void]$existing[$rname].Add($rule)
+    }
+}
+foreach ($prop in $plan.upsert.PSObject.Properties) {
+    $name = $prop.Name
+    $addrs = [string]$prop.Value
+    $list = $existing[$name]
+    if ($null -ne $list -and $list.Count -eq 1) {
+        $rule = $list[0]
+        if ($rule.Direction -ne 2) { $rule.Direction = 2 }
+        if ($rule.Action -ne 0) { $rule.Action = 0 }
+        if ($rule.Profiles -ne 0x7fffffff) { $rule.Profiles = 0x7fffffff }
+        if (-not $rule.Enabled) { $rule.Enabled = $true }
+        if ($rule.RemoteAddresses -ne $addrs) { $rule.RemoteAddresses = $addrs }
+    } else {
+        if ($null -ne $list) {
+            for ($i = 0; $i -lt $list.Count; $i++) {
+                $fw.Rules.Remove($name)
+            }
+        }
+        $rule = New-Object -ComObject HNetCfg.FWRule
+        $rule.Name = $name
+        $rule.Direction = 2
+        $rule.Action = 0
+        $rule.Profiles = 0x7fffffff
+        $rule.Enabled = $true
+        $rule.RemoteAddresses = $addrs
+        $fw.Rules.Add($rule)
+    }
+    Start-Sleep -Milliseconds 35
+}
+foreach ($name in @($plan.remove)) {
+    $list = $existing[$name]
+    $count = if ($null -ne $list) { $list.Count } else { 0 }
+    for ($i = 0; $i -lt $count; $i++) {
+        $fw.Rules.Remove($name)
+        Start-Sleep -Milliseconds 10
+    }
+}
+"""
 
 
 def apply_block(changed):
@@ -594,27 +708,50 @@ def apply_block(changed):
         entries = base.BLOCK_FILE.read_text().split()
     except OSError:
         return None
+    if not entries:
+        return None
     try:
         state = json.loads(FIREWALL_STATE.read_text())
     except (OSError, ValueError):
         state = {}
     digest = hashlib.sha256("\n".join(entries).encode()).hexdigest()
-    if state.get("digest") == digest and firewall_rules():
-        return None
+    existing = existing_firewall_rules()
+    if state.get("version") == FIREWALL_SCHEMA and state.get("digest") == digest:
+        prev_buckets = state.get("buckets")
+        if (isinstance(prev_buckets, dict) and prev_buckets
+                and set(existing) == set(prev_buckets)
+                and all(count == 1 for count in existing.values())):
+            return None
     if not is_admin():
         return "!! Windows firewall block list not updated (needs an elevated run)"
-    generation = "b" if state.get("generation") == "a" else "a"
-    name = RULE_PREFIX + generation
-    netsh("delete", "rule", f"name={name}")
-    for start in range(0, len(entries), RULE_CHUNK):
-        added = netsh("add", "rule", f"name={name}", "dir=out", "action=block", "enable=yes", "profile=any",
-                      "remoteip=" + ",".join(entries[start:start + RULE_CHUNK]))
-        if added.returncode != 0:
-            netsh("delete", "rule", f"name={name}")
-            return f"!! Windows firewall rejected the block list: {added.stdout.strip()[:200]}"
-    netsh("delete", "rule", f"name={RULE_PREFIX}{'a' if generation == 'b' else 'b'}")
-    FIREWALL_STATE.write_text(json.dumps({"digest": digest, "generation": generation, "count": len(entries)}))
-    return f"ok Windows firewall blocks {len(entries)} listed addresses"
+    buckets, collapsed = build_firewall_buckets(entries)
+    if not buckets:
+        return None
+    upsert, remove, bucket_digests = plan_firewall_sync(buckets, state, existing)
+    if upsert or remove:
+        plan_path = core.STATE / "firewall-plan.json"
+        plan_path.write_text(json.dumps({"upsert": upsert, "remove": remove}), encoding="utf-8")
+        try:
+            result = powershell(FIREWALL_SYNC_SCRIPT, timeout=300, below_normal=True,
+                                GUARD_FW_PLAN=plan_path, GUARD_FW_PREFIX=RULE_PREFIX)
+        finally:
+            try:
+                plan_path.unlink()
+            except OSError:
+                pass
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()[:200]
+            return f"!! Windows firewall rejected the block list: {detail}"
+    temporary = FIREWALL_STATE.with_suffix(".tmp")
+    temporary.write_text(json.dumps({
+        "version": FIREWALL_SCHEMA,
+        "digest": digest,
+        "count": len(entries),
+        "collapsed": collapsed,
+        "buckets": bucket_digests,
+    }), encoding="utf-8")
+    temporary.replace(FIREWALL_STATE)
+    return f"ok Windows firewall blocks {len(entries)} listed addresses ({len(buckets)} rules, {len(upsert)} updated)"
 
 
 base.apply_block = apply_block
