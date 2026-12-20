@@ -10,6 +10,254 @@ let preferences = UserDefaults(suiteName: appID)!
 let displayState = UserDefaults(suiteName: "com.dotfiles.rustdesk-displays")!
 let priorKey = "localMainUUID"
 let releaseDelay: TimeInterval = 300
+let aerospaceAppID = "bobko.aerospace"
+let aerospaceLabel = "com.dotfiles.aerospace"
+let snapshotSeparator = "===AEROSPACE_SNAPSHOT==="
+let restorableLayouts: Set<String> = ["floating", "h_tiles", "v_tiles", "h_accordion", "v_accordion"]
+
+struct AeroSpaceWindow: Equatable {
+    let id: String
+    let workspace: String
+    let layout: String
+}
+
+struct AeroSpaceSnapshot: Equatable {
+    let visibleWorkspaces: [String]
+    let focusedWorkspace: String?
+    let focusedWindow: String?
+    let windows: [AeroSpaceWindow]
+}
+
+struct AeroSpaceRefreshGate {
+    var lastRemote = false
+    var pendingRefresh = false
+
+    mutating func observe(remote: Bool) {
+        if remote && !lastRemote { pendingRefresh = true }
+        lastRemote = remote
+    }
+
+    mutating func shouldRefresh(outcome: String) -> Bool {
+        if outcome == "pending" {
+            pendingRefresh = true
+            return false
+        }
+        if outcome == "changed" { pendingRefresh = true }
+        guard pendingRefresh else { return false }
+        pendingRefresh = false
+        return true
+    }
+}
+
+func aerospacePath() -> String? {
+    ["/opt/homebrew/bin/aerospace", "/usr/local/bin/aerospace"]
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
+}
+
+func runCommand(_ path: String, _ arguments: [String], timeout: TimeInterval = 2.0) -> (status: Int32, output: String)? {
+    let process = Process()
+    let output = Pipe()
+    let finished = DispatchSemaphore(value: 0)
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = arguments
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    guard (try? process.run()) != nil else { return nil }
+    var data = Data()
+    DispatchQueue.global().async {
+        data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        finished.signal()
+    }
+    if finished.wait(timeout: .now() + timeout) == .timedOut {
+        process.terminate()
+        return nil
+    }
+    return (process.terminationStatus, String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+}
+
+func aeroQuote(_ value: String) -> String {
+    "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
+func parseAeroSpaceWindows(_ raw: String) -> [AeroSpaceWindow] {
+    var windows: [AeroSpaceWindow] = []
+    for line in raw.split(whereSeparator: \.isNewline) {
+        let fields = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard fields.count == 3, UInt32(fields[0]) != nil, !fields[1].isEmpty else { continue }
+        windows.append(AeroSpaceWindow(id: fields[0], workspace: fields[1], layout: fields[2]))
+    }
+    return windows
+}
+
+func parseAeroSpaceSnapshot(_ raw: String) -> AeroSpaceSnapshot? {
+    let parts = raw.components(separatedBy: snapshotSeparator)
+    guard parts.count == 3 else { return nil }
+    var visible: [String] = []
+    var focusedWorkspace: String?
+    for line in parts[0].split(whereSeparator: \.isNewline) {
+        let fields = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard fields.count == 2, !fields[0].isEmpty else { continue }
+        visible.append(fields[0])
+        if fields[1] == "true" { focusedWorkspace = fields[0] }
+    }
+    let focusedToken = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+    let focusedWindow = UInt32(focusedToken) != nil ? focusedToken : nil
+    return AeroSpaceSnapshot(visibleWorkspaces: visible, focusedWorkspace: focusedWorkspace,
+                             focusedWindow: focusedWindow, windows: parseAeroSpaceWindows(parts[2]))
+}
+
+func restoreAeroSpaceCommands(from snapshot: AeroSpaceSnapshot, current: String) -> [String] {
+    var live: [String: AeroSpaceWindow] = [:]
+    for window in parseAeroSpaceWindows(current) { live[window.id] = window }
+    var commands: [String] = []
+    var effectiveWorkspace = live.mapValues(\.workspace)
+    var effectiveLayout = live.mapValues(\.layout)
+
+    for window in snapshot.windows {
+        guard live[window.id] != nil else { continue }
+        if effectiveWorkspace[window.id] != window.workspace {
+            commands.append("move-node-to-workspace --window-id \(window.id) -- \(aeroQuote(window.workspace))")
+            effectiveWorkspace[window.id] = window.workspace
+            if effectiveLayout[window.id] != "floating" { effectiveLayout[window.id] = "" }
+        }
+    }
+    for window in snapshot.windows {
+        guard live[window.id] != nil, restorableLayouts.contains(window.layout) else { continue }
+        if window.layout == "floating" {
+            if effectiveLayout[window.id] != "floating" {
+                commands.append("layout --window-id \(window.id) floating")
+                effectiveLayout[window.id] = "floating"
+            }
+        } else if effectiveLayout[window.id] == "floating" {
+            commands.append("layout --window-id \(window.id) tiling")
+            effectiveLayout[window.id] = "h_tiles"
+        }
+    }
+    for window in snapshot.windows {
+        guard live[window.id] != nil, window.layout != "floating", restorableLayouts.contains(window.layout) else { continue }
+        if effectiveLayout[window.id] != window.layout {
+            commands.append("layout --window-id \(window.id) \(window.layout)")
+            effectiveLayout[window.id] = window.layout
+        }
+    }
+    for workspace in snapshot.visibleWorkspaces where workspace != snapshot.focusedWorkspace {
+        commands.append("workspace -- \(aeroQuote(workspace))")
+    }
+    if let focused = snapshot.focusedWorkspace {
+        commands.append("workspace -- \(aeroQuote(focused))")
+    }
+    if let window = snapshot.focusedWindow, live[window] != nil {
+        commands.append("focus --window-id \(window)")
+    }
+    return commands
+}
+
+func parseLaunchctlPID(_ raw: String) -> pid_t? {
+    for line in raw.split(whereSeparator: \.isNewline) where line.hasPrefix("\tpid = ") {
+        let token = line.dropFirst("\tpid = ".count).trimmingCharacters(in: .whitespaces)
+        if let pid = pid_t(token), pid > 0 { return pid }
+    }
+    return nil
+}
+
+func parsePIDList(_ raw: String) -> [pid_t] {
+    raw.split(whereSeparator: \.isNewline).compactMap {
+        let token = $0.trimmingCharacters(in: .whitespaces)
+        guard let pid = pid_t(token), pid > 0 else { return nil }
+        return pid
+    }
+}
+
+func strayAeroSpacePIDs(running: [pid_t], managedPID: pid_t?) -> [pid_t] {
+    running.filter { $0 != managedPID }
+}
+
+func terminatePIDs(_ pids: [pid_t]) {
+    guard !pids.isEmpty else { return }
+    func alive(_ pid: pid_t) -> Bool { kill(pid, 0) == 0 || errno == EPERM }
+    for pid in pids { _ = kill(pid, SIGTERM) }
+    for _ in 0..<30 {
+        if !pids.contains(where: alive) { return }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    let remaining = pids.filter(alive)
+    if !remaining.isEmpty {
+        for pid in remaining { _ = kill(pid, SIGKILL) }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+}
+
+func restartAeroSpace() {
+    guard (try? consoleUser()) == true else { return }
+    let service = "gui/\(getuid())/\(aerospaceLabel)"
+    let runningPIDs = runCommand("/usr/bin/pgrep", ["-x", "AeroSpace"]).flatMap {
+        $0.status == 0 ? parsePIDList($0.output) : []
+    } ?? []
+    let printResult = runCommand("/bin/launchctl", ["print", service])
+    let managed = printResult?.status == 0
+    let managedPID = managed ? parseLaunchctlPID(printResult?.output ?? "") : nil
+    guard !runningPIDs.isEmpty || managed else { return }
+
+    let aero = aerospacePath()
+    let query = [
+        "list-workspaces --monitor all --visible --format '%{workspace}|%{workspace-is-focused}'",
+        "echo -- \(snapshotSeparator)",
+        "list-windows --focused --format '%{window-id}' || echo -- NONE",
+        "echo -- \(snapshotSeparator)",
+        "list-windows --all --format '%{window-id}|%{workspace}|%{window-layout}'",
+    ].joined(separator: "; ")
+    let snapshot: AeroSpaceSnapshot? = if !runningPIDs.isEmpty, let aero,
+        let result = runCommand(aero, ["eval", query], timeout: 2.0), result.status == 0 {
+        parseAeroSpaceSnapshot(result.output)
+    } else {
+        nil
+    }
+
+    if managed {
+        terminatePIDs(strayAeroSpacePIDs(running: runningPIDs, managedPID: managedPID))
+        // KeepAlive + ThrottleInterval on com.dotfiles.aerospace causes pkill + open fallback to spawn a duplicate instance.
+        _ = runCommand("/bin/launchctl", ["kickstart", "-k", service], timeout: 5.0)
+        if let oldPID = managedPID {
+            for _ in 0..<40 {
+                if kill(oldPID, 0) != 0 && errno == ESRCH { break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+    } else {
+        terminatePIDs(runningPIDs)
+        _ = runCommand("/usr/bin/open", ["-g", "-b", aerospaceAppID], timeout: 3.0)
+    }
+
+    guard let aero, let snapshot else { return }
+    let expected = Set(snapshot.windows.map(\.id))
+    var current: String?
+    var previous = Set<String>()
+    var settled = 0
+    for _ in 0..<34 {
+        Thread.sleep(forTimeInterval: 0.15)
+        guard let result = runCommand(aero, ["list-windows", "--all", "--format", "%{window-id}|%{workspace}|%{window-layout}"], timeout: 1.0),
+              result.status == 0 else { continue }
+        current = result.output
+        if expected.isEmpty { break }
+        let found = Set(parseAeroSpaceWindows(result.output).map(\.id))
+        if expected.isSubset(of: found) { break }
+        if !found.isEmpty && found == previous {
+            settled += 1
+            if settled >= 3 { break }
+        } else {
+            previous = found
+            settled = 0
+        }
+    }
+    guard let current else { return }
+    let commands = restoreAeroSpaceCommands(from: snapshot, current: current)
+    if !commands.isEmpty {
+        _ = runCommand(aero, ["eval", commands.joined(separator: "; ")], timeout: 3.0)
+    }
+    Logger(subsystem: "com.dotfiles.rustdesk-displays", category: "aerospace")
+        .notice("restarted AeroSpace, restored \(snapshot.windows.count, privacy: .public) windows")
+}
 
 func run(_ path: String, _ arguments: [String]) throws -> String {
     let process = Process()
@@ -79,8 +327,9 @@ func uuid(_ id: CGDirectDisplayID) -> String? {
     }
 }
 
-func setMain(_ target: CGDirectDisplayID, screens: [CGDirectDisplayID]) throws {
-    guard target != CGMainDisplayID() else { return }
+@discardableResult
+func setMain(_ target: CGDirectDisplayID, screens: [CGDirectDisplayID]) throws -> Bool {
+    guard target != CGMainDisplayID() else { return false }
     let origin = CGDisplayBounds(target).origin
     var config: CGDisplayConfigRef?
     guard CGBeginDisplayConfiguration(&config) == .success else { throw DisplayError.configuration }
@@ -93,6 +342,7 @@ func setMain(_ target: CGDirectDisplayID, screens: [CGDirectDisplayID]) throws {
         }
     }
     guard CGCompleteDisplayConfiguration(config, .forSession) == .success else { throw DisplayError.configuration }
+    return true
 }
 
 func lidClosed() -> Bool {
@@ -155,10 +405,9 @@ func releaseAction(active: Bool, screenCount: Int, uninstalling: Bool) -> String
     return active ? "disable" : nil
 }
 
-@discardableResult
-func reconcile(_ remote: Bool, primary: String = primaryName,
-               secondary: String = secondaryName, state: UserDefaults = displayState,
-               uninstalling: Bool = false) throws -> Bool {
+func reconcileStatus(_ remote: Bool, primary: String = primaryName,
+                     secondary: String = secondaryName, state: UserDefaults = displayState,
+                     uninstalling: Bool = false) throws -> String {
     let screens = try activeDisplays()
     let profiles = try saved("virtualDisplays", as: [Profile].self)
     let mainProfile = profiles.first { $0.name == primary }
@@ -170,18 +419,17 @@ func reconcile(_ remote: Bool, primary: String = primaryName,
     if remote {
         if NSRunningApplication.runningApplications(withBundleIdentifier: appID).isEmpty {
             _ = try run("/usr/bin/open", ["-g", "-a", "SimpleDisplay"])
-            return true
+            return "pending"
         }
         if local.contains(current), state.string(forKey: priorKey) == nil {
             state.set(uuid(current), forKey: priorKey)
         }
         if let main {
-            try setMain(main, screens: screens)
-            return false
+            return try setMain(main, screens: screens) ? "changed" : "done"
         }
         if mainProfile != nil { try request("enable", byName(primary)) }
         else { try create(primary, state: state) }
-        return true
+        return "pending"
     }
 
     let closed = lidClosed()
@@ -191,14 +439,15 @@ func reconcile(_ remote: Bool, primary: String = primaryName,
             $0.isDisabled && $0.lastKnownID.map { CGDisplayIsBuiltin($0) != 0 } == true
         })?.lastKnownID {
             try request("enable", [URLQueryItem(name: "id", value: String(id))])
-            return true
+            return "pending"
         }
     }
-    guard closed || !local.isEmpty else { return true }
+    guard closed || !local.isEmpty else { return "pending" }
+    var changedMain = false
     if (current == main || current == extra),
        let target = local.first(where: { uuid($0) == state.string(forKey: priorKey) })
             ?? local.first(where: { CGDisplayIsBuiltin($0) != 0 }) ?? local.first {
-        try setMain(target, screens: screens)
+        changedMain = try setMain(target, screens: screens)
     }
     // SimpleDisplay changes displays asynchronously. Let each topology change settle.
     for (profile, id) in [(extraProfile, extra), (mainProfile, main)] {
@@ -209,14 +458,22 @@ func reconcile(_ remote: Bool, primary: String = primaryName,
                 rememberMode(mode, for: profile.name, state: state)
             }
             try request(action, byName(profile.name))
-            return true
+            return "pending"
         }
     }
     state.removeObject(forKey: priorKey)
     if uninstalling {
         for name in [primary, secondary] { state.removeObject(forKey: "lastMode." + name) }
     }
-    return false
+    return changedMain ? "changed" : "done"
+}
+
+@discardableResult
+func reconcile(_ remote: Bool, primary: String = primaryName,
+               secondary: String = secondaryName, state: UserDefaults = displayState,
+               uninstalling: Bool = false) throws -> Bool {
+    try reconcileStatus(remote, primary: primary, secondary: secondary,
+                        state: state, uninstalling: uninstalling) == "pending"
 }
 
 func consoleUser() throws -> Bool {
@@ -239,6 +496,7 @@ func watch() throws {
     var wasRemote = false
     var settledLocal = false
     var lastLidClosed = lidClosed()
+    var aeroGate = AeroSpaceRefreshGate()
     func schedule(_ delay: Double, force: Bool = false) {
         if force { settledLocal = false }
         pending?.cancel()
@@ -246,6 +504,7 @@ func watch() throws {
             do {
                 guard try consoleUser() else { settledLocal = false; return }
                 let remote = try connected()
+                aeroGate.observe(remote: remote)
                 let closed = lidClosed()
                 if closed != lastLidClosed {
                     lastLidClosed = closed
@@ -265,13 +524,20 @@ func watch() throws {
                 // After a screen lock moves the session off the console, this process stops
                 // receiving display changes and its display list goes stale, so each pass runs
                 // in a fresh process.
-                if try run(CommandLine.arguments[0], ["reconcile", remote ? "remote" : "local"]) == "pending" {
+                let outcome = try run(CommandLine.arguments[0], ["reconcile", remote ? "remote" : "local"])
+                if outcome == "pending" {
+                    _ = aeroGate.shouldRefresh(outcome: outcome)
                     settledLocal = false
                     schedule(2)
-                } else if !remote {
-                    wasRemote = false
-                    releaseAt = nil
-                    settledLocal = true
+                } else {
+                    if aeroGate.shouldRefresh(outcome: outcome) {
+                        _ = try? run(CommandLine.arguments[0], ["restart-aerospace"])
+                    }
+                    if !remote {
+                        wasRemote = false
+                        releaseAt = nil
+                        settledLocal = true
+                    }
                 }
             } catch {
                 settledLocal = false
@@ -315,7 +581,9 @@ do {
     switch Array(CommandLine.arguments.dropFirst()) {
     case []: try watch()
     case ["reconcile", "remote"], ["reconcile", "local"]:
-        print(try reconcile(CommandLine.arguments[2] == "remote") ? "pending" : "done")
+        print(try reconcileStatus(CommandLine.arguments[2] == "remote"))
+    case ["restart-aerospace"]:
+        restartAeroSpace()
     case ["toggle-secondary"]:
         if try consoleUser() { try toggleSecondary(secondaryName, session: connected) }
     case ["cleanup"]:

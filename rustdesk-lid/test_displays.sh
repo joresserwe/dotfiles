@@ -45,6 +45,86 @@ case "check":
         let again = try reconcile(true, state: prefs)
         precondition(!again)
     }
+
+    var gate = AeroSpaceRefreshGate()
+    gate.observe(remote: false)
+    precondition(!gate.shouldRefresh(outcome: "done"))
+    gate.observe(remote: true)
+    precondition(!gate.shouldRefresh(outcome: "pending"))
+    gate.observe(remote: true)
+    precondition(gate.shouldRefresh(outcome: "done"))
+    gate.observe(remote: true)
+    precondition(!gate.shouldRefresh(outcome: "done"))
+    gate.observe(remote: false)
+    gate.observe(remote: true)
+    precondition(gate.shouldRefresh(outcome: "done"))
+    gate.observe(remote: false)
+    precondition(!gate.shouldRefresh(outcome: "pending"))
+    gate.observe(remote: false)
+    precondition(gate.shouldRefresh(outcome: "done"))
+    gate.observe(remote: false)
+    precondition(gate.shouldRefresh(outcome: "changed"))
+    gate.observe(remote: false)
+    precondition(!gate.shouldRefresh(outcome: "done"))
+
+    let rawSnapshot = """
+    1|false
+    3|true
+    5|false
+    \(snapshotSeparator)
+    202
+    \(snapshotSeparator)
+    101|1|h_tiles
+    202|3|h_accordion
+    303|3|floating
+    404|5|v_tiles
+    999|2|h_tiles
+    """
+    let parsed = parseAeroSpaceSnapshot(rawSnapshot)!
+    precondition(parsed.visibleWorkspaces == ["1", "3", "5"])
+    precondition(parsed.focusedWorkspace == "3")
+    precondition(parsed.focusedWindow == "202")
+    precondition(parsed.windows.count == 5)
+
+    let afterRestart = """
+    101|1|h_tiles
+    202|1|h_tiles
+    303|1|h_tiles
+    404|1|floating
+    """
+    let commands = restoreAeroSpaceCommands(from: parsed, current: afterRestart)
+    precondition(commands == [
+        "move-node-to-workspace --window-id 202 -- '3'",
+        "move-node-to-workspace --window-id 303 -- '3'",
+        "move-node-to-workspace --window-id 404 -- '5'",
+        "layout --window-id 303 floating",
+        "layout --window-id 404 tiling",
+        "layout --window-id 202 h_accordion",
+        "layout --window-id 404 v_tiles",
+        "workspace -- '1'",
+        "workspace -- '5'",
+        "workspace -- '3'",
+        "focus --window-id 202",
+    ])
+
+    let emptyFocusSnapshot = parseAeroSpaceSnapshot("2|true\n\(snapshotSeparator)\nNONE\n\(snapshotSeparator)\n")!
+    precondition(emptyFocusSnapshot.focusedWindow == nil)
+    precondition(restoreAeroSpaceCommands(from: emptyFocusSnapshot, current: "") == ["workspace -- '2'"])
+
+    let launchctlSample = """
+    gui/501/com.dotfiles.aerospace = {
+    \tstate = running
+    \tpid = 48797
+    \t\tpid = 99999
+    }
+    """
+    precondition(parseLaunchctlPID(launchctlSample) == 48797)
+    precondition(parseLaunchctlPID("\tstate = waiting\n") == nil)
+    precondition(parsePIDList("48762\n48797\n") == [48762, 48797])
+    precondition(strayAeroSpacePIDs(running: [48762, 48797], managedPID: 48797) == [48762])
+    precondition(strayAeroSpacePIDs(running: [48797], managedPID: 48797).isEmpty)
+    precondition(strayAeroSpacePIDs(running: [48762], managedPID: nil) == [48762])
+
     print("Active display identities and unchanged connected layout verified.")
 case "toggle": try toggleSecondary(b, session: { true })
 case "connected", "disconnected":
