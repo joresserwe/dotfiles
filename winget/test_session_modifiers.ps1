@@ -10,6 +10,7 @@ function Get-WinkeyCode([string]$pattern) {
 
 $handlers = Get-WinkeyCode '^#HotIf [^\r\n]+\r?\n~\*LCtrl::.*?(?=^SessionModifierDown\()'
 $helpers = @(
+  Get-WinkeyCode '^RemoteInputActive\(\) => [^\r\n]+'
   Get-WinkeyCode '^TrackedF13\(\) =>.*?^StaleExpired\(.*?^\}'
   Get-WinkeyCode '^ResolveRustDeskSession\(hwnd\) \{.*?^CheckMacRustDesk\(.*?^\}'
   Get-WinkeyCode '^AsyncKeyDown\(vk\) => [^\r\n]+'
@@ -23,11 +24,13 @@ $test = @'
 #SingleInstance Off
 OnError((err, *) => (FileAppend(err.Message "`n", "**"), ExitApp(1)))
 isRemoteSession := false
+isRustDeskInbound := false
 sessForward := false
 hyper := {held: false, mac: false, stale: false}
 macMods := {optionHeld: false, optionStale: false, commandHeld: false, commandStale: false, lAltCarryover: false}
-sessionMods := {ctrlHeld: false, shiftHeld: false, vmWinHeld: false, f13Held: false, f13Stale: false, lastFocusTick: 0, rehookTick: 0}
+sessionMods := {ctrlHeld: false, shiftHeld: false, vmWinCtrl: 0, f13Held: false, f13Stale: false, lastFocusTick: 0, rehookTick: 0}
 DbgLog(*) => 0
+ReleaseTilonWin(*) => 0
 DetectHiddenWindows(true)
 Critical("Off")
 
