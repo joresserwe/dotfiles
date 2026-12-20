@@ -773,9 +773,9 @@ const SessionStrip = React.memo(function SessionStrip() {
   );
 });
 
-const CAT_MIN_FPS = 4;
-const CAT_MAX_FPS = SOFT_RENDER ? 6 : 15;
-const INTERVAL_MIN = 67;
+const CAT_MIN_FPS = 3;
+const CAT_MAX_FPS = SOFT_RENDER ? 5 : 10;
+const INTERVAL_MIN = 100;
 const CAT_HUE_DEG_PER_MS = 0.12;
 
 const RUNNER_KEY = 'mac-bar.runner';
@@ -1521,11 +1521,13 @@ function App() {
     setOut(providers.outputMap);
     if (!SOFT_RENDER) {
       let raf = 0;
+      let statsTimer = 0;
       let titleTimer = 0;
       let committed = providers.outputMap;
       let committedKey = glazeStructureKey(committed.glazewm);
       const flush = () => {
         if (raf) { cancelAnimationFrame(raf); raf = 0; }
+        if (statsTimer) { clearTimeout(statsTimer); statsTimer = 0; }
         if (titleTimer) { clearTimeout(titleTimer); titleTimer = 0; }
         committed = providers.outputMap;
         committedKey = glazeStructureKey(committed.glazewm);
@@ -1534,9 +1536,6 @@ function App() {
       const unsub = providers.onOutput(() => {
         const next = providers.outputMap;
         const immediate = !committed
-          || next.network !== committed.network
-          || next.cpu !== committed.cpu
-          || next.memory !== committed.memory
           || next.battery !== committed.battery
           || next.media !== committed.media
           || next.audio !== committed.audio
@@ -1544,14 +1543,24 @@ function App() {
           || next.date !== committed.date
           || glazeStructureKey(next.glazewm) !== committedKey;
         if (immediate) {
+          if (statsTimer) { clearTimeout(statsTimer); statsTimer = 0; }
           if (titleTimer) { clearTimeout(titleTimer); titleTimer = 0; }
           if (!raf) raf = requestAnimationFrame(flush);
-        } else if (!raf && !titleTimer) {
+          return;
+        }
+        const statsChanged = next.network !== committed.network
+          || next.cpu !== committed.cpu
+          || next.memory !== committed.memory;
+        if (statsChanged) {
+          if (titleTimer) { clearTimeout(titleTimer); titleTimer = 0; }
+          if (!raf && !statsTimer) statsTimer = setTimeout(flush, 120);
+        } else if (!raf && !statsTimer && !titleTimer) {
           titleTimer = setTimeout(flush, 250);
         }
       });
       return () => {
         if (raf) cancelAnimationFrame(raf);
+        if (statsTimer) clearTimeout(statsTimer);
         if (titleTimer) clearTimeout(titleTimer);
         if (typeof unsub === 'function') unsub();
       };

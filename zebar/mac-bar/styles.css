@@ -454,7 +454,7 @@ i {
   transform-origin: bottom;
   background: var(--tint-media);
   border-radius: 1px;
-  animation: viz-bounce 1s ease-in-out infinite;
+  animation: viz-bounce 1s steps(4, end) infinite;
 }
 .viz span:nth-child(1) { transform: scaleY(0.4); }
 .viz span:nth-child(2) { transform: scaleY(0.8); animation-delay: -0.25s; }
