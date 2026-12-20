@@ -302,11 +302,11 @@
         "CloseWindowAfterOpeningServiceLink": false,
         "SelectedServiceLink": 0,
         "WindowState": {
-          "Location": "0, 0",
-          "Size": "0, 0",
+          "Location": "807, 364",
+          "Size": "1100, 680",
           "IsMaximized": false
         },
-        "ResultPanelWidth": 0.0
+        "ResultPanelWidth": 420.0
       }
     },
     "UseDefaultUploadSettings": true,
