@@ -7,6 +7,12 @@
 - Mirror shared default-rule changes into `codex/AGENTS.md` and `antigravity/AGENTS.md`, preserving their meaning. Read the counterparts first and resolve conflicting shared instructions together. Keep Claude-specific tools, plugins, permissions, and model settings separate.
 - Use the shared `shared-skills` skill for this work. Verify repository and global skill links across all three tools, and report any synchronization that could not be completed. Keep downloaded plugins and `skills/synced/` out of the shared sources.
 
+## Mac ↔ Windows file transfer — OneDrive `이동용` folder
+
+- "맥에서 보낸 거 받아와", "윈도우에서 보낸 거 받아와", "맥으로 보내" and similar refer to the `이동용` folder at the OneDrive root: `/mnt/d/OneDrive/이동용` in WSL, `D:\OneDrive\이동용` in Windows. On macOS, look under `~/Library/CloudStorage/OneDrive*/` or `~/OneDrive*/`.
+- Read `01_README.txt` there first and follow it; it is the source of truth for file names, `00_INDEX.csv`, and the send/receive steps. Receive by copying out of the folder and extracting elsewhere, then fill in 받은시각. Never delete anything there without asking.
+- If the folder or an expected file is missing on Windows, OneDrive may have stopped picking up cloud changes while its diagnostics still show no errors or pending work. Restart it (`OneDrive.exe /shutdown`, then `OneDrive.exe /background`), wait about 30 seconds, and look again.
+
 ## Comments — mechanical procedure, no judgment calls
 
 Run this checklist on EVERY comment line you are about to add (or modify), one comment at a time, before finishing the edit. Rules are checked in order; the FIRST rule that matches decides. Do not weigh trade-offs, do not reason about whether this case is special — if a rule matches, apply it. This applies everywhere comments can appear: source files, configs, scripts, and code blocks inside plan/spec documents (those get copied verbatim later, so they must pass the same checklist when written).

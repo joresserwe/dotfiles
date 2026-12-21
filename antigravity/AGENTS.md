@@ -9,6 +9,12 @@
 - 공통 기본 규칙을 바꾸면 `claude/CLAUDE.md`와 `codex/AGENTS.md`에도 같은 의미로 반영한다. 상대 파일을 먼저 읽고 공통 지침의 충돌을 함께 해소한다. Antigravity 전용 도구·플러그인·권한·모델 설정은 분리한다.
 - 이 작업에는 공통 `shared-skills` 스킬을 적용한다. 저장소·전역 스킬 링크를 검증하고 완료하지 못한 동기화는 보고한다. 다운로드된 플러그인과 `skills/synced/`는 공통 원본에 포함하지 않는다.
 
+## 맥 ↔ 윈도우 파일 이동 — OneDrive `이동용` 폴더
+
+- "맥에서 보낸 거 받아와", "윈도우에서 보낸 거 받아와", "맥으로 보내" 같은 요청은 OneDrive 최상위의 `이동용` 폴더를 뜻한다. WSL은 `/mnt/d/OneDrive/이동용`, Windows는 `D:\OneDrive\이동용`이다. macOS에서는 `~/Library/CloudStorage/OneDrive*/` 또는 `~/OneDrive*/` 아래에서 찾는다.
+- 먼저 그 폴더의 `01_README.txt`를 읽고 따른다. 파일명, `00_INDEX.csv`, 보내기·받기 절차의 원본은 이 파일이다. 받을 때는 폴더 밖으로 복사해 풀고 받은시각을 채운다. 사용자 확인 없이 그 안의 파일을 지우지 않는다.
+- Windows에서 폴더나 기대한 파일이 없으면, OneDrive 진단에 오류나 대기 작업이 없어도 클라우드 변경을 못 받고 있을 수 있다. `OneDrive.exe /shutdown` 후 `OneDrive.exe /background`로 재시작하고 30초쯤 기다려 다시 확인한다.
+
 ## 토큰과 탐색
 
 - 검색은 우선 `rg`로 하고, 관련 파일만 필요한 만큼 읽는다.
