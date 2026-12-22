@@ -30,18 +30,23 @@ class SessionWorkspaces(unittest.TestCase):
                 continue
             self.assertIn({"type": "frontmost_application_if",
                            "bundle_identifiers": [r"^com\.carriez\.rustdesk$"]}, m["conditions"])
-            self.assertEqual({c["name"]: c["value"] for c in m["conditions"] if c["type"] == "variable_if"},
-                             {"rustdesk_grab": 1, "rustdesk_option": 1, "rustdesk_picking": 0, "rustdesk_hyper": 0})
+            variables = {(c["type"], c["name"]): c["value"] for c in m["conditions"] if "name" in c}
+            idle = {("variable_if", "rustdesk_picking"): 0, ("variable_if", "rustdesk_hyper"): 0}
+            grabbed = ("variable_if", "rustdesk_grab") in variables
+            self.assertEqual(variables, idle | (
+                {("variable_if", "rustdesk_grab"): 1, ("variable_if", "rustdesk_option"): 1} if grabbed
+                else {("variable_unless", "rustdesk_grab"): 1}))
             mods = m["from"]["modifiers"]
             self.assertFalse(mods.get("optional"))
-            chord = m["from"]["key_code"], frozenset(mods["mandatory"])
+            chord = grabbed, m["from"]["key_code"], frozenset(mods["mandatory"])
             self.assertNotIn(chord, actual)
             actual[chord] = commands
         expected = {}
-        for key in "hjklnp1234567890":
-            action = "focus-" if key in "hjkl" else "workspace-"
-            expected[key, frozenset(["control"])] = [CHANNEL + action + key]
-            expected[key, frozenset(["control", "shift"])] = [CHANNEL + "move-" + key]
+        for grabbed, held in (True, {"control"}), (False, {"control", "option"}):
+            for key in "hjklnp1234567890":
+                action = "focus-" if key in "hjkl" else "workspace-"
+                expected[grabbed, key, frozenset(held)] = [CHANNEL + action + key]
+                expected[grabbed, key, frozenset(held | {"shift"})] = [CHANNEL + "move-" + key]
         self.assertEqual(actual, expected)
 
 
