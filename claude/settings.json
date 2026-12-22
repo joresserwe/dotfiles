@@ -154,8 +154,8 @@
           {
             "type": "command",
             "command": "python3 \"${DOTFILES_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles}/bin/agent-mail\" hook claude",
-            "asyncRewake": true,
-            "timeout": 86400
+            "timeout": 86400,
+            "asyncRewake": true
           }
         ]
       }
@@ -228,7 +228,7 @@
   "prefersReducedMotion": false,
   "skipDangerousModePermissionPrompt": true,
   "skipWorkflowUsageWarning": true,
-  "crossSessionInbound": "accept",
   "theme": "dark",
-  "switchModelsOnFlag": false
+  "switchModelsOnFlag": false,
+  "crossSessionInbound": "accept"
 }
