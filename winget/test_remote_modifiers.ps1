@@ -33,6 +33,9 @@ RecoverStuckModifiers()
 if sent.Length != 0
     throw Error("Inbound RustDesk must skip stuck-key releases, got " sent.Length)
 
+if KeyboardInputMissed(0, 60000, 60000)
+    throw Error("Injected RustDesk input must not count as missed keyboard input")
+
 isRemoteSession := true, isRustDeskInbound := false
 ReleaseStuckLAlt()
 ReleaseStuckF13()
@@ -41,6 +44,12 @@ if sent.Length != 0
     throw Error("RDP/Tilon remote session must skip stuck-key releases, got " sent.Length)
 
 isRemoteSession := false, isRustDeskInbound := false
+if !KeyboardInputMissed(0, 5000, 5000)
+    throw Error("Missed local keyboard input not detected")
+if KeyboardInputMissed(0, 5000, 0)
+    throw Error("Mouse movement counted as missed keyboard input")
+if KeyboardInputMissed(100, 120, 5000)
+    throw Error("Seen keyboard input counted as missed")
 RecoverStuckModifiers()
 if sent.Length != 2 || sent[1] != "{Blind}{F13 up}" || sent[2] != "{Blind}{LAlt up}"
     throw Error("Local stuck-key recovery broken: len=" sent.Length)
@@ -50,7 +59,7 @@ ExitApp(0)
 
 $code = @(
     $setup
-    foreach ($name in 'RemoteInputActive','StaleExpired','ModifierDown','ReleaseStuckF13','ReleaseStuckLAlt','RecoverStuckModifiers') {
+    foreach ($name in 'RemoteInputActive','KeyboardInputMissed','StaleExpired','ModifierDown','ReleaseStuckF13','ReleaseStuckLAlt','RecoverStuckModifiers') {
         $function = [regex]::Match($source, "(?ms)^${name}\([^\r\n]*?\) (?:=> [^\r\n]*|\{.*?^\})")
         if (!$function.Success) { throw "Missing function $name" }
         $function.Value

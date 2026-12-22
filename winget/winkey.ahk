@@ -1447,19 +1447,29 @@ SessionActive() => fgIsSession
 ; (observed: lastHotkey froze while F13+Tab was pressed inside Tilon; injected
 ; keys still got through). Keyboard input the system saw but this hook did not
 ; means we were bumped; the idle-time re-install keeps the bump window short.
+KeyboardInputMissed(idleMs, keyboardIdleMs, mouseIdleMs) {
+    return !RemoteInputActive() && idleMs <= 1000
+        && keyboardIdleMs - idleMs >= 150 && mouseIdleMs - idleMs >= 150
+}
+
 RehookUnderSession() {
-    static last := 0
+    static last := 0, lastMouse := 0, lastPos := ""
     if !fgIsSession
         return
+    pt := Buffer(8, 0)
+    DllCall("GetCursorPos", "Ptr", pt)
+    pos := NumGet(pt, 0, "Int64")
+    if pos != lastPos || AsyncKeyDown(0x01) || AsyncKeyDown(0x02) || AsyncKeyDown(0x04)
+        lastPos := pos, lastMouse := A_TickCount
     ; Reinstalling mid-press can swallow Win taps and Ctrl+F13 chords.
     if sessionMods.vmWinCtrl || (!hyper.held && AsyncKeyDown(0x7C))
         return
-    missed := A_TimeIdle <= 1000 && A_TimeIdleKeyboard - A_TimeIdle >= 150
+    missed := KeyboardInputMissed(A_TimeIdle, A_TimeIdleKeyboard, A_TickCount - lastMouse)
     if hyper.held && (sessPicking || !missed)
         return
     if !missed && ModifierHeld()
         return
-    if missed ? A_TickCount - last < 300 : A_TickCount - last < 1000 || A_TimeIdleKeyboard < 400
+    if missed ? A_TickCount - last < 300 : A_TickCount - last < 1000 || (RemoteInputActive() ? A_TimeIdle : A_TimeIdleKeyboard) < 400
         return
     last := A_TickCount
     if missed
