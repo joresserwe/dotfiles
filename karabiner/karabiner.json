@@ -2687,6 +2687,29 @@
                                 "type": "basic"
                             }
                         ]
+                    },
+                    {
+                        "description": "Restart AeroSpace and borders with Hyper+C",
+                        "manipulators": [
+                            {
+                                "from": {
+                                    "key_code": "c",
+                                    "modifiers": {
+                                        "mandatory": [
+                                            "control",
+                                            "option",
+                                            "command"
+                                        ]
+                                    }
+                                },
+                                "to": [
+                                    {
+                                        "shell_command": "/usr/bin/pkill -x borders; \"$HOME/.local/bin/rustdesk-displays\" restart-aerospace"
+                                    }
+                                ],
+                                "type": "basic"
+                            }
+                        ]
                     }
                 ]
             },
