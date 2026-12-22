@@ -18,9 +18,15 @@ class SessionWorkspaces(unittest.TestCase):
     def test_option_tracks_remote_f13(self):
         option, = (m for m in MANIPULATORS if m["from"].get("key_code") == "left_option"
                    and {"key_code": "f13"} in outputs(m))
-        self.assertIn({"set_variable": {"name": "rustdesk_option", "value": 1, "key_up_value": 0}},
-                      outputs(option))
+        self.assertEqual(outputs(option), [{"set_variable": {"name": "rustdesk_option", "value": 1}},
+                                           {"key_code": "f13"}])
+        self.assertEqual(option["to_after_key_up"], [{"set_variable": {"name": "rustdesk_option", "value": 0}}])
         self.assertEqual(option["from"]["modifiers"], {"optional": ["any"]})
+
+    def test_key_up_values_are_held(self):
+        for m in MANIPULATORS:
+            for event in outputs(m)[:-1]:
+                self.assertNotIn("key_up_value", event.get("set_variable", {}))
 
     def test_workspace_bindings(self):
         actual = {}
