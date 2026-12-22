@@ -14,6 +14,8 @@ persistent-workspaces = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"
 
 # Mouse
 on-focused-monitor-changed = ['move-mouse monitor-lazy-center']
+# RustDesk takes the keyboard only while the pointer is over the remote screen.
+on-focus-changed = ['''exec-and-forget case "$(aerospace list-windows --focused --format '%{app-bundle-id}|%{window-title}')" in "com.carriez.rustdesk|"*" - Remote Desktop"*) exec aerospace move-mouse window-lazy-center ;; esac''']
 
 # Gaps (yabai: top/bottom 8, left/right 8, window_gap 10)
 [gaps]
