@@ -9,26 +9,77 @@ greeting.
 
 import asyncio
 import ipaddress
+import os
 import signal
+import socket
 import struct
 import sys
 from urllib.parse import urlsplit
 
 
-UPSTREAM_HOST = sys.argv[1] if len(sys.argv) > 1 else "172.20.10.1"
-UPSTREAM_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 10808
-LISTEN_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 10818
+FOLLOW = sys.argv[1:2] == ["--follow"]
+if FOLLOW:
+    STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    STATE_FILE = os.path.join(STATE_HOME, "dotfiles", "tether-proxy")
+    LISTEN_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 10819
+else:
+    UPSTREAM_HOST = sys.argv[1] if len(sys.argv) > 1 else "172.20.10.1"
+    UPSTREAM_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 10808
+    LISTEN_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 10818
+
+routed = set()
+
+
+def upstream():
+    if not FOLLOW:
+        return UPSTREAM_HOST, UPSTREAM_PORT
+    try:
+        with open(STATE_FILE) as state:
+            host, port, _ = state.read().split()
+        return host, int(port)
+    except (OSError, ValueError):
+        return None
+
+
+def local_address():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))
+            return probe.getsockname()[0]
+        except OSError:
+            return None
+
+
+async def drop_stale_connections():
+    endpoint, address = upstream(), local_address()
+    while True:
+        await asyncio.sleep(1)
+        new_endpoint, new_address = upstream(), local_address() or address
+        if (new_endpoint, new_address) != (endpoint, address):
+            endpoint, address = new_endpoint, new_address
+            for writer in list(routed):
+                writer.transport.abort()
+
+
+def is_loopback(host: str):
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
 
 
 async def open_upstream_socks5():
     last_err = None
     delays = (0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0)
     for attempt in range(len(delays) + 1):
+        endpoint = upstream()
+        if endpoint is None:
+            return None
         writer = None
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(UPSTREAM_HOST, UPSTREAM_PORT),
-                timeout=5,
+                asyncio.open_connection(*endpoint),
+                timeout=3 if FOLLOW else 5,
             )
             writer.write(b"\x05\x01\x00")
             await writer.drain()
@@ -50,7 +101,12 @@ async def open_upstream_socks5():
 
 
 async def upstream_connect(host: str, port: int):
-    reader, writer = await open_upstream_socks5()
+    proxied = None if FOLLOW and is_loopback(host) else await open_upstream_socks5()
+    if proxied is None:
+        return await asyncio.wait_for(
+            asyncio.open_connection(host, port, happy_eyeballs_delay=0.25), timeout=15
+        )
+    reader, writer = proxied
     try:
         try:
             ip = ipaddress.ip_address(host)
@@ -144,12 +200,20 @@ async def handle_http(first: bytes, c_r: asyncio.StreamReader, c_w: asyncio.Stre
     method, target, version = parts
     if method.upper() == "CONNECT":
         host, port = parse_host_port(target, 443)
-        u_r, u_w = await upstream_connect(host, port)
+        try:
+            u_r, u_w = await upstream_connect(host, port)
+        except Exception:
+            c_w.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            await c_w.drain()
+            return
+        if FOLLOW and not is_loopback(host):
+            routed.add(u_w)
         try:
             c_w.write(f"{version} 200 Connection Established\r\n\r\n".encode("latin-1"))
             await c_w.drain()
             await relay(c_r, c_w, u_r, u_w)
         finally:
+            routed.discard(u_w)
             u_w.close()
     else:
         parsed = urlsplit(target)
@@ -182,7 +246,7 @@ async def handle_http(first: bytes, c_r: asyncio.StreamReader, c_w: asyncio.Stre
 async def handle_client(c_r: asyncio.StreamReader, c_w: asyncio.StreamWriter):
     try:
         first = await asyncio.wait_for(c_r.readexactly(1), timeout=10)
-        if first == b"\x05":
+        if first == b"\x05" and not FOLLOW:
             await handle_socks5(c_r, c_w)
         else:
             await handle_http(first, c_r, c_w)
@@ -198,12 +262,15 @@ async def handle_client(c_r: asyncio.StreamReader, c_w: asyncio.StreamWriter):
 
 async def main():
     server = await asyncio.start_server(handle_client, "127.0.0.1", LISTEN_PORT)
+    watcher = asyncio.create_task(drop_stale_connections()) if FOLLOW else None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
     await stop.wait()
     server.close()
+    if watcher:
+        watcher.cancel()
     for task in asyncio.all_tasks():
         if task is not asyncio.current_task():
             task.cancel()

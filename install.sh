@@ -588,16 +588,17 @@ create_link "$DOTFILES_PATH/bin/playwright-cli" "$HOME/.local/bin/playwright-cli
 create_link "$DOTFILES_PATH/bin/defaults-diff" "$HOME/.local/bin/defaults-diff"
 create_link "$DOTFILES_PATH/bin/tether-proxy" "$HOME/.local/bin/tether-proxy"
 create_link "$DOTFILES_PATH/bin/tether-proxy-bridge" "$HOME/.local/bin/tether-proxy-bridge"
-tether_label=com.dotfiles.tether-proxy
-tether_plist="$HOME/Library/LaunchAgents/$tether_label.plist"
-if ! cmp -s "$DOTFILES_PATH/tether-proxy/$tether_label.plist" "$tether_plist"; then
-	launchctl bootout "gui/$(id -u)/$tether_label" 2>/dev/null || true
-	install -m 644 "$DOTFILES_PATH/tether-proxy/$tether_label.plist" "$tether_plist"
-fi
-if ! launchctl print "gui/$(id -u)/$tether_label" >/dev/null 2>&1; then
-	launchctl bootstrap "gui/$(id -u)" "$tether_plist" \
-		|| log_manual "tether-proxy: agent failed to load — re-run this script"
-fi
+for tether_label in com.dotfiles.tether-proxy com.dotfiles.tether-proxy-router; do
+	tether_plist="$HOME/Library/LaunchAgents/$tether_label.plist"
+	if ! cmp -s "$DOTFILES_PATH/tether-proxy/$tether_label.plist" "$tether_plist"; then
+		launchctl bootout "gui/$(id -u)/$tether_label" 2>/dev/null || true
+		install -m 644 "$DOTFILES_PATH/tether-proxy/$tether_label.plist" "$tether_plist"
+	fi
+	if ! launchctl print "gui/$(id -u)/$tether_label" >/dev/null 2>&1; then
+		launchctl bootstrap "gui/$(id -u)" "$tether_plist" \
+			|| log_manual "$tether_label: agent failed to load — re-run this script"
+	fi
+done
 if [ -x /Applications/RustDesk.app/Contents/MacOS/RustDesk ]; then
 	sh "$DOTFILES_PATH/tether-proxy/setup-rustdesk.sh" install \
 		|| log_manual "RustDesk tether proxy: run sh \"$DOTFILES_PATH/tether-proxy/setup-rustdesk.sh\" install"

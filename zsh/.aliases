@@ -145,7 +145,18 @@ _hangul_pty_run() {
 }
 
 if whence -p claude >/dev/null 2>&1; then
-  claude() { _hangul_pty_run claude "$@"; }
+  claude() {
+    local router="${TETHER_PROXY_ROUTER_PORT:-10819}"
+    if [[ $OSTYPE == darwin* && ( -n "${_TETHER_PROXY_ACTIVE:-}" || -z "${HTTPS_PROXY:-}${https_proxy:-}" ) ]] \
+      && /usr/bin/nc -z -G 1 127.0.0.1 "$router" >/dev/null 2>&1; then
+      if [[ -n "${_TETHER_PROXY_ACTIVE:-}" ]]; then
+        local HTTP_PROXY http_proxy ALL_PROXY all_proxy _TETHER_PROXY_ACTIVE
+        unset HTTP_PROXY http_proxy ALL_PROXY all_proxy _TETHER_PROXY_ACTIVE
+      fi
+      local -x HTTPS_PROXY="http://127.0.0.1:$router" https_proxy="http://127.0.0.1:$router"
+    fi
+    _hangul_pty_run claude "$@"
+  }
 else
   unfunction claude 2>/dev/null || true
 fi

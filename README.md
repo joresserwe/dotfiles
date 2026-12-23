@@ -84,6 +84,12 @@ The installer links the commands in `~/.local/bin` and loads `com.dotfiles.tethe
 
 An open RustDesk client can retain the previous proxy. After a change, the user agent waits for an idle background window with no active network sockets before asking it to quit and reopening it in the background. It leaves the server running. `tp status` shows when a window refresh is pending. If you close the window yourself, it stays closed.
 
+##### Claude Code across network switches
+
+A running process keeps the proxy variables it started with. On macOS the `claude` shell function therefore sets `HTTPS_PROXY` to a fixed local router, `127.0.0.1:10819`, run by the LaunchAgent `com.dotfiles.tether-proxy-router`. The router reads the `tp` state for every connection and uses the phone proxy or connects directly. When the state or the Mac's address changes, it closes the old connections so that Claude reconnects on the new network. A request in progress during a switch can be interrupted and retried.
+
+A custom `HTTPS_PROXY` is kept. If the router is not running, `claude` starts with the shell's current proxy settings. Sessions started before the router was installed need one last restart.
+
 ##### Keeping the iPhone proxy running in iSH
 
 If you use iSH with a foreground Python proxy in `~/tether.sh`, run `tp ish | pbcopy` on the Mac. Paste the copied installer into iSH once. It creates `~/tether-guard.py` without replacing an existing file or starting the proxy. Stop the original proxy with Ctrl+C before starting the guard.

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 import unittest
 
@@ -360,6 +361,116 @@ export HTTP_PROXY=http://override
 _tether_proxy_sync
 [[ $HTTPS_PROXY == http://original && $HTTP_PROXY == http://override && -z $all_proxy ]] || exit 3
 """, HTTPS_PROXY="http://original")
+
+    def free_port(self):
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            return reservation.getsockname()[1]
+
+    def start_router(self):
+        port = self.free_port()
+        router = subprocess.Popen(
+            ["/usr/bin/python3", ROOT / "bin/tether-proxy-bridge", "--follow", str(port)], env=self.env)
+        self.addCleanup(router.wait)
+        self.addCleanup(router.terminate)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), 1).close()
+                return port
+            except OSError:
+                time.sleep(0.05)
+        self.fail("router did not start")
+
+    def connect_through(self, port, target):
+        client = socket.create_connection(("127.0.0.1", port), 5)
+        self.addCleanup(client.close)
+        client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+        reply = b""
+        while not reply.endswith(b"\r\n\r\n"):
+            chunk = client.recv(1)
+            if not chunk:
+                break
+            reply += chunk
+        return client, reply.split(b"\r\n")[0]
+
+    def phone(self):
+        targets = []
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                if self.rfile.read(3) != b"\x05\x01\x00":
+                    return
+                self.wfile.write(b"\x05\x00")
+                self.rfile.read(4)
+                targets.append(self.rfile.read(self.rfile.read(1)[0]).decode())
+                self.rfile.read(2)
+                self.wfile.write(b"\x05\x00\x00\x01" + bytes(6))
+                while data := self.connection.recv(1024):
+                    self.wfile.write(b"phone:" + data)
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+
+        server = Server(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1], targets
+
+    def test_router_follows_switches_without_restarting_the_client(self):
+        phone, targets = self.phone()
+        router = self.start_router()
+        for _ in range(2):
+            self.state.write_text(f"127.0.0.1 {phone} {phone}\n")
+            client, status = self.connect_through(router, "example.invalid:443")
+            self.assertIn(b"200", status)
+            client.sendall(b"hi")
+            self.assertEqual(client.recv(100), b"phone:hi")
+            time.sleep(1.5)
+            self.state.unlink()
+            client.settimeout(5)
+            try:
+                self.assertEqual(client.recv(100), b"")
+            except ConnectionResetError:
+                pass
+            self.assertIn(b"502", self.connect_through(router, "example.invalid:443")[1])
+            time.sleep(1.5)
+        self.assertEqual(targets, ["example.invalid"] * 2)
+
+    def test_router_recovers_when_the_phone_disappears_before_the_state_updates(self):
+        router = self.start_router()
+        closed = self.free_port()
+        local = self.listen(0).getsockname()[1]
+        self.state.write_text(f"127.0.0.1 {closed} {closed}\n")
+        self.assertIn(b"200", self.connect_through(router, f"127.0.0.1:{local}")[1])
+        phone, targets = self.phone()
+        timer = threading.Timer(0.5, self.state.write_text, [f"127.0.0.1 {phone} {phone}\n"])
+        timer.start()
+        self.addCleanup(timer.join)
+        self.assertIn(b"200", self.connect_through(router, "example.invalid:443")[1])
+        self.assertEqual(targets, ["example.invalid"])
+
+    def test_claude_uses_the_router_and_leaves_the_shell_environment_alone(self):
+        self.install("claude", "#!/bin/sh\n/usr/bin/env | /usr/bin/grep -i proxy= | LC_ALL=C /usr/bin/sort\n")
+        port = str(self.listen(0).getsockname()[1])
+        script = r"""
+source "$DOTFILES_PATH/zsh/.aliases"
+before="$(/usr/bin/env | /usr/bin/grep -i proxy | /usr/bin/sort)"
+claude -p
+[[ "$(/usr/bin/env | /usr/bin/grep -i proxy | /usr/bin/sort)" == "$before" ]] || exit 1
+"""
+        expected = f"HTTPS_PROXY=http://127.0.0.1:{port}\nhttps_proxy=http://127.0.0.1:{port}\n"
+
+        def claude(**env):
+            return self.run_command("/bin/zsh", "-c", script, **env)
+
+        self.assertEqual(claude(TETHER_PROXY_ROUTER_PORT=port), expected)
+        self.assertEqual(claude(TETHER_PROXY_ROUTER_PORT=port, HTTPS_PROXY="http://custom"),
+                         "HTTPS_PROXY=http://custom\n")
+        self.state.write_text("172.20.10.1 9876 9877\n")
+        self.assertEqual(claude(TETHER_PROXY_ROUTER_PORT=port), expected)
+        fallback = claude(TETHER_PROXY_ROUTER_PORT=str(self.free_port()))
+        self.assertIn("HTTPS_PROXY=http://172.20.10.1:9877", fallback)
 
     def test_macos_codex_install(self):
         config = self.home / ".local/share/codex/config.toml"
