@@ -56,40 +56,29 @@ private func notesImage(_ item: NSPasteboardItem) -> Data? {
 }
 
 // Universal Clipboard may only offer a file in useractivityd's protected container.
-// Limit Finder's copy to one local photo in its UUID directory, never an arbitrary URL.
-private func copySharedPhoto(_ url: URL) -> Data? {
-    let fm = FileManager.default
-    let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(
-        "Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/items")
+// Reading it from a process started by kitty fails with "Operation not permitted".
+private let photoPort = "com.dotfiles.rustdesk-clipboard.photo" as CFString
+private let sharedItems = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+    "Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/items")
+
+func sharedPhoto(_ path: String, root: URL = sharedItems) -> Data? {
+    let url = URL(fileURLWithPath: path)
     let folder = url.deletingLastPathComponent()
     guard UUID(uuidString: folder.lastPathComponent) != nil,
           folder.deletingLastPathComponent().path == root.path,
-          url.resolvingSymlinksInPath().path == url.path else { return nil }
+          url.resolvingSymlinksInPath().path == url.path,
+          UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true,
+          (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return nil }
+    return try? Data(contentsOf: url)
+}
 
-    let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    do {
-        try fm.createDirectory(at: tmp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: tmp) }
-        let copy = Process()
-        copy.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        copy.arguments = ["-e", """
-            on run argv
-                set photo to POSIX file (item 1 of argv)
-                set dest to POSIX file (item 2 of argv)
-                with timeout of 90 seconds
-                    tell application id "com.apple.finder" to duplicate photo to dest
-                end timeout
-            end run
-            """, url.path, tmp.path]
-        copy.standardOutput = FileHandle.nullDevice
-        copy.standardError = FileHandle.nullDevice
-        try copy.run()
-        copy.waitUntilExit()
-        guard copy.terminationStatus == 0 else { return nil }
-        return try Data(contentsOf: tmp.appendingPathComponent(url.lastPathComponent))
-    } catch {
-        return nil
-    }
+private func requestSharedPhoto(_ url: URL) -> Data? {
+    guard let port = CFMessagePortCreateRemote(nil, photoPort) else { return nil }
+    var reply: Unmanaged<CFData>?
+    guard CFMessagePortSendRequest(port, 0, Data(url.path.utf8) as CFData, 1, 30,
+                                   CFRunLoopMode.defaultMode.rawValue, &reply) == kCFMessagePortSuccess,
+          let data = reply?.takeRetainedValue() as Data?, !data.isEmpty else { return nil }
+    return data
 }
 
 private func phoneImage(_ pasteboard: NSPasteboard) -> Data? {
@@ -100,7 +89,7 @@ private func phoneImage(_ pasteboard: NSPasteboard) -> Data? {
           info.isRegularFile == true, info.isSymbolicLink == false, info.isAliasFile == false else { return nil }
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-    return (try? Data(contentsOf: url)) ?? copySharedPhoto(url)
+    return (try? Data(contentsOf: url)) ?? requestSharedPhoto(url)
 }
 
 private func imageSize(_ source: CGImageSource) -> (width: Int, height: Int)? {
@@ -374,7 +363,18 @@ let observers = [
 
 updateTimer(immediatePoll: true)
 
-withExtendedLifetime((timer, observers)) {
+let photoServer = CFMessagePortCreateLocal(nil, photoPort, { _, _, request, _ in
+    guard let request, let path = String(data: request as Data, encoding: .utf8),
+          let photo = sharedPhoto(path) else { return nil }
+    return Unmanaged.passRetained(photo as CFData)
+}, nil, nil)
+if let photoServer {
+    CFRunLoopAddSource(CFRunLoopGetMain(), CFMessagePortCreateRunLoopSource(nil, photoServer, 0), .commonModes)
+} else {
+    fputs("rustdesk-clipboard: photo port unavailable\n", stderr)
+}
+
+withExtendedLifetime((timer, observers, photoServer)) {
     RunLoop.main.run()
 }
 #endif

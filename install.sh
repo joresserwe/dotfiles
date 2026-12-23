@@ -556,6 +556,7 @@ if [ ! -x "$HOME/.local/bin/rustdesk-clipboard" ] \
 	/usr/bin/swiftc -O "$DOTFILES_PATH/rustdesk-clipboard/clipboard.swift" -o "$HOME/.local/bin/rustdesk-clipboard.tmp" || exit 1
 	mv -f "$HOME/.local/bin/rustdesk-clipboard.tmp" "$HOME/.local/bin/rustdesk-clipboard"
 	rd_clip_rebuilt=1
+	add_manual "rustdesk-clipboard: to paste iPhone photos, remove any old rustdesk-clipboard entry in System Settings > Privacy & Security > Full Disk Access, add $HOME/.local/bin/rustdesk-clipboard, then run: launchctl kickstart -k gui/$(id -u)/com.dotfiles.rustdesk-clipboard"
 fi
 rd_clip_label=com.dotfiles.rustdesk-clipboard
 rd_clip_plist="$HOME/Library/LaunchAgents/$rd_clip_label.plist"

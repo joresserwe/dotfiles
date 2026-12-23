@@ -215,6 +215,26 @@ try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: phot
 skipPaste([(.fileURL, Data(symlink.absoluteString.utf8)), photo[1], photo[2]])
 try FileManager.default.removeItem(at: photoURL)
 skipPaste(photo)
+let sharedRoot = photoURL.deletingLastPathComponent().appendingPathComponent("items")
+func seedShared(_ folder: String, _ name: String) throws -> String {
+    let folder = sharedRoot.appendingPathComponent(folder)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let file = folder.appendingPathComponent(name)
+    try (jpeg as Data).write(to: file)
+    return file.path
+}
+let uuid = UUID().uuidString
+let shared = try seedShared(uuid, "사진 1.jpeg")
+check(sharedPhoto(shared, root: sharedRoot) == jpeg as Data, "shared photo not served")
+check(sharedPhoto(shared) == nil, "served a photo outside the shared container")
+let misplaced = try seedShared("other", "a.jpeg")
+let nonImage = try seedShared(uuid, "a.txt")
+check(sharedPhoto(misplaced, root: sharedRoot) == nil, "served a non-UUID folder")
+check(sharedPhoto(nonImage, root: sharedRoot) == nil, "served a non-image")
+check(sharedPhoto(sharedRoot.path + "/\(uuid)/../other/a.jpeg", root: sharedRoot) == nil, "served a parent path")
+let sharedLink = sharedRoot.appendingPathComponent(uuid).appendingPathComponent("link.jpeg")
+try FileManager.default.createSymbolicLink(atPath: sharedLink.path, withDestinationPath: shared)
+check(sharedPhoto(sharedLink.path, root: sharedRoot) == nil, "served a symlink")
 print("PASS: isolated Notes RTFD and Universal Clipboard photo paste")
 
 let incoming = write([(ownerType, Data([1]))], both)
