@@ -1,6 +1,6 @@
-function startTaskHost(zebar, invoke, softRender = false) {
+function startTaskHost(zebar, invoke) {
   const SUMMARY_MS = 6000;
-  const gpuInterval = softRender ? 2000 : 1000;
+  const gpuInterval = 2000;
   const channel = new BroadcastChannel('mac-bar-task-monitor-v1');
   const client = crypto.randomUUID();
   const visible = new Map();

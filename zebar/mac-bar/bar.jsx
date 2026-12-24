@@ -1,5 +1,5 @@
 const { React, createRoot, invoke, zebar } = window.barVendor;
-const { useState, useEffect, useRef, useCallback, useMemo } = React;
+const { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } = React;
 
 // No hardware GPU (e.g. RDP/Citrix VM) → WebView2 rasterizes on CPU via
 // WARP ("Basic Render Driver") or SwiftShader; per-frame animation then
@@ -28,7 +28,7 @@ const SOFT_RENDER = (() => {
 })();
 if (SOFT_RENDER) document.documentElement.classList.add('soft-render');
 
-const statsInterval = SOFT_RENDER ? 2000 : 1000;
+const statsInterval = 2000;
 const AI_BAR_ENABLED = window.DOTFILES_AI_BAR !== false;
 const WIDGET_NAME = zebar.currentWidget().name;
 const PINNED = WIDGET_NAME === 'market' || WIDGET_NAME === 'ai';
@@ -50,6 +50,26 @@ const { AiBoundary, AiStat, AiPanel, useAiSettings, useAiUsage } = window.create
 createRoot(document.getElementById('root')).render(
   WIDGET_NAME === 'market' ? <PinnedMarket /> : WIDGET_NAME === 'ai' ? <PinnedAi /> : <App />,
 );
+
+const framePulse = (() => {
+  const waiting = new Set();
+  let fallback = 0;
+  const run = () => {
+    clearTimeout(fallback);
+    fallback = 0;
+    const due = [...waiting];
+    waiting.clear();
+    for (const fn of due) fn();
+  };
+  return {
+    run,
+    add(fn) {
+      waiting.add(fn);
+      if (!fallback) fallback = setTimeout(run, 500);
+    },
+    remove: fn => waiting.delete(fn),
+  };
+})();
 
 function networkIcon(n) {
   const t = n.defaultInterface?.type;
@@ -350,7 +370,7 @@ function sparkPoint(value, slot) {
 
 const Sparkline = React.memo(function Sparkline({ reading, color, tick }) {
   const [samples, setSamples] = useState([]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (reading.usage == null) return;
     const sampleTick = Math.floor(performance.now() / statsInterval);
     const value = reading.usage;
@@ -474,9 +494,12 @@ const outerPosTracker = (() => {
 
 function useGpu(host) {
   const [gpu, setGpu] = useState(null);
-  useEffect(() => host.subscribeGpu(usage => {
-    setGpu(prev => (usage === null ? (prev === null ? prev : null) : (prev && prev.usage === usage ? prev : { usage })));
-  }), [host]);
+  useEffect(() => {
+    let usage = null;
+    const commit = () => setGpu(prev => (usage === null ? null : prev && prev.usage === usage ? prev : { usage }));
+    const unsubscribe = host.subscribeGpu(next => { usage = next; framePulse.add(commit); });
+    return () => { unsubscribe(); framePulse.remove(commit); };
+  }, [host]);
   return gpu;
 }
 
@@ -821,11 +844,13 @@ function useRunnerFrames(id) {
   return frames;
 }
 
+const runnerHue = () => (Math.floor((performance.now() * CAT_HUE_DEG_PER_MS) / 6) * 6) % 360;
+
 function RunnerSprite({ id, frame }) {
   const runner = window.barRunners.get(id);
   const frames = useRunnerFrames(id);
   const hueStyle = runner.tint && !SOFT_RENDER
-    ? { '--cat-hue': `${(Math.floor((performance.now() * CAT_HUE_DEG_PER_MS) / 6) * 6) % 360}deg` }
+    ? { '--cat-hue': `${runnerHue()}deg` }
     : undefined;
   return <img className={runner.tint ? 'runcat' : 'runner-img'} alt=""
     style={hueStyle}
@@ -861,32 +886,83 @@ const RunnerPanel = React.memo(function RunnerPanel({ panelRef, open, left, runn
   );
 });
 
+async function loadRunnerImages(urls) {
+  return Promise.all(urls.map(async url => {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    return image;
+  }));
+}
+
+function createRunnerPainter(canvas, { images, tint }) {
+  const ctx = canvas.getContext('2d');
+  let sheet = null, scale = 0, cellW = 0, cellH = 0, frame = 0;
+  function layout() {
+    scale = window.devicePixelRatio;
+    const { naturalWidth, naturalHeight } = images[0];
+    cellH = Math.round(parseFloat(getComputedStyle(canvas).height) * scale);
+    cellW = Math.max(1, Math.round(cellH * naturalWidth / naturalHeight));
+    sheet = new OffscreenCanvas(cellW * images.length, cellH);
+    const sheetCtx = sheet.getContext('2d');
+    sheetCtx.imageSmoothingEnabled = !tint;
+    sheetCtx.imageSmoothingQuality = 'high';
+    images.forEach((image, i) => sheetCtx.drawImage(image, i * cellW, 0, cellW, cellH));
+    canvas.width = cellW;
+    canvas.height = cellH;
+  }
+  return () => {
+    if (scale !== window.devicePixelRatio) layout();
+    frame = (frame + 1) % images.length;
+    ctx.clearRect(0, 0, cellW, cellH);
+    ctx.drawImage(sheet, frame * cellW, 0, cellW, cellH, 0, 0, cellW, cellH);
+    if (tint && !SOFT_RENDER) canvas.style.setProperty('--cat-hue', `${runnerHue()}deg`);
+  };
+}
+
 const RunCat = React.memo(function RunCat({ cpuUsage, runner, triggerRef, open, onEnter, onLeave, onClick }) {
-  const [tick, setTick] = useState(0);
+  const frames = useRunnerFrames(runner);
+  const [sprite, setSprite] = useState(null);
+  const canvasRef = useRef(null);
   const frameMs = useRef(0);
   const load = Math.min(100, Math.max(0, cpuUsage ?? 0)) / 100;
   frameMs.current = Math.max(INTERVAL_MIN, 1000 / (CAT_MIN_FPS + (CAT_MAX_FPS - CAT_MIN_FPS) * load));
   useEffect(() => {
+    if (frames.length < 2) { setSprite(null); return; }
+    let alive = true;
+    const { tint } = window.barRunners.get(runner);
+    loadRunnerImages(frames).then(
+      images => { if (alive) setSprite({ images, tint }); },
+      () => { if (alive) setSprite(null); },
+    );
+    return () => { alive = false; };
+  }, [frames]);
+  useLayoutEffect(() => {
+    const paint = sprite && createRunnerPainter(canvasRef.current, sprite);
     let id = 0;
     const stop = () => { if (id) { clearTimeout(id); id = 0; } };
     const step = () => {
       id = 0;
       if (document.hidden) return;
-      setTick(t => t + 1);
+      paint?.();
+      framePulse.run();
       id = setTimeout(step, frameMs.current);
     };
     const sync = () => {
       if (document.hidden) stop();
       else if (!id) id = setTimeout(step, frameMs.current);
     };
+    paint?.();
     sync();
     document.addEventListener('visibilitychange', sync);
     return () => { stop(); document.removeEventListener('visibilitychange', sync); };
-  }, []);
+  }, [sprite]);
   return (
     <button ref={triggerRef} className="runner-trigger" aria-label="러너 바꾸기" aria-expanded={open}
       aria-controls="runner-panel" onPointerEnter={onEnter} onPointerLeave={onLeave} onClick={onClick}>
-      <RunnerSprite id={runner} frame={tick} />
+      {sprite
+        ? <canvas ref={canvasRef} className={sprite.tint ? 'runcat' : 'runner-img'} />
+        : <RunnerSprite id={runner} frame={0} />}
     </button>
   );
 });
@@ -1521,14 +1597,11 @@ function App() {
     setOut(providers.outputMap);
     if (!SOFT_RENDER) {
       let raf = 0;
-      let statsTimer = 0;
-      let titleTimer = 0;
       let committed = providers.outputMap;
       let committedKey = glazeStructureKey(committed.glazewm);
       const flush = () => {
         if (raf) { cancelAnimationFrame(raf); raf = 0; }
-        if (statsTimer) { clearTimeout(statsTimer); statsTimer = 0; }
-        if (titleTimer) { clearTimeout(titleTimer); titleTimer = 0; }
+        framePulse.remove(flush);
         committed = providers.outputMap;
         committedKey = glazeStructureKey(committed.glazewm);
         setOut(committed);
@@ -1542,26 +1615,12 @@ function App() {
           || next.systray !== committed.systray
           || next.date !== committed.date
           || glazeStructureKey(next.glazewm) !== committedKey;
-        if (immediate) {
-          if (statsTimer) { clearTimeout(statsTimer); statsTimer = 0; }
-          if (titleTimer) { clearTimeout(titleTimer); titleTimer = 0; }
-          if (!raf) raf = requestAnimationFrame(flush);
-          return;
-        }
-        const statsChanged = next.network !== committed.network
-          || next.cpu !== committed.cpu
-          || next.memory !== committed.memory;
-        if (statsChanged) {
-          if (titleTimer) { clearTimeout(titleTimer); titleTimer = 0; }
-          if (!raf && !statsTimer) statsTimer = setTimeout(flush, 120);
-        } else if (!raf && !statsTimer && !titleTimer) {
-          titleTimer = setTimeout(flush, 250);
-        }
+        if (!immediate) framePulse.add(flush);
+        else if (!raf) raf = requestAnimationFrame(flush);
       });
       return () => {
         if (raf) cancelAnimationFrame(raf);
-        if (statsTimer) clearTimeout(statsTimer);
-        if (titleTimer) clearTimeout(titleTimer);
+        framePulse.remove(flush);
         if (typeof unsub === 'function') unsub();
       };
     }
@@ -1575,7 +1634,7 @@ function App() {
     });
     return () => { clearTimeout(id); if (typeof unsub === 'function') unsub(); };
   }, []);
-  const host = useMemo(() => window.taskMonitorHost ||= startTaskHost(zebar, invoke, SOFT_RENDER), []);
+  const host = useMemo(() => window.taskMonitorHost ||= startTaskHost(zebar, invoke), []);
   const gpu = useGpu(host);
   const usageTick = Math.floor(performance.now() / statsInterval);
   useWallpaperPalette(host);
