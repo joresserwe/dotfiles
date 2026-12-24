@@ -569,6 +569,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     var pendingSampleJSON: String?
     var panelUnloadTask: DispatchWorkItem?
     var lastBar: BarSignature?
+    let meterLayer = CALayer()
     var toneWatch: NSKeyValueObservation?
     var clickPoint: NSPoint?
     var outsideClicks: Any?
@@ -592,6 +593,8 @@ final class Controller: NSObject, NSApplicationDelegate {
         item.autosaveName = "usage"
         item.button?.target = self
         item.button?.action = #selector(clicked)
+        item.button?.wantsLayer = true
+        item.button?.layer?.addSublayer(meterLayer)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         toneWatch = item.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async { self?.draw() }
@@ -687,7 +690,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         let dark = item.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let ints = values.map { $0.map { Int($0.rounded()) } }
         let sig = BarSignature(cpu: ints[0], mem: ints[1], isDark: dark)
-        if sig == lastBar, item.button?.image != nil { return }
+        guard let button = item.button, sig != lastBar else { return }
         lastBar = sig
         let tones = dark ? Self.darkColors : Self.lightColors
         let ink = NSColor(white: dark ? 1 : 0, alpha: 1)
@@ -712,34 +715,48 @@ final class Controller: NSObject, NSApplicationDelegate {
         let width = pad * 2 + slot * CGFloat(meters.count) + gap * CGFloat(meters.count - 1)
         let caption = Self.caption
         let digits = Self.digits
-        let image = NSImage(size: NSSize(width: width, height: 22), flipped: true) { _ in
-            let top = 2 + digits.ascender
-            let bottom = 21 + digits.descender
-            for (index, meter) in meters.enumerated() {
-                let left = pad + CGFloat(index) * (slot + gap)
-                let center = NSPoint(x: left + ring / 2, y: 11)
-                let radius = ring / 2 - 1.5
-                let base = NSBezierPath()
-                base.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
-                base.lineWidth = 3
-                track.setStroke()
-                base.stroke()
-                if meter.fraction > 0 {
-                    let arc = NSBezierPath()
-                    arc.appendArc(withCenter: center, radius: radius, startAngle: -90,
-                                  endAngle: -90 + 360 * meter.fraction, clockwise: false)
-                    arc.lineWidth = 3
-                    arc.lineCapStyle = .round
-                    meter.tone.setStroke()
-                    arc.stroke()
-                }
-                let x = left + ring + 3
-                meter.name.draw(at: NSPoint(x: x, y: top - caption.ascender))
-                meter.value.draw(at: NSPoint(x: x, y: bottom - digits.ascender))
+        // Assigning button.image re-runs Auto Layout for the whole status item on every change.
+        let size = NSSize(width: width, height: 22)
+        let scale: CGFloat = 2
+        guard let context = CGContext(data: nil, width: Int(ceil(width * scale)), height: Int(size.height * scale), bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        context.translateBy(x: 0, y: size.height * scale)
+        context.scaleBy(x: scale, y: -scale)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        let top = 2 + digits.ascender
+        let bottom = 21 + digits.descender
+        for (index, meter) in meters.enumerated() {
+            let left = pad + CGFloat(index) * (slot + gap)
+            let center = NSPoint(x: left + ring / 2, y: 11)
+            let radius = ring / 2 - 1.5
+            let base = NSBezierPath()
+            base.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
+            base.lineWidth = 3
+            track.setStroke()
+            base.stroke()
+            if meter.fraction > 0 {
+                let arc = NSBezierPath()
+                arc.appendArc(withCenter: center, radius: radius, startAngle: -90,
+                              endAngle: -90 + 360 * meter.fraction, clockwise: false)
+                arc.lineWidth = 3
+                arc.lineCapStyle = .round
+                meter.tone.setStroke()
+                arc.stroke()
             }
-            return true
+            let x = left + ring + 3
+            meter.name.draw(at: NSPoint(x: x, y: top - caption.ascender))
+            meter.value.draw(at: NSPoint(x: x, y: bottom - digits.ascender))
         }
-        item.button?.image = image
+        NSGraphicsContext.restoreGraphicsState()
+        if item.length != width { item.length = width }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        meterLayer.contentsScale = scale
+        meterLayer.frame = CGRect(x: 0, y: ((button.bounds.height - size.height) / 2).rounded(), width: width, height: size.height)
+        meterLayer.contents = context.makeImage()
+        CATransaction.commit()
     }
 
     @objc func clicked() {

@@ -18,7 +18,9 @@ vars="$(jq -r '
   "cost=" + ((.cost.total_cost_usd // 0 | tostring) | @sh),
   "ms=" + ((.cost.total_duration_ms // 0 | floor | tostring) | @sh),
   "p5=" + (((.rate_limits.five_hour.used_percentage // null) | if . == null then "" else (round | tostring) end) | @sh),
-  "p7=" + (((.rate_limits.seven_day.used_percentage // null) | if . == null then "" else (round | tostring) end) | @sh)
+  "p7=" + (((.rate_limits.seven_day.used_percentage // null) | if . == null then "" else (round | tostring) end) | @sh),
+  "r5=" + ((.rate_limits.five_hour.resets_at // 0 | floor | tostring) | @sh),
+  "r7=" + ((.rate_limits.seven_day.resets_at // 0 | floor | tostring) | @sh)
 ' <<< "$input" 2>/dev/null)" || exit 0
 [[ -n "$vars" ]] || exit 0
 eval "$vars"
@@ -93,6 +95,21 @@ line+="${SEP}${E}[38;5;221m\$${cost_fmt}${R}"
 total_min=$(( ms / 60000 )); h=$(( total_min / 60 )); m=$(( total_min % 60 ))
 if (( h > 0 )); then dur="${h}h ${m}m"; else dur="${m}m"; fi
 line+="${SEP}${E}[38;5;245m󰔛 ${dur}${R}"
+
+# AiBar reads this file. Idle sessions keep redrawing old percentages, so within one
+# reset window only a higher value wins.
+limits="$HOME/.cache/ai-bar/claude-limits"
+if [[ -d "${limits%/*}" && -n "$p5$p7" ]]; then
+  o5=- s5=- o7=- s7=-
+  [[ -r "$limits" ]] && read -r o5 s5 o7 s7 < "$limits"
+  newer() { # newer <percent> <reset> <old percent> <old reset>
+    [[ -n "$1" ]] && (( $2 > 0 )) && { [[ "$4" == - ]] || (( $2 > $4 + 60 || ($2 >= $4 - 60 && $1 > $3) )); }
+  }
+  changed=0
+  newer "$p5" "$r5" "$o5" "$s5" && o5=$p5 s5=$r5 changed=1
+  newer "$p7" "$r7" "$o7" "$s7" && o7=$p7 s7=$r7 changed=1
+  (( changed )) && printf '%s %s %s %s\n' "$o5" "$s5" "$o7" "$s7" > "$limits.$$" && mv -f "$limits.$$" "$limits"
+fi
 
 rl_color() {
   if   (( $1 >= 80 )); then rlc='38;5;203'

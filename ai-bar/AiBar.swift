@@ -216,7 +216,7 @@ final class UsageCollector {
         return env
     }
 
-    private func isoString(from date: Date = Date()) -> String {
+    func isoString(from date: Date = Date()) -> String {
         formatterLock.lock()
         defer { formatterLock.unlock() }
         return isoFormatter.string(from: date)
@@ -245,9 +245,60 @@ final class UsageCollector {
         return df.date(from: text)
     }
 
+    static let maxAge: TimeInterval = 1800
+
+    // Every query starts a full CLI, so timed refreshes skip providers that cannot have changed on this machine.
+    func isDue(_ quota: ProviderQuota, now: Date = Date()) -> Bool {
+        guard quota.error == nil, let at = quota.updatedAt.flatMap({ isoDate(from: $0) }) else { return true }
+        if now.timeIntervalSince(at) >= Self.maxAge { return true }
+        let resets = [quota.h5, quota.d7].compactMap { $0?.resetsAt }.compactMap { isoDate(from: $0) }
+        if resets.contains(where: { at < $0 && $0 <= now }) { return true }
+        switch quota.id {
+        case "claude": return false
+        case "antigravity": return antigravityActivity().map { $0 > at } ?? true
+        default: return true
+        }
+    }
+
+    private func antigravityActivity() -> Date? {
+        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli")
+        return ["conversations", "conversation_summaries.db", "conversation_summaries.db-wal"]
+            .compactMap { modified(root.appendingPathComponent($0)) }.max()
+    }
+
+    private func modified(_ url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+
+    // claude/statusline.sh writes "5h% 5h-reset 7d% 7d-reset" with epoch-second resets and "-" for a missing window.
+    func claudeSnapshot(newerThan previous: ProviderQuota) -> ProviderQuota? {
+        let url = cacheURL.deletingLastPathComponent().appendingPathComponent("claude-limits")
+        guard let at = modified(url), let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        if let last = previous.updatedAt.flatMap({ isoDate(from: $0) }), at.timeIntervalSince(last) < 1 { return nil }
+        let fields = text.split(whereSeparator: \.isWhitespace).map { Double($0) }
+        guard fields.count == 4 else { return nil }
+        func window(_ index: Int, minutes: Int, old: WindowQuota?) -> WindowQuota? {
+            guard var used = fields[index], let reset = fields[index + 1], reset > Date().timeIntervalSince1970 else { return nil }
+            if let old, let oldReset = old.resetsAt.flatMap({ isoDate(from: $0) }), abs(oldReset.timeIntervalSince1970 - reset) <= 60 {
+                used = max(used, old.usedPercent)
+            }
+            return WindowQuota(usedPercent: max(0, min(100, used)), resetsAt: isoString(from: Date(timeIntervalSince1970: reset)), windowMinutes: minutes)
+        }
+        let h5 = window(0, minutes: 300, old: previous.h5), d7 = window(2, minutes: 10080, old: previous.d7)
+        guard h5 != nil || d7 != nil else { return nil }
+        var next = previous
+        next.h5 = h5 ?? previous.h5
+        next.d7 = d7 ?? previous.d7
+        next.updatedAt = isoString(from: at)
+        next.error = nil
+        next.loading = false
+        return next
+    }
+
     func refreshAll(
         existing: [ProviderQuota],
         enabled: [String: Bool],
+        only: Set<String>?,
         onPartial: @escaping (ProviderQuota) -> Void,
         onComplete: @escaping (String, Bool) -> Void
     ) {
@@ -262,7 +313,7 @@ final class UsageCollector {
         lock.unlock()
 
         let existingMap = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
-        let activeSpecs = Self.providerOrder.filter { enabled[$0.id] ?? $0.defaultEnabled }
+        let activeSpecs = Self.providerOrder.filter { (enabled[$0.id] ?? $0.defaultEnabled) && only?.contains($0.id) != false }
 
         if activeSpecs.isEmpty {
             lock.lock()
@@ -1246,6 +1297,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var lastRefreshDate: Date?
     var screensSleeping = false
     var lastBarModel: AiBarRenderer.BarModel?
+    var limitsWatch: DispatchSourceFileSystemObject?
 
     var state: AiState!
 
@@ -1302,15 +1354,41 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         ws.addObserver(self, selector: #selector(screensDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         ws.addObserver(self, selector: #selector(screensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
 
-        triggerRefresh()
+        watchClaudeLimits()
+        readClaudeLimits()
+        refreshDue()
         startTimers()
+    }
+
+    func watchClaudeLimits() {
+        let fd = open(collector.cacheURL.deletingLastPathComponent().path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .main)
+        source.setEventHandler { [weak self] in self?.readClaudeLimits() }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        limitsWatch = source
+    }
+
+    func readClaudeLimits() {
+        guard let index = state.providers.firstIndex(where: { $0.id == "claude" }), state.settings.enabled["claude"] ?? true,
+              let next = collector.claudeSnapshot(newerThan: state.providers[index]) else { return }
+        state.providers[index] = next
+        collector.saveCache(providers: state.providers, lastRefreshAt: state.lastRefreshAt)
+        drawBar()
+        pushPanel()
+    }
+
+    func refreshDue() {
+        let due = state.providers.filter { (state.settings.enabled[$0.id] ?? ($0.id != "kiro")) && collector.isDue($0) }
+        if !due.isEmpty { triggerRefresh(only: Set(due.map(\.id))) }
     }
 
     func startTimers() {
         guard !screensSleeping else { return }
         if refreshTimer == nil {
             let rt = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
-                self?.triggerRefresh()
+                self?.refreshDue()
             }
             rt.tolerance = 15
             refreshTimer = rt
@@ -1351,12 +1429,9 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     @objc func screensDidWake() {
         screensSleeping = false
         startTimers()
-        if lastRefreshDate == nil || Date().timeIntervalSince(lastRefreshDate!) > 180 {
-            triggerRefresh()
-        } else {
-            if state.settings.showReset { drawBar() }
-            if panelView != nil { pushPanel() }
-        }
+        refreshDue()
+        if state.settings.showReset { drawBar() }
+        if panelView != nil { pushPanel() }
     }
 
     func drawBar() {
@@ -1385,13 +1460,14 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         panelView.evaluateJavaScript(js)
     }
 
-    func triggerRefresh() {
+    func triggerRefresh(only: Set<String>? = nil) {
         let enabled = state.settings.enabled
         state.refreshing = true
         pushPanel()
         collector.refreshAll(
             existing: state.providers,
             enabled: enabled,
+            only: only,
             onPartial: { [weak self] updated in
                 guard let self else { return }
                 if let idx = self.state.providers.firstIndex(where: { $0.id == updated.id }) {
@@ -1460,7 +1536,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         panel.makeKey()
         updateMinuteTimer()
         watchOutside()
-        if let last = lastRefreshDate, Date().timeIntervalSince(last) > 180 {
+        if lastRefreshDate.map({ Date().timeIntervalSince($0) > 180 }) ?? true {
             triggerRefresh()
         }
     }

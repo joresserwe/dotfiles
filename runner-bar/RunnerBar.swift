@@ -345,6 +345,11 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var loading = false
     var loadGeneration = 0
     var animGeneration = 0
+    var frames: [CGImage] = []
+    var frameIndex = 0
+    var frameTimer: Timer?
+    var frameFps: Double = 0
+    var userIdle = false
 
     var cpuTimer: Timer?
     var screensSleeping = false
@@ -427,18 +432,14 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         guard !screensSleeping else { return }
         screensSleeping = true
         stopCpuTimer()
-        let pausedTime = spriteLayer.convertTime(CACurrentMediaTime(), from: nil)
-        spriteLayer.speed = 0
-        spriteLayer.timeOffset = pausedTime
+        stopFrames()
     }
 
     @objc func screensDidWake() {
         guard screensSleeping else { return }
         screensSleeping = false
-        let pausedTime = spriteLayer.timeOffset
-        spriteLayer.speed = Float(currentFps / 10.0)
-        spriteLayer.beginTime = CACurrentMediaTime()
-        spriteLayer.timeOffset = pausedTime
+        userIdle = false
+        startFrames()
         _ = cpuSampler.sample()
         startCpuTimer()
     }
@@ -448,12 +449,13 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         currentFps = settings.invertSpeed
             ? 25.0 - (25.0 - 4.0) * fraction
             : 4.0 + (25.0 - 4.0) * fraction
-        applyLayerSpeed()
+        updateFrameRate()
     }
 
     func sampleCpu() {
         currentCpu = cpuSampler.sample()
         updateFpsFromCpu()
+        updateIdle()
         if panel?.isVisible == true {
             pushPanelState()
         }
@@ -483,31 +485,47 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 
     private func applyLayerFrames(_ animFrames: [CGImage]) {
-        spriteLayer.removeAnimation(forKey: "run")
+        frames = animFrames
+        frameIndex = 0
         spriteLayer.contents = animFrames.first
-        if animFrames.count > 1 {
-            let anim = CAKeyframeAnimation(keyPath: "contents")
-            anim.values = animFrames
-            anim.calculationMode = .discrete
-            anim.duration = Double(animFrames.count) / 10.0
-            anim.repeatCount = .infinity
-            anim.isRemovedOnCompletion = false
-            spriteLayer.timeOffset = 0
-            spriteLayer.beginTime = CACurrentMediaTime()
-            spriteLayer.speed = screensSleeping ? 0 : Float(currentFps / 10.0)
-            spriteLayer.add(anim, forKey: "run")
-        }
+        startFrames()
     }
 
-    func applyLayerSpeed() {
-        guard !screensSleeping else { return }
-        let newSpeed = Float(currentFps / 10.0)
-        guard abs(spriteLayer.speed - newSpeed) > 0.05 else { return }
-        let now = CACurrentMediaTime()
-        let localTime = spriteLayer.convertTime(now, from: nil)
-        spriteLayer.speed = newSpeed
-        spriteLayer.beginTime = now
-        spriteLayer.timeOffset = localTime
+    // A Core Animation keyframe animation makes WindowServer composite at the display's
+    // refresh rate for as long as it runs, even while the sprite shows the same frame.
+    func startFrames() {
+        stopFrames()
+        guard frames.count > 1, !screensSleeping, !userIdle else { return }
+        let timer = Timer(timeInterval: 1.0 / currentFps, repeats: true) { [weak self] _ in self?.nextFrame() }
+        timer.tolerance = 0.1 / currentFps
+        RunLoop.main.add(timer, forMode: .common)
+        frameTimer = timer
+        frameFps = currentFps
+    }
+
+    func stopFrames() {
+        frameTimer?.invalidate()
+        frameTimer = nil
+    }
+
+    func nextFrame() {
+        frameIndex = (frameIndex + 1) % frames.count
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        spriteLayer.contents = frames[frameIndex]
+        CATransaction.commit()
+    }
+
+    func updateFrameRate() {
+        guard frameTimer != nil, abs(frameFps - currentFps) > 0.5 else { return }
+        startFrames()
+    }
+
+    func updateIdle() {
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!) > 60
+        guard idle != userIdle else { return }
+        userIdle = idle
+        if idle { stopFrames() } else { startFrames() }
     }
 
     func loadActiveRunner() {
