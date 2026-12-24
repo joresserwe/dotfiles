@@ -65,35 +65,32 @@ def agent_loaded() -> bool:
 
 
 def resolve_program_args(
-    uv: Path, bot: Path, environment: dict[str, str]
+    uv: Path, bot: Path, venv: Path, environment: dict[str, str]
 ) -> list[str]:
-    subprocess.run(
-        [str(uv), "sync", "--script", "--quiet", str(bot)],
+    synced = subprocess.run(
+        [str(uv), "sync", "--quiet", "--active", "--script", str(bot)],
         check=False,
-        env=environment,
+        env={**environment, "VIRTUAL_ENV": str(venv)},
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    found = subprocess.run(
-        [str(uv), "python", "find", "--script", str(bot)],
-        check=False,
-        capture_output=True,
+        stderr=subprocess.PIPE,
         text=True,
-        env=environment,
     )
-    candidate = found.stdout.strip()
-    if found.returncode == 0 and candidate:
-        python_bin = Path(candidate).expanduser().absolute()
-        if os.access(python_bin, os.X_OK):
-            check = subprocess.run(
-                [str(python_bin), "-c", "import telegram, psutil, mss, PIL"],
-                check=False,
-                env=environment,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            if check.returncode == 0:
-                return [str(python_bin), str(bot)]
+    if synced.returncode != 0:
+        print(
+            f"install-macos-agent: uv sync failed: {synced.stderr.strip()}",
+            file=sys.stderr,
+        )
+    python_bin = venv / "bin/python"
+    if os.access(python_bin, os.X_OK):
+        check = subprocess.run(
+            [str(python_bin), "-c", "import telegram, psutil, mss, PIL"],
+            check=False,
+            env=environment,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if check.returncode == 0:
+            return [str(python_bin), str(bot)]
     return [str(uv), "run", "--script", str(bot)]
 
 
@@ -187,7 +184,9 @@ def main(argv: list[str] | None = None) -> int:
     tmpdir = darwin_temp_dir()
     if tmpdir:
         environment["TMPDIR"] = tmpdir
-    program_args = resolve_program_args(uv, bot, environment)
+    program_args = resolve_program_args(
+        uv, bot, data_home / "telegram-bot/venv", environment
+    )
     plist = {
         "Label": LABEL,
         "ProgramArguments": program_args,
