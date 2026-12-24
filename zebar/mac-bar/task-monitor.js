@@ -2,6 +2,7 @@
   const $ = id => document.getElementById(id);
   const gib = n => (n / 1024 ** 3).toFixed(1) + ' GiB';
   const bytes = n => n >= 1024 ** 3 ? gib(n) : Math.round(n / 1024 ** 2) + ' MiB';
+  const capacity = n => n >= 1024 ** 4 ? (n / 1024 ** 4).toFixed(2) + ' TiB' : Math.round(n / 1024 ** 3) + ' GiB';
   const pct = n => n == null ? '—' : n.toFixed(1) + '%';
   const rate = n => n == null ? '—' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB/s' : n >= 1000 ? Math.round(n / 1000) + ' KB/s' : Math.round(n) + ' B/s';
   const columns = {4:'cpu',5:'memory',6:'gpu'};
@@ -162,6 +163,24 @@
       }
     });
   }
+  function storage(volumes){
+    $('volumes').hidden=!volumes?.length;
+    const list=$('volumeList'), signature=JSON.stringify(volumes||[]);
+    if(list._signature===signature)return;
+    list._signature=signature;
+    list.replaceChildren(...(volumes||[]).map(([name,total,free,detail])=>{
+      const li=document.createElement('li'), label=document.createElement('span'), track=document.createElement('span'), fill=document.createElement('i'), left=document.createElement('strong'), all=document.createElement('span');
+      const used=100*Math.max(0,total-free)/total;
+      label.className='vname';label.textContent=name;
+      track.className='vtrack';fill.style.width=used+'%';track.append(fill);
+      left.textContent=capacity(free)+' 남음';
+      all.className='vtotal';all.textContent='/ '+capacity(total);
+      li.classList.toggle('low',used>=90);
+      li.title=[name,detail,Math.round(used)+'% 사용'].filter(Boolean).join(' · ');
+      li.append(label,track,left,all);
+      return li;
+    }));
+  }
   function resources(data,history){
     const w=data.windows, vals=w.sample, mem=w.memory;
     const seconds=history.length?Math.round((history.at(-1).t-history[0].t)/1000):0;
@@ -207,6 +226,7 @@
       $('wAvailable').textContent=gib(m.MemAvailable*1024);$('wTotal').textContent=gib(m.MemTotal*1024);
       $('wSwap').textContent=gib((m.SwapTotal-m.SwapFree)*1024)+' / '+gib(m.SwapTotal*1024);
     }else $('wUsage').textContent=data.wsl.running?.length?'측정 대기':'중지됨';
+    storage(w.volumes);
     const ioEl=$('io'), ioSpecs=[['네트워크','받기','보내기',2,colors.net],['디스크','읽기','쓰기',4,colors.disk]];
     if(!ioEl._cards){
       ioEl.textContent='';

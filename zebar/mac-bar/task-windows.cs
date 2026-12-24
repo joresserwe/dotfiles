@@ -68,7 +68,8 @@ public sealed class TaskWindows {
     private readonly Dictionary<string,CounterSample> prev = new Dictionary<string,CounterSample>();
     private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 16777216 };
     private Dictionary<int,string> titles = new Dictionary<int,string>();
-    private double lastTitles = -30, networkTime, lastNic = -30, lastPorts = -30;
+    private double lastTitles = -30, networkTime, lastNic = -30, lastPorts = -30, lastVolumes = -30;
+    private List<object[]> volumes = new List<object[]>();
     private Dictionary<int,SortedSet<int>> listening = new Dictionary<int,SortedSet<int>>();
     private NetworkInterface nic;
     private long rx,tx;
@@ -358,10 +359,21 @@ public sealed class TaskWindows {
         }
         return "{\"kind\":\"gpu\",\"gpu\":" + (pct.HasValue ? Math.Round(pct.Value, 1).ToString(CultureInfo.InvariantCulture) : "null") + "}";
     }
+    private static List<object[]> ReadVolumes() {
+        var found = new List<object[]>();
+        foreach (var drive in DriveInfo.GetDrives()) {
+            try {
+                if ((drive.DriveType != DriveType.Fixed && drive.DriveType != DriveType.Removable) || !drive.IsReady || drive.TotalSize <= 0) continue;
+                found.Add(new object[]{drive.Name.TrimEnd('\\'), drive.TotalSize, drive.AvailableFreeSpace, drive.VolumeLabel});
+            } catch {}
+        }
+        return found;
+    }
     public string Sample(bool full){
         var now=clock.Elapsed.TotalSeconds;
         if(full && now-lastTitles>2){ReadTitles();lastTitles=now;}
         if(full && now-lastPorts>2){try{ReadPorts();}catch{}lastPorts=now;}
+        if(full && now-lastVolumes>10){try{volumes=ReadVolumes();}catch{}lastVolumes=now;}
         var processesNow=ReadProcesses();var ticks=clock.Elapsed.Ticks;
         var current=new Dictionary<string,long>(processesNow.Count);
         while(history.Count>1 && now-history.ElementAt(1).at>=5)history.Dequeue();
@@ -420,7 +432,7 @@ public sealed class TaskWindows {
             if(nic!=null){var stats=nic.GetIPStatistics();if(networkTime>0&&now>networkTime){received=Math.Max(0,(stats.BytesReceived-rx)/(now-networkTime));sent=Math.Max(0,(stats.BytesSent-tx)/(now-networkTime));}
                 networkTime=now;rx=stats.BytesReceived;tx=stats.BytesSent;}
         }catch{}
-        var packet=json.Serialize(new {rows=rows,icons=freshIcons,memory=new[]{Math.Max(0,totalMemory-standby-mod-free)/GiB,mod/GiB,standby/GiB,free/GiB},
+        var packet=json.Serialize(new {rows=rows,icons=freshIcons,volumes=full?volumes:null,memory=new[]{Math.Max(0,totalMemory-standby-mod-free)/GiB,mod/GiB,standby/GiB,free/GiB},
             sample=new double?[]{cpuSystem,gpuSystem,received,sent,read,write}});
         freshIcons.Clear();return packet;
     }

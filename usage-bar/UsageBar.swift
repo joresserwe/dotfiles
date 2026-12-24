@@ -208,6 +208,8 @@ final class ProcessSampler {
     var names: [Int32: (identity: String, name: String)] = [:]
     var kernel: (nanos: Double, at: UInt64)?
     var kernelRow: [Any]?
+    var volumesAt: UInt64 = 0
+    var volumes: [[Any]] = []
     var iconCache: [String: String] = [:]
     var mainExecutables: [String: String] = [:]
     var sentIcons: Set<String> = []
@@ -406,6 +408,21 @@ final class ProcessSampler {
         return encoded
     }
 
+    static func mountedVolumes() -> [[Any]] {
+        let keys: Set<URLResourceKey> = [.volumeLocalizedNameKey, .volumeIsReadOnlyKey, .volumeTotalCapacityKey,
+                                         .volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey]
+        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
+        return urls.compactMap { url in
+            guard (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == true,
+                  let info = try? url.resourceValues(forKeys: keys), info.volumeIsReadOnly != true,
+                  let total = info.volumeTotalCapacity, total > 0 else { return nil }
+            // Volumes other than APFS and HFS+ report 0 for the important-usage capacity.
+            let important = info.volumeAvailableCapacityForImportantUsage ?? 0
+            let free = important > 0 ? important : Int64(info.volumeAvailableCapacity ?? 0)
+            return [info.volumeLocalizedName ?? url.lastPathComponent, total, free, url.path]
+        }
+    }
+
     func sample(apps: [Int32: RunningApp], open: Bool, trail: [[String: Any]]) -> [String: Any] {
         let now = DispatchTime.now().uptimeNanoseconds
         let wall = lastAt == 0 ? 0 : Double(now - lastAt)
@@ -499,11 +516,15 @@ final class ProcessSampler {
             return (a[10] as! String).count < (b[10] as! String).count
         }
 
+        if volumesAt == 0 || now - volumesAt > 10_000_000_000 {
+            volumesAt = now
+            volumes = Self.mountedVolumes()
+        }
         let parts = Sampler.memoryParts()
         let memory = parts.map { [$0.used, $0.compressed, $0.cached, $0.free].map { $0 / gib } } ?? [0, 0, 0, 0]
         return [
             "trail": trail,
-            "windows": ["rows": rows, "sample": trail.last?["values"] ?? [], "memory": memory,
+            "windows": ["rows": rows, "sample": trail.last?["values"] ?? [], "memory": memory, "volumes": volumes,
                         "memoryLabels": ["사용 중", "압축됨", "캐시", "빈 공간"], "icons": icons],
             "wsl": ["installed": [], "running": []],
             "guests": [],
