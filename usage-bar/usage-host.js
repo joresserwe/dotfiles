@@ -12,16 +12,22 @@
   };
   const fillSparks = () => {
     for (const svg of document.querySelectorAll('.stack .spark')) {
-      const [, main, ...others] = svg.querySelectorAll('path');
+      let area = svg.querySelector('.area');
+      const [, main, ...others] = svg.querySelectorAll('path:not(.area)');
       if (!main) continue;
       main.classList.add('main');
       for (const path of others) path.classList.add('other');
       const points = [...main.getAttribute('d').matchAll(/[ML]([\d.]+),[\d.]+/g)].map(m => m[1]);
-      if (points.length < 2) continue;
-      const area = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      area.setAttribute('class', 'area');
+      if (points.length < 2) {
+        area?.remove();
+        continue;
+      }
+      if (!area) {
+        area = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        area.setAttribute('class', 'area');
+        main.before(area);
+      }
       area.setAttribute('d', `${main.getAttribute('d')}L${points.at(-1)},36L${points[0]},36Z`);
-      main.before(area);
     }
   };
   const drawRing = () => {
