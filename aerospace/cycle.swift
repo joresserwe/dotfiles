@@ -67,6 +67,21 @@ struct FocusableWindow {
     }
 }
 
+func frame(_ window: AXUIElement) -> CGRect? {
+    guard let position = attribute(window, kAXPositionAttribute), let size = attribute(window, kAXSizeAttribute) else { return nil }
+    var rect = CGRect.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &rect.origin),
+          AXValueGetValue(size as! AXValue, .cgSize, &rect.size) else { return nil }
+    return rect
+}
+
+func isHosted(_ window: AXUIElement, in frames: [CGWindowID: CGRect]) -> Bool {
+    guard let rect = frame(window), !rect.isEmpty else { return false }
+    return frames.values.contains {
+        $0.contains(rect) && abs($0.midX - rect.midX) <= 1 && abs($0.midY - rect.midY) <= 1
+    }
+}
+
 func extraWindows(excluding managed: Set<CGWindowID>, monitorIndex: Int?) -> [FocusableWindow] {
     guard let index = monitorIndex, index > 0,
           let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
@@ -76,7 +91,7 @@ func extraWindows(excluding managed: Set<CGWindowID>, monitorIndex: Int?) -> [Fo
         return CGDisplayBounds(id)
     }
     guard screens.indices.contains(index - 1) else { return [] }
-    var visible: [pid_t: Set<CGWindowID>] = [:]
+    var visible: [pid_t: [CGWindowID: CGRect]] = [:]
     for row in windows {
         guard let id = row[kCGWindowNumber as String] as? CGWindowID, !managed.contains(id),
               let pid = row[kCGWindowOwnerPID as String] as? pid_t,
@@ -87,16 +102,17 @@ func extraWindows(excluding managed: Set<CGWindowID>, monitorIndex: Int?) -> [Fo
               (0...Int(CGWindowLevelForKey(.utilityWindow))).contains(layer) else { continue }
         let areas = screens.map { rect.intersection($0) }.map { $0.width * $0.height }
         guard areas[index - 1] > 0, areas.firstIndex(of: areas.max() ?? 0) == index - 1 else { continue }
-        visible[pid, default: []].insert(id)
+        visible[pid, default: [:]][id] = rect
     }
     var result: [FocusableWindow] = []
-    for (pid, ids) in visible {
+    for (pid, frames) in visible {
         guard let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy != .prohibited else { continue }
         let element = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(element, 0.1)
         guard let windows = attribute(element, kAXWindowsAttribute) as? [AXUIElement] else { continue }
         for window in windows {
-            guard let id = windowID(window), ids.contains(id),
+            guard let id = windowID(window), !managed.contains(id),
+                  frames[id] != nil || isHosted(window, in: frames),
                   attribute(window, kAXRoleAttribute) as? String == kAXWindowRole,
                   attribute(window, kAXMinimizedAttribute) as? Bool != true else { continue }
             result.append(FocusableWindow(id: id, app: app, window: window))
