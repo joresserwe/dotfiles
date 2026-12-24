@@ -163,21 +163,25 @@
       }
     });
   }
-  function storage(volumes){
-    $('volumes').hidden=!volumes?.length;
-    const list=$('volumeList'), signature=JSON.stringify(volumes||[]);
+  function storage(card,volumes){
+    if(!card._volumes){
+      card._volumes=document.createElement('ul');card._volumes.className='volumes';
+      card._volumes.setAttribute('aria-label','드라이브별 사용량');card.append(card._volumes);
+    }
+    const list=card._volumes, signature=JSON.stringify(volumes||[]);
     if(list._signature===signature)return;
-    list._signature=signature;
+    list._signature=signature;list.hidden=!volumes?.length;
     list.replaceChildren(...(volumes||[]).map(([name,total,free,detail])=>{
-      const li=document.createElement('li'), label=document.createElement('span'), track=document.createElement('span'), fill=document.createElement('i'), left=document.createElement('strong'), all=document.createElement('span');
-      const used=100*Math.max(0,total-free)/total;
+      const li=document.createElement('li'), label=document.createElement('span'), track=document.createElement('span'), fill=document.createElement('i'), amount=document.createElement('strong'), all=document.createElement('span'), percent=document.createElement('span');
+      const used=Math.max(0,total-free), share=100*used/total;
       label.className='vname';label.textContent=name;
-      track.className='vtrack';fill.style.width=used+'%';track.append(fill);
-      left.textContent=capacity(free)+' 남음';
+      track.className='vtrack';fill.style.width=share+'%';track.append(fill);
+      amount.textContent=capacity(used);
       all.className='vtotal';all.textContent='/ '+capacity(total);
-      li.classList.toggle('low',used>=90);
-      li.title=[name,detail,Math.round(used)+'% 사용'].filter(Boolean).join(' · ');
-      li.append(label,track,left,all);
+      percent.className='vpct';percent.textContent=Math.round(share)+'%';
+      li.classList.toggle('low',share>=90);
+      li.title=[name,detail,capacity(total)+' 중 '+capacity(free)+' 남음',Math.round(share)+'% 사용'].filter(Boolean).join(' · ');
+      li.append(label,track,amount,all,percent);
       return li;
     }));
   }
@@ -226,7 +230,6 @@
       $('wAvailable').textContent=gib(m.MemAvailable*1024);$('wTotal').textContent=gib(m.MemTotal*1024);
       $('wSwap').textContent=gib((m.SwapTotal-m.SwapFree)*1024)+' / '+gib(m.SwapTotal*1024);
     }else $('wUsage').textContent=data.wsl.running?.length?'측정 대기':'중지됨';
-    storage(w.volumes);
     const ioEl=$('io'), ioSpecs=[['네트워크','받기','보내기',2,colors.net],['디스크','읽기','쓰기',4,colors.disk]];
     if(!ioEl._cards){
       ioEl.textContent='';
@@ -249,6 +252,7 @@
       card.strongs[0].textContent=rate(vals[i]);
       card.strongs[1].textContent=rate(vals[i+1]);
     });
+    storage(ioEl._cards[1].art,w.volumes);
   }
   function compare(a,b){
     if(a[sort]==null||b[sort]==null)return Number(a[sort]==null)-Number(b[sort]==null);

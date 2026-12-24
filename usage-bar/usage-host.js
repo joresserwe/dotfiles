@@ -53,12 +53,12 @@
   const arrange = () => {
     const engines = document.querySelector('.engines'), memory = document.querySelector('.memory');
     const cpu = document.querySelector('.engine[data-k="4"]'), gpu = document.querySelector('.engine[data-k="6"]');
-    const io = document.getElementById('io'), volumes = document.getElementById('volumes');
-    if (!engines || !memory || !cpu || !gpu || !io || !volumes) return;
+    const io = document.getElementById('io');
+    if (!engines || !memory || !cpu || !gpu || !io) return;
     const stack = document.createElement('div');
     stack.className = 'stack';
     engines.replaceWith(stack);
-    stack.append(cpu, memory, gpu, io, volumes);
+    stack.append(cpu, memory, gpu, io);
     const body = document.createElement('span'), ring = document.createElement('span'), value = document.createElement('span');
     body.className = 'membody';
     ring.id = 'memRing';

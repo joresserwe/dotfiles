@@ -20,8 +20,8 @@
 .stack > .memory { --c: #9085e9; }
 .stack > .engine[data-k="6"] { --c: #d49a4a; }
 .stack .io article:nth-of-type(1) { --c: #199e70; }
-.stack .io article:nth-of-type(2), .stack > .volumes { --c: #5aa9e6; }
-.stack .ename, .stack .memhead, .stack .io h3, .stack .volumes h3 {
+.stack .io article:nth-of-type(2) { --c: #5aa9e6; }
+.stack .ename, .stack .memhead, .stack .io h3 {
   position: absolute;
   top: 12px;
   left: 0;
@@ -55,11 +55,13 @@
 
 .stack > .memory { height: 108px; }
 .stack .memAmount, .stack .seg { display: none; }
-.stack > .volumes { position: relative; margin: 0; padding: 13px 0 11px var(--side); }
-.stack .volumes ul { grid-template-columns: minmax(0, 1fr) auto auto; gap: 9px 0; }
-.stack .volumes li { row-gap: 4px; }
+.stack .io article:nth-of-type(2) { height: auto; min-height: 92px; padding: 88px 0 11px 7px; }
+.stack .io .spark { height: 72px; }
+.stack .volumes { grid-template-columns: calc(var(--side) - 7px) minmax(24px, 1fr) auto auto auto; gap: 4px 0; margin: 0; }
+.stack .volumes li { font-size: 11px; }
 .stack .vname { padding-right: 10px; }
-.stack .vtrack { grid-area: 2 / 1 / auto / -1; margin: 0; }
+.stack .vtrack { margin-left: 0; }
+.stack .vtotal { display: block; padding-left: 4px; color: var(--sub); }
 .membody { position: absolute; inset: 0 0 0 var(--side); display: flex; align-items: center; gap: 16px; }
 #memRing svg { display: block; width: 88px; height: 88px; }
 .stack .legend { flex: 1; min-width: 0; grid-template-columns: 1fr; gap: 5px; margin: 0; }

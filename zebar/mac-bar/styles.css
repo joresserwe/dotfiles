@@ -1074,7 +1074,7 @@ svg .base { stroke: rgba(255, 255, 255, 0.28); stroke-dasharray: 2 2; }
 .usage-group:hover, .usage-group[aria-expanded='true'] { background: rgb(255 255 255 / 6%); }
 .task-panel {
   width: min(1096px, calc(100% - 16px));
-  height: 594px;
+  height: 554px;
   padding: 0;
   overflow: hidden;
   border: 0;
