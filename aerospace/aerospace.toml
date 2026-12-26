@@ -215,7 +215,7 @@ alt-d = 'exec-and-forget exec "$HOME/.local/bin/aerospace-cycle" next'
 alt-space = 'layout floating tiling'
 
 # Zoom fullscreen (alt-m)
-alt-m = 'fullscreen'
+alt-m = 'exec-and-forget exec "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/zoom.sh"'
 # Minimize the focused window onto a restore stack (alt-shift-z pops it;
 # mirrors Windows f13+shift+m). UNTESTED on a real mac yet.
 alt-shift-m = 'exec-and-forget exec "${XDG_CONFIG_HOME:-$HOME/.config}/.dotfiles/aerospace/minimize.sh"'
