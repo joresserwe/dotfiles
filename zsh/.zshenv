@@ -28,6 +28,7 @@ skip_global_compinit=1
 case "$OSTYPE" in
   darwin*)
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/Runtime}"
+    export MPLCONFIGDIR="$XDG_CACHE_HOME/matplotlib"
     if [ -n "${ZSH_VERSION:-}" ] && [[ ! -o interactive ]] && [ -r "$DOTFILES_PATH/tether-proxy/env.zsh" ]; then
       . "$DOTFILES_PATH/tether-proxy/env.zsh"
     fi
@@ -140,6 +141,10 @@ export OCI_CLI_RC_FILE="$XDG_CONFIG_HOME/oci/oci_cli_rc"
 export AWS_CONFIG_FILE="$XDG_CONFIG_HOME/aws/config"
 export AWS_SHARED_CREDENTIALS_FILE="$XDG_DATA_HOME/aws/credentials"
 export AWS_LOGIN_CACHE_DIRECTORY="$XDG_CACHE_HOME/aws/login/cache"
+
+export AZURE_CONFIG_DIR="$XDG_DATA_HOME/azure"
+
+export WRANGLER_LOG_PATH="$XDG_STATE_HOME/wrangler/logs"
 
 # node REPL history — defaults to ~/.node_repl_history; the parent dir must
 # already exist or node silently disables history persistence

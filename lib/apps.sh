@@ -630,7 +630,7 @@ _apps_remove_gcloud() {
 _apps_remove_wrangler() {
   if [ "$1" = 1 ] && command -v wrangler >/dev/null 2>&1; then wrangler logout </dev/null || true; fi
   _apps_brew_remove formula wrangler "$1"
-  if [ "$1" = 1 ]; then rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/.wrangler"; fi
+  if [ "$1" = 1 ]; then rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/.wrangler" "${XDG_STATE_HOME:-$HOME/.local/state}/wrangler"; fi
   log_done "wrangler removed"
 }
 
