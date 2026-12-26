@@ -530,6 +530,28 @@ if [ ! -x "$HOME/.local/bin/aerospace-cycle" ] \
 	/usr/bin/swiftc -O "$DOTFILES_PATH/aerospace/cycle.swift" -o "$HOME/.local/bin/aerospace-cycle.tmp" || exit 1
 	mv -f "$HOME/.local/bin/aerospace-cycle.tmp" "$HOME/.local/bin/aerospace-cycle"
 fi
+monitors_label=com.dotfiles.aerospace-monitors
+monitors_plist="$HOME/Library/LaunchAgents/$monitors_label.plist"
+monitors_rebuilt=0
+if [ ! -x "$HOME/.local/bin/aerospace-monitors" ] \
+	|| [ "$DOTFILES_PATH/aerospace/monitors.swift" -nt "$HOME/.local/bin/aerospace-monitors" ]; then
+	/usr/bin/swiftc -O "$DOTFILES_PATH/aerospace/monitors.swift" -o "$HOME/.local/bin/aerospace-monitors.tmp" || exit 1
+	mv -f "$HOME/.local/bin/aerospace-monitors.tmp" "$HOME/.local/bin/aerospace-monitors"
+	monitors_rebuilt=1
+fi
+if ! cmp -s "$DOTFILES_PATH/aerospace/$monitors_label.plist" "$monitors_plist"; then
+	launchctl bootout "gui/$(id -u)/$monitors_label" 2>/dev/null || true
+	launchd_wait_gone "gui/$(id -u)/$monitors_label"
+	install -m 644 "$DOTFILES_PATH/aerospace/$monitors_label.plist" "$monitors_plist"
+fi
+if launchctl print "gui/$(id -u)/$monitors_label" >/dev/null 2>&1; then
+	if [ "$monitors_rebuilt" = 1 ]; then
+		launchctl kickstart -k "gui/$(id -u)/$monitors_label"
+	fi
+else
+	launchctl bootstrap "gui/$(id -u)" "$monitors_plist" \
+		|| log_manual "aerospace: monitor agent failed to load — re-run this script"
+fi
 sessions_label=com.dotfiles.aerospace-sessions
 sessions_plist="$HOME/Library/LaunchAgents/$sessions_label.plist"
 menubar_app_build AeroSpaceSessions "$sessions_label" "$DOTFILES_PATH/aerospace/sessions.swift" || exit 1
