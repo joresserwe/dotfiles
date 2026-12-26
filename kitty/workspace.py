@@ -1,7 +1,7 @@
 import base64
+import importlib.util
 import json
 import os
-import subprocess
 import zlib
 from pathlib import Path
 from time import monotonic, time
@@ -9,10 +9,11 @@ from time import monotonic, time
 from kittens.tui.handler import result_handler
 from kitty.config import atomic_save
 from kitty.constants import config_dir
-from kitty.fast_data_types import add_timer, cocoa_window_id, get_options
+from kitty.fast_data_types import add_timer, get_options
 from kitty.logout_session import sanitize_restored_output, scrollback_for_restore
 from kitty.session import (create_sessions, goto_session_history, seen_session_paths, session_launch_line,
                            switch_to_session)
+from kitty.tabs import SpecialWindow
 from kitty.utils import resolved_shell
 
 RESTARTABLE = {"nvim", "vim", "vi", "htop", "btop", "top", "yazi", "lazygit", "tig", "man"}
@@ -258,53 +259,42 @@ def on_set_user_var(boss, window, data):
         tab.mark_tab_bar_dirty()
 
 
-def choose(items, prompt, *options):
-    from kitty.utils import which
-
-    selected = subprocess.run(
-        [which("fzf") or "fzf", "--no-sort", "--layout=reverse", "--margin=30%,25%",
-         "--border=rounded", "--border-label", f" {prompt.rstrip('> ')} ", "--info=hidden",
-         "--pointer=▶", "--prompt", "  ", *options],
-        input="\n".join(items), stdout=subprocess.PIPE, text=True,
-    )
-    return selected.stdout.rstrip("\n") if selected.returncode == 0 else ""
+def load_picker():
+    spec = importlib.util.spec_from_file_location("workspace_picker", Path(config_dir) / "workspace_picker.py")
+    picker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(picker)
+    return picker
 
 
-_zoxide_cache = (None, [])
+def overlay_launcher(window):
+    def launch(command, finished):
+        overlay = window.tabref().new_special_window(SpecialWindow(command, overlay_for=window.id))
+        overlay.actions_on_removal.append(finished)
+
+    return launch
 
 
-def zoxide_folders():
-    global _zoxide_cache
-    now = monotonic()
-    if _zoxide_cache[0] is not None and now - _zoxide_cache[0] < 15:
-        return list(_zoxide_cache[1])
-    from kitty.utils import which
+def prompt_for(verb, boss, window):
+    items, value = (), ""
+    if verb == "close":
+        prompt, items = "Close", ["Current pane", "Current tab"]
+    elif verb == "claude-menu":
+        prompt, items = "AI", ["Claude Code", "Claude Code (resume)"]
+    elif verb == "restore":
+        prompt, items = "Restore", sorted(p.stem for p in sessions_dir().glob("*.kitty-session"))
+    elif verb == "claude-project":
+        prompt = "Project path"
+    elif verb == "rename":
+        assign_unnamed_windows(boss)
+        value = window.created_in_session_name
+        prompt = f"Rename {value} to"
+    else:
+        prompt = "New session"
 
-    paths = []
-    if zoxide := which("zoxide"):
-        try:
-            listed = subprocess.run([zoxide, "query", "--list"], capture_output=True, text=True, timeout=1)
-            paths = listed.stdout.splitlines()[:60]
-        except (OSError, subprocess.SubprocessError):
-            pass
-    _zoxide_cache = (now, paths)
-    return list(paths)
+    def done(reply):
+        add_timer(lambda _: apply_choice(verb, reply, window.id, boss), 0, False)
 
-
-def folder_candidates(cwd):
-    paths = zoxide_folders()
-    try:
-        with os.scandir(cwd or str(Path.home())) as entries:
-            paths += sorted(e.path for e in entries if e.is_dir() and not e.name.startswith("."))[:60]
-    except OSError:
-        pass
-    home = str(Path.home())
-    folders = []
-    for path in dict.fromkeys(paths):
-        if Path(path).name:
-            display = "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
-            folders.append({"path": path, "display": display})
-    return folders
+    load_picker().ask(prompt, overlay_launcher(window), done, items, value)
 
 
 def show_workspace_picker(boss, window, page="", index=0):
@@ -328,20 +318,16 @@ def show_workspace_picker(boss, window, page="", index=0):
     files = sorted(sessions_dir().glob("*.kitty-session"), key=lambda p: p.stat().st_mtime, reverse=True)
     data = {"current": window.effective_session_name, "tabs": tabs, "names": names,
             "saved": [p.stem for p in files if p.stem not in names],
-            "folders": folder_candidates(window.cwd_of_child),
-            "windowID": cocoa_window_id(window.os_window_id), "page": page, "index": index}
-    boss.run_kitten_with_metadata("workspace_picker.py", input_data=json.dumps(data), window=window,
-                                  custom_callback=picker_result)
+            "cwd": window.cwd_of_child, "page": page, "index": index}
+    load_picker().pick(data, window.screen.columns, overlay_launcher(window),
+                       lambda result: picker_result(result, window.id, boss))
 
 
 def picker_result(data, target_window_id, boss):
-    if data and "error" in data:
-        boss.show_error("Session picker", data["error"])
-    elif data:
-        add_timer(lambda _: apply_choice(data["action"], data["name"], target_window_id,
-                                         boss, data.get("source"), data.get("path")), 0, False)
-        if data["action"] in ("close-tab", "close-workspace", "delete"):
-            add_timer(lambda _: reopen_picker(data, target_window_id, boss), 0.3, False)
+    add_timer(lambda _: apply_choice(data["action"], data["name"], target_window_id,
+                                     boss, data.get("source"), data.get("path")), 0, False)
+    if data["action"] in ("close-tab", "close-workspace", "delete"):
+        add_timer(lambda _: reopen_picker(data, target_window_id, boss), 0.3, False)
 
 
 def reopen_picker(data, target_window_id, boss):
@@ -364,8 +350,9 @@ def main(args):
   t / h / l  New / previous / next tab ,          Rename tab
   p / n / $  Switch / create / rename session
   In the session picker: Ctrl+O creates, Ctrl+R renames, Tab switches lists,
-  1-9 jumps, Ctrl+X twice closes (or deletes a saved session),
-  Cmd+Y previews (Ctrl+U/D scrolls), typing also lists zoxide folders
+  1-9 jumps, Ctrl+X twice closes (or deletes a closed session),
+  Ctrl+Y previews (Ctrl+U/D scrolls), / or typing searches and also
+  lists closed sessions and zoxide folders
   [ / ]      Previous / next session
   s s / s l  Save / restore session
   v          Copy mode (v, y, /, q)     Ctrl+A     Select all in copy mode
@@ -377,14 +364,6 @@ Ctrl+h/j/k/l  Move between editor and terminal panes
 Ctrl+] h/j/k/l  Move between terminal panes""")
         input("\nEnter to close ")
         return
-    if verb == "close":
-        return choose(["Current pane", "Current tab"], "Close> ")
-    if verb == "claude-menu":
-        return choose(["Claude Code", "Claude Code (resume)"], "AI> ")
-    if verb in ("new", "rename", "claude-project"):
-        return input("Project path: " if verb == "claude-project" else "Session name: ").strip()
-    if verb == "restore":
-        return choose(sorted(p.stem for p in sessions_dir().glob("*.kitty-session")), "Restore> ")
     return verb
 
 

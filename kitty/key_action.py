@@ -1,11 +1,22 @@
+import importlib.util
 from pathlib import Path
 
 from kittens.tui.handler import result_handler
-from kittens.runner import create_kitten_handler
+from kitty.constants import config_dir
+from kitty.fast_data_types import add_timer
+
+PROMPTS = ("new", "rename", "close", "restore", "claude-menu", "claude-project")
 
 
 def main(args):
     pass
+
+
+def load_workspace():
+    spec = importlib.util.spec_from_file_location("workspace", Path(config_dir) / "workspace.py")
+    workspace = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(workspace)
+    return workspace
 
 
 def image_paste_pid(processes):
@@ -24,9 +35,11 @@ def image_paste_pid(processes):
 @result_handler(no_ui=True)
 def handle_result(args, data, target_window_id, boss):
     window = boss.window_id_map.get(target_window_id)
-    if args[1] in ("list", "previous", "next", "save"):
-        handler = create_kitten_handler("workspace.py", args[1:])
-        handler.handle_result(args[1], target_window_id, boss)
+    if args[1] in PROMPTS:
+        if window:
+            load_workspace().prompt_for(args[1], boss, window)
+    elif args[1] in ("list", "previous", "next", "save"):
+        add_timer(lambda _: load_workspace().apply_choice(args[1], args[1], target_window_id, boss), 0, False)
     elif window and args[1] == "paste":
         pid = image_paste_pid(window.child.foreground_processes)
         if pid is None:
