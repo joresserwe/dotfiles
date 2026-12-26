@@ -297,6 +297,12 @@ def prompt_for(verb, boss, window):
     load_picker().ask(prompt, overlay_launcher(window), done, items, value)
 
 
+def program_name(window):
+    argv = window.child.foreground_cmdline
+    wrapped = len(argv) > 2 and Path(argv[1]).name == "hangul-pty"
+    return Path(argv[2] if wrapped else window.get_exe_of_child()).name
+
+
 def show_workspace_picker(boss, window, page="", index=0):
     tabs = []
     for tab in boss.all_tabs:
@@ -311,7 +317,7 @@ def show_workspace_picker(boss, window, page="", index=0):
             directory = "~" + directory[len(str(Path.home())):]
         states = {w.user_vars.get("cc_state") for w in tab}
         tabs.append({"id": tab.id, "workspace": pane.effective_session_name,
-                     "title": tab.name, "program": Path(pane.get_exe_of_child()).name,
+                     "title": tab.name, "program": program_name(pane),
                      "directory": directory, "claude": next((s for s in CLAUDE_STATES if s in states), ""),
                      "preview": [line.rstrip() for line in pane.as_text().splitlines() if line.strip()][-40:]})
     names = recent_first(boss.all_loaded_session_names)

@@ -59,7 +59,9 @@ def child_exe(window):
     if len(_exe_cache) > 64:
         for wid in [wid for wid, (ts, _) in _exe_cache.items() if now - ts >= EXE_CACHE_TTL]:
             _exe_cache.pop(wid, None)
-    exe = window.get_exe_of_child() or ""
+    argv = window.child.foreground_cmdline
+    wrapped = len(argv) > 2 and Path(argv[1]).name == "hangul-pty"
+    exe = argv[2] if wrapped else window.get_exe_of_child() or ""
     _exe_cache[window.id] = (now, exe)
     return exe
 
