@@ -24,7 +24,7 @@ $commands = @{
 foreach ($name in $commands.Keys) {
   $lnk = $ws.CreateShortcut((Join-Path $dir "$name.lnk"))
   $lnk.TargetPath = $sharex
-  $lnk.Arguments = $commands[$name]
+  $lnk.Arguments = "-silent $($commands[$name])"
   $lnk.IconLocation = "$sharex,0"
   $lnk.Save()
 }
