@@ -39,6 +39,9 @@ window_rules:
   - match: Process
     name: "VLauncher"
     enabled: False
+  - match: Process
+    name: "LOSTARK"
+    enabled: False
   - match: Class
     name: "R2Beat"
     enabled: False

@@ -115,6 +115,8 @@ window_rules:
       - window_process: { equals: 'League of Legends' }
       - window_process: { regex: '(?i)^rct2$' }
       - window_process: { equals: 'VLauncher' }
+      - window_process: { equals: 'STOVE' }
+      - window_process: { equals: 'LOSTARK' }
       - window_process: { equals: 'Game' }
         window_class: { equals: 'R2Beat' }
       - window_process: { equals: 'ShareX' }
@@ -242,6 +244,9 @@ binding_modes:
     keybindings:
       - commands: ['wm-disable-binding-mode --name reloaded']
         bindings: ['escape']
+
+  - name: 'game'
+    keybindings: []
 
 # ---------------------------------------------------------------------------
 # Main Keybindings

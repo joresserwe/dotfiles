@@ -22,7 +22,7 @@
 ; A_KeybdHookInstalled (it's v1-only), so tracking `lastHotkey` from within
 ; each hotkey handler is the best proxy for hook liveness.
 global lastHotkey := "never"
-global vmRawF13 := false, fgIsVm := false, fgIsSession := false, fgIsMacRustDesk := false, fgAltQExcluded := false, fgIsZebar := false
+global vmRawF13 := false, fgIsVm := false, fgIsSession := false, fgIsMacRustDesk := false, fgAltQExcluded := false, fgIsZebar := false, fgIsLostArk := false
 global isRemoteSession := DllCall("user32\GetSystemMetrics", "Int", 0x1000) != 0  ; SM_REMOTESESSION
 global isRustDeskInbound := false
 RemoteInputActive() => isRemoteSession || isRustDeskInbound
@@ -1124,7 +1124,7 @@ CycleOnMonitor(dir) {
 }
 ; F13 combos (physical Win+U/D/F after the kernel remap). `~F13 &` keeps F13
 ; flowing to glazewm's hook — see the F13 comment block above.
-#HotIf !HyperHeld() && !fgIsSession
+#HotIf !HyperHeld() && !fgIsSession && !fgIsLostArk
 ~F13 & u::(MarkHotkey("WinU"), CycleOnMonitor(1))
 ~F13 & d::(MarkHotkey("WinD"), CycleOnMonitor(-1))
 ; Win+F was glazewm's wm-cycle-focus, but that needs a focused window as
@@ -1214,7 +1214,7 @@ FloatKey(dir) {
             RunWait(gw ' command focus --workspace-in-direction ' dir, , 'Hide')
     }
 }
-#HotIf !HyperHeld() && !fgIsSession && FileExist(A_Temp "\glazewm-float-focus.flag")
+#HotIf !HyperHeld() && !fgIsSession && !fgIsLostArk && FileExist(A_Temp "\glazewm-float-focus.flag")
 ~F13 & h::FloatKey(windowDirections["h"])
 ~F13 & j::FloatKey(windowDirections["j"])
 ~F13 & k::FloatKey(windowDirections["k"])
@@ -1233,6 +1233,8 @@ FloatKey(dir) {
     if hwnd := WinExist("A")
         try WinClose(hwnd)
 }
+#HotIf fgIsLostArk
+!Space::return
 #HotIf
 
 ; --- Previous window back-and-forth (Win+Z) -------------------------------
@@ -1242,7 +1244,7 @@ FloatKey(dir) {
 ; same as alt-tab). Custom combos fire on every modifier variant, so shift
 ; is dispatched here too: f13+shift+z = restore most-recently-minimized.
 global curActiveHwnd := 0, prevActiveHwnd := 0
-#HotIf !HyperHeld() && !fgIsSession
+#HotIf !HyperHeld() && !fgIsSession && !fgIsLostArk
 ~F13 & z:: {
     global prevActiveHwnd
     if GetKeyState("Shift", "P") {
@@ -1285,26 +1287,28 @@ JumpToWindow(idx) {
         WinActivate("ahk_id " hwnd)
     }
 }
-#HotIf !HyperHeld() && !fgIsSession
+#HotIf !HyperHeld() && !fgIsSession && !fgIsLostArk
 ~F13 & a::JumpToWindow(1)
-~F13 & s:: {
-    if GetKeyState("Shift", "P") {
-        return ShareX("-RectangleRegion")
-    }
-    JumpToWindow(2)
-}
 ~F13 & x::JumpToWindow(3)
 ~F13 & c::JumpToWindow(4)
 ~F13 & v::JumpToWindow(5)
 ~F13 & q::JumpToWindow(6)
 ~F13 & w::JumpToWindow(7)
 ~F13 & e::JumpToWindow(8)
+#HotIf !HyperHeld() && !fgIsSession && (!fgIsLostArk || GetKeyState("Shift", "P"))
+~F13 & s:: {
+    if GetKeyState("Shift", "P") {
+        return ShareX("-RectangleRegion")
+    }
+    JumpToWindow(2)
+}
 ~F13 & g:: {
     if GetKeyState("Shift", "P") {
         return ShareX("-ScreenRecorderGIF")
     }
     JumpToWindow(9)
 }
+#HotIf !HyperHeld() && !fgIsSession
 ~F13 & r:: {
     static shellApp := 0
     if GetKeyState("Shift", "P") {
@@ -1762,6 +1766,17 @@ SyncGlazePause() {
         Run('"C:\Program Files\glzr.io\GlazeWM\cli\glazewm.exe" command wm-toggle-pause', , 'Hide')
 }
 
+SyncGlazeGameMode() {
+    static applied := -1
+    want := fgIsLostArk ? 1 : 0
+    if (want = applied)
+        return
+    applied := want
+    cmd := (want ? "wm-enable-binding-mode" : "wm-disable-binding-mode") " --name game"
+    if SendGlazeDaemon("glaze " cmd) = ""
+        Run(GLAZE_CLI " command " cmd, , "Hide")
+}
+
 ; --- IME state monitor for Zebar --------------------------------------
 ; Writes "KO" or "EN" to zebar/mac-bar/ime-state.txt whenever the foreground
 ; window's IME conversion mode changes.
@@ -1799,7 +1814,7 @@ IME_GetConversionMode(hWnd) {
 ; keystroke system-wide (observed 2026-07-29 in LoL: rapid keypresses lagged
 ; up to ~50ms whenever the game held focus).
 GameForeground(hwnd := 0) {
-    static exes := ["League of Legends.exe", "rct2.exe", "Game.exe", "VLauncher.exe"]
+    static exes := ["League of Legends.exe", "rct2.exe", "Game.exe", "VLauncher.exe", "LOSTARK.exe"]
     try exe := WinGetProcessName(hwnd ? "ahk_id " hwnd : "A")
     catch
         return false
@@ -1810,7 +1825,7 @@ GameForeground(hwnd := 0) {
 }
 
 UpdateForegroundState(hwnd := 0) {
-    global fgIsVm, vmRawF13, fgIsSession, fgIsMacRustDesk, fgAltQExcluded, fgIsZebar
+    global fgIsVm, vmRawF13, fgIsSession, fgIsMacRustDesk, fgAltQExcluded, fgIsZebar, fgIsLostArk
     static sessionTimerArmed := false, prevGrab := false, prevHookSession := false, prevSessionHwnd := 0
     if !hwnd
         hwnd := WinExist("A")
@@ -1818,7 +1833,7 @@ UpdateForegroundState(hwnd := 0) {
     isOneRem := false
     isGrab := false
     if !hwnd {
-        fgIsVm := false, fgIsSession := false, fgIsMacRustDesk := false, fgAltQExcluded := false, fgIsZebar := false
+        fgIsVm := false, fgIsSession := false, fgIsMacRustDesk := false, fgAltQExcluded := false, fgIsZebar := false, fgIsLostArk := false
     } else {
         exe := "", cls := ""
         try exe := WinGetProcessName(hwnd)
@@ -1826,6 +1841,7 @@ UpdateForegroundState(hwnd := 0) {
         isTilon := (cls = "DStation9_AccordD")
         fgIsVm := (exe = "AccordD64.exe")
         fgIsZebar := (exe = "zebar.exe")
+        fgIsLostArk := (exe = "LOSTARK.exe")
         rdHwnd := 0
         if (exe = "rustdesk.exe") {
             rdHwnd := ResolveRustDeskSession(hwnd)
@@ -1837,6 +1853,7 @@ UpdateForegroundState(hwnd := 0) {
         fgIsMacRustDesk := isRdSession ? CheckMacRustDesk(rdHwnd) : false
         fgAltQExcluded := fgIsVm || fgIsMacRustDesk || isOneRem || fgIsZebar
             || (exe = "League of Legends.exe") || (exe = "LeagueClientUx.exe") || (exe = "RiotClientUx.exe")
+            || fgIsLostArk
         isGrab := fgIsSession || (exe = "1Remote.exe") || (exe = "mstsc.exe")
     }
     if sessionMods.vmWinCtrl && hwnd != prevSessionHwnd
@@ -1912,6 +1929,7 @@ MonitorImeState() {
         }
     }
     SyncGlazePause()
+    SyncGlazeGameMode()
     SessionTrack(hwnd)
     UpdateImeOnly(hwnd)
 }
