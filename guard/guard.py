@@ -2,6 +2,7 @@ import argparse
 import array
 import ctypes
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -59,6 +60,9 @@ LULU_BLOCK_FILE = LISTS / "lulu-block.txt"
 LULU_PREFS = Path("/Library/Objective-See/LuLu/preferences.plist")
 
 LISTS_MAX_AGE = 12 * 3600
+LISTS_GROUP_SECONDS = 1800
+LISTS_RETRY_MIN = 300
+LISTS_RETRY_MAX = 2 * 3600
 LEARNING_SECONDS = 24 * 3600
 CONN_RETENTION = 30 * 86400
 ALERT_RETENTION = 180 * 86400
@@ -244,28 +248,56 @@ def parse_entries(kind, text):
     return entries
 
 
-def update_lists(quiet=False):
+_list_retries = {}
+
+
+def due_lists():
+    current = now()
+    ages = {}
+    for name in SOURCES:
+        if current < _list_retries.get(name, (0, 0))[1]:
+            continue
+        try:
+            ages[name] = current - (LISTS / f"{name}.txt").stat().st_mtime
+        except OSError:
+            ages[name] = float("inf")
+    if not any(age > LISTS_MAX_AGE for age in ages.values()):
+        return []
+    return [name for name, age in ages.items() if age > LISTS_MAX_AGE - LISTS_GROUP_SECONDS]
+
+
+def update_lists(quiet=False, names=None):
     LISTS.mkdir(parents=True, exist_ok=True)
     ok = True
-    for name, (kind, url) in SOURCES.items():
+    for name in SOURCES if names is None else names:
+        kind, url = SOURCES[name]
         target = LISTS / f"{name}.txt"
         try:
             entries = parse_entries(kind, fetch(url))
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             entries = []
-            reason = str(error)
+            reason = str(error) or type(error).__name__
         else:
             reason = "no usable entries"
         if not entries:
             ok = False
-            if not quiet:
+            failures = _list_retries.get(name, (0, 0))[0] + 1
+            delay = min(LISTS_RETRY_MIN * 2 ** min(failures - 1, 16), LISTS_RETRY_MAX)
+            _list_retries[name] = (failures, now() + delay)
+            if quiet:
+                print(f"{stamp(now())} list {name}: kept the previous copy ({reason}), "
+                      f"retry in {delay // 60} min", flush=True)
+            else:
                 print(f"    !! {name}: kept the previous copy ({reason})")
             continue
         temporary = target.with_suffix(".tmp")
         temporary.write_text("\n".join(entries) + "\n")
         temporary.replace(target)
+        recovered = _list_retries.pop(name, None)
         if not quiet:
             print(f"    ok {name}: {len(entries)} entries")
+        elif recovered:
+            print(f"{stamp(now())} list {name}: updated after {recovered[0]} failed tries", flush=True)
     block = []
     for name in LULU_SOURCES:
         path = LISTS / f"{name}.txt"
@@ -621,6 +653,7 @@ class Watcher:
         self.suppressed = 0
         self.learning_until = db_created(db) + LEARNING_SECONDS
         self.timers = {}
+        self._lists_thread = None
         self.failing = {}
         self.inbox = []
 
@@ -919,9 +952,13 @@ class Watcher:
                        "connection capture has produced nothing for 30 minutes; run: guard status")
 
     def refresh_lists(self):
-        age = lists_age()
-        if age is None or age > LISTS_MAX_AGE:
-            threading.Thread(target=update_lists, kwargs={"quiet": True}, daemon=True).start()
+        if self._lists_thread and self._lists_thread.is_alive():
+            return
+        names = due_lists()
+        if names:
+            self._lists_thread = threading.Thread(
+                target=update_lists, kwargs={"quiet": True, "names": names}, daemon=True)
+            self._lists_thread.start()
 
     def prune(self):
         current = now()

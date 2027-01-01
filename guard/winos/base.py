@@ -98,8 +98,8 @@ def apply_block(changed):
 _download_lists = core.update_lists
 
 
-def update_lists(quiet=False):
-    ok = _download_lists(quiet)
+def update_lists(quiet=False, names=None):
+    ok = _download_lists(quiet, names)
     changed = write_block_file()
     message = apply_block(changed)
     if message and not quiet:
