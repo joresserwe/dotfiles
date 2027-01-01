@@ -331,7 +331,7 @@ def show_workspace_picker(boss, window, page="", index=0):
 
 def picker_result(data, target_window_id, boss):
     add_timer(lambda _: apply_choice(data["action"], data["name"], target_window_id,
-                                     boss, data.get("source"), data.get("path")), 0, False)
+                                     boss, data.get("source"), data.get("path"), data.get("tab")), 0, False)
     if data["action"] in ("close-tab", "close-workspace", "delete"):
         add_timer(lambda _: reopen_picker(data, target_window_id, boss), 0.3, False)
 
@@ -357,6 +357,7 @@ def main(args):
   p / n / $  Switch / create / rename session
   In the session picker: Ctrl+O creates, Ctrl+R renames, Tab switches lists,
   1-9 jumps, Ctrl+X twice closes (or deletes a closed session),
+  Ctrl+R on a tab with an open session's name moves the tab there,
   Ctrl+Y previews (Ctrl+U/D scrolls), / or typing searches and also
   lists closed sessions and zoxide folders
   [ / ]      Previous / next session
@@ -383,7 +384,7 @@ def handle_result(args, value, target_window_id, boss):
     add_timer(lambda _: apply_choice(args[1], value, target_window_id, boss), 0, False)
 
 
-def apply_choice(verb, value, target_window_id, boss, source=None, folder=None):
+def apply_choice(verb, value, target_window_id, boss, source=None, folder=None, tab_id=None):
     if not value or not (window := boss.window_id_map.get(target_window_id)):
         return
     cwd = window.cwd_of_child or str(Path.home())
@@ -456,8 +457,18 @@ def apply_choice(verb, value, target_window_id, boss, source=None, folder=None):
         if source not in live:
             boss.show_error("Rename session", "The selected session is no longer open.")
             return
+        if value in live and (tab := boss.tab_for_id(tab_id)):
+            for item in [tab, *tab]:
+                item.created_in_session_name = value
+            for name in (source, value):
+                _saved_signatures.pop(name, None)
+                save_session(boss, name)
+            for manager in boss.all_tab_managers:
+                manager.mark_tab_bar_dirty()
+            return
         if value in live or path.exists():
-            boss.show_error("Rename session", "Choose a new, unused session name.")
+            state = "an open" if value in live else "a closed"
+            boss.show_error("Rename session", f"{value} is already the name of {state} session.")
             return
         old = sessions_dir() / (source + ".kitty-session")
         try:

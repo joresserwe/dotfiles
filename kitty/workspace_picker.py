@@ -127,7 +127,7 @@ def write_rows(directory, name, rows, first, columns, numbered=True):
             (directory / key).write_text("\n".join(re.sub(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]", "", line) for line in row["preview"]))
         number = str(position + 1) if numbered and position < 9 else " "
         lines.append(f"{key}\t{clean(row.get('path', ''))}\t{DIM}{number}{RESET} {column(clean(row['title']), title)}  "
-                     f"{DIM}{column(clean(row['detail']), detail)}  {row['badge']}{RESET}\t{row.get('session', '')}\n")
+                     f"{DIM}{column(clean(row['detail']), detail)}  {row['badge']}{RESET}\t{row.get('session', '')}\t{row['open']['action']}\n")
     partial = directory / (name + ".partial")
     partial.write_text("".join(lines))
     partial.rename(directory / name)
@@ -185,7 +185,10 @@ export {shlex.join(f"{key}={value}" for key, value in exports.items())}
 session=$(printf %s "$row" | cut -f4)
 case $verb in
   new) [ -n "$query" ] || {shlex.join(fzf_base())} --prompt="New session " < /dev/null > "$D/name" ;;
-  rename) [ -z "$session" ] || {shlex.join(fzf_base())} --prompt="Rename $session to " --query="$session" < /dev/null > "$D/name" ;;
+  rename)
+    hint=
+    [ "$(printf %s "$row" | cut -f5)" != tab ] || hint="An open session: moves only this tab"
+    [ -z "$session" ] || {shlex.join(fzf_base())} --footer="$hint" --prompt="Rename $session to " --query="$session" < /dev/null > "$D/name" ;;
 esac
 [ $? != 130 ] || : > "$D/name"
 """]
@@ -205,7 +208,8 @@ def picked(directory, rows):
     row = rows[int(line.split("\t")[0])]
     if verb == "rename":
         source = row.get("session")
-        return {"action": "rename", "name": name, "source": source} if source and name else None
+        tab = row["open"]["name"] if row["open"]["action"] == "tab" else None
+        return {"action": "rename", "name": name, "source": source, "tab": tab} if source and name else None
     if verb == "close":
         page = "Tabs" if row["open"]["action"] == "tab" else "Sessions"
         return {**row["close"], "page": page} if "close" in row else None
