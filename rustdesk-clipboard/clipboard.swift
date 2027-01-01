@@ -127,8 +127,7 @@ func normalizePasteboard(_ pasteboard: NSPasteboard, expectedChangeCount: Int) -
     let bytes: Data?
     if types.contains(.init("com.apple.notes.richtext")), types.contains(.rtfd) {
         bytes = notesImage(item)
-    } else if types.contains(.init("com.apple.is-remote-clipboard")),
-              types.contains(.init("com.apple.mobileslideshow.asset.localidentifier")), types.contains(.fileURL) {
+    } else if types.contains(.init("com.apple.is-remote-clipboard")), types.contains(.fileURL) {
         bytes = phoneImage(pasteboard)
     } else {
         return false
