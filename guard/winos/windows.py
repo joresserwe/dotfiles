@@ -11,6 +11,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import urllib.parse
 import urllib.request
 import winreg
@@ -39,6 +40,11 @@ FIREWALL_SCHEMA = 2
 FIREWALL_RULES = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"
 FIREWALL_RULE_NAME_RE = re.compile(r"(?:^|\|)Name=(" + re.escape(RULE_PREFIX) + r"[^|]+)")
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+GAME_PROCESSES = frozenset({"league of legends.exe", "valorant-win64-shipping.exe"})
+QUNS_RUNNING_D3D_FULL_SCREEN = 3
+CODE_FILES = (Path(__file__).resolve(), Path(base.__file__).resolve(), Path(core.__file__).resolve())
+_firewall_lock = threading.Lock()
+_watch_mutex = None
 DEFENDER = r"SOFTWARE\Microsoft\Windows Defender"
 POWERSHELL = str(WINDIR / "System32/WindowsPowerShell/v1.0/powershell.exe")
 TOAST_APP = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
@@ -133,8 +139,12 @@ def is_admin():
 
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 wevtapi = ctypes.WinDLL("wevtapi", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
 
 kernel32.CreateEventW.restype = wt.HANDLE
 kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR]
@@ -703,6 +713,50 @@ foreach ($name in @($plan.remove)) {
 """
 
 
+def game_running():
+    state = ctypes.c_int(0)
+    if shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0 and state.value == QUNS_RUNNING_D3D_FULL_SCREEN:
+        return True
+    return any(name.lower() in GAME_PROCESSES for _, name in processes().values())
+
+
+def firewall_sync_needed():
+    try:
+        entries = base.BLOCK_FILE.read_text().split()
+    except OSError:
+        return False
+    if not entries:
+        return False
+    try:
+        state = json.loads(FIREWALL_STATE.read_text())
+    except (OSError, ValueError):
+        return True
+    if state.get("version") != FIREWALL_SCHEMA or not isinstance(state.get("buckets"), dict) or not state["buckets"]:
+        return True
+    digest = hashlib.sha256("\n".join(entries).encode()).hexdigest()
+    return state.get("digest") != digest
+
+
+def code_stamp(files=None):
+    stamp = []
+    for path in (CODE_FILES if files is None else files):
+        try:
+            status = path.stat()
+        except OSError:
+            return None
+        stamp.append((str(path), status.st_mtime_ns, status.st_size))
+    return tuple(stamp)
+
+
+def code_valid(files=None):
+    for path in (CODE_FILES if files is None else files):
+        try:
+            compile(path.read_text(encoding="utf-8"), str(path), "exec")
+        except (OSError, SyntaxError, ValueError):
+            return False
+    return True
+
+
 def apply_block(changed):
     try:
         entries = base.BLOCK_FILE.read_text().split()
@@ -724,34 +778,41 @@ def apply_block(changed):
             return None
     if not is_admin():
         return "!! Windows firewall block list not updated (needs an elevated run)"
-    buckets, collapsed = build_firewall_buckets(entries)
-    if not buckets:
+    if game_running():
+        return "deferred Windows firewall update (game running)"
+    if not _firewall_lock.acquire(blocking=False):
         return None
-    upsert, remove, bucket_digests = plan_firewall_sync(buckets, state, existing)
-    if upsert or remove:
-        plan_path = core.STATE / "firewall-plan.json"
-        plan_path.write_text(json.dumps({"upsert": upsert, "remove": remove}), encoding="utf-8")
-        try:
-            result = powershell(FIREWALL_SYNC_SCRIPT, timeout=300, below_normal=True,
-                                GUARD_FW_PLAN=plan_path, GUARD_FW_PREFIX=RULE_PREFIX)
-        finally:
+    try:
+        buckets, collapsed = build_firewall_buckets(entries)
+        if not buckets:
+            return None
+        upsert, remove, bucket_digests = plan_firewall_sync(buckets, state, existing)
+        if upsert or remove:
+            plan_path = core.STATE / "firewall-plan.json"
+            plan_path.write_text(json.dumps({"upsert": upsert, "remove": remove}), encoding="utf-8")
             try:
-                plan_path.unlink()
-            except OSError:
-                pass
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout).strip()[:200]
-            return f"!! Windows firewall rejected the block list: {detail}"
-    temporary = FIREWALL_STATE.with_suffix(".tmp")
-    temporary.write_text(json.dumps({
-        "version": FIREWALL_SCHEMA,
-        "digest": digest,
-        "count": len(entries),
-        "collapsed": collapsed,
-        "buckets": bucket_digests,
-    }), encoding="utf-8")
-    temporary.replace(FIREWALL_STATE)
-    return f"ok Windows firewall blocks {len(entries)} listed addresses ({len(buckets)} rules, {len(upsert)} updated)"
+                result = powershell(FIREWALL_SYNC_SCRIPT, timeout=300, below_normal=True,
+                                    GUARD_FW_PLAN=plan_path, GUARD_FW_PREFIX=RULE_PREFIX)
+            finally:
+                try:
+                    plan_path.unlink()
+                except OSError:
+                    pass
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip()[:200]
+                return f"!! Windows firewall rejected the block list: {detail}"
+        temporary = FIREWALL_STATE.with_suffix(".tmp")
+        temporary.write_text(json.dumps({
+            "version": FIREWALL_SCHEMA,
+            "digest": digest,
+            "count": len(entries),
+            "collapsed": collapsed,
+            "buckets": bucket_digests,
+        }), encoding="utf-8")
+        temporary.replace(FIREWALL_STATE)
+        return f"ok Windows firewall blocks {len(entries)} listed addresses ({len(buckets)} rules, {len(upsert)} updated)"
+    finally:
+        _firewall_lock.release()
 
 
 base.apply_block = apply_block
@@ -1127,6 +1188,26 @@ base.listeners = listeners
 class Watcher(base.Watcher):
     label = "Windows"
 
+    def __init__(self, db, source):
+        super().__init__(db, source)
+        self._code_stamp = code_stamp()
+
+    def reload_self(self):
+        global _watch_mutex
+        self.follower.save()
+        self.db.commit()
+        self.db.close()
+        if _watch_mutex:
+            kernel32.CloseHandle(_watch_mutex)
+            _watch_mutex = None
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen(
+            [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "watch"],
+            close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+        sys.exit(0)
+
     def _wait(self, timeout):
         if getattr(self.follower, "drops", None) and self.follower.drops.queue:
             return
@@ -1216,6 +1297,14 @@ class Watcher(base.Watcher):
             pass
 
     def tick(self):
+        if self.due("code", 60):
+            stamp = code_stamp()
+            if (stamp is not None and self._code_stamp is not None and stamp != self._code_stamp
+                    and not _firewall_lock.locked() and code_valid()):
+                self.reload_self()
+        if self.due("firewall", 300):
+            if not _firewall_lock.locked() and firewall_sync_needed() and not game_running():
+                threading.Thread(target=apply_block, args=(False,), daemon=True).start()
         if not self.due("inbox", 5):
             return
         try:
@@ -1256,11 +1345,15 @@ def cmd_check(args):
 
 
 def cmd_watch(_):
+    global _watch_mutex
     core.STATE.mkdir(parents=True, exist_ok=True)
-    if sys.stdout is None:
+    if sys.stdout is None or Path(sys.executable).stem.lower() == "pythonw":
         sys.stdout = sys.stderr = open(core.STATE / "watch.log", "a", buffering=1, encoding="utf-8")
-    kernel32.CreateMutexW(None, False, "Local\\dotfiles-guard")
+    _watch_mutex = kernel32.CreateMutexW(None, False, "Local\\dotfiles-guard")
     if ctypes.get_last_error() == 183:
+        if _watch_mutex:
+            kernel32.CloseHandle(_watch_mutex)
+            _watch_mutex = None
         return 0
     INBOX.mkdir(parents=True, exist_ok=True)
     Watcher(signature_db(), EventSource()).run()
