@@ -318,7 +318,7 @@ winget_upgradable() {
 
 winget_versions() {
   winget.exe show --id "$1" --exact --source winget --versions --accept-source-agreements </dev/null 2>/dev/null \
-    | tr -d '\0\r' | awk '/^-----+$/ { list = 1; next } list && NF { print $1 }' | head -10
+    | tr -d '\0\r' | awk '/^---+$/ { list = 1; next } list && NF { print $1 }' | head -10
 }
 
 winget_show_version() {
